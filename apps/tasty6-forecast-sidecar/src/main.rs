@@ -14,10 +14,11 @@ use tasty6_core::{
 };
 use tasty6_prediction::PriceSample;
 use tasty6_tastycast::{
-    AdaptiveConformalCalibrator, BarrierSide, CROSS_MARKET_CONTEXT_VERSION, CrossMarketContext,
-    CrossMarketFeature, ForecastScore, HorizonForecast, TastyCastConfig, TastyCastError,
-    TastyCastForecast, attach_barrier_surface, attach_cross_market_context, forecast_at,
-    score_horizon,
+    AdaptiveConformalCalibrator, BarrierHazardModelArtifact, BarrierSide,
+    CROSS_MARKET_CONTEXT_VERSION, CrossMarketContext, CrossMarketFeature, ForecastScore,
+    HorizonForecast, TastyCastConfig, TastyCastError, TastyCastForecast,
+    attach_barrier_hazard_challenger, attach_barrier_surface, attach_cross_market_context,
+    forecast_at, score_horizon,
 };
 
 const MAX_SAMPLES_PER_SYMBOL: usize = 2_100;
@@ -40,6 +41,9 @@ struct Arguments {
     /// Optional shared, versioned cross-session calibration state directory.
     #[arg(long)]
     learning_state_dir: Option<PathBuf>,
+    /// Optional chronologically trained, shadow-only first-passage hazard challenger.
+    #[arg(long)]
+    barrier_hazard_model: Option<PathBuf>,
     /// Allowlisted underlying universe. Option symbols are never inferred into this set.
     #[arg(long)]
     symbols_file: PathBuf,
@@ -87,6 +91,8 @@ struct SidecarStatus {
     generated_at: DateTime<Utc>,
     ensemble_version: String,
     calibration_version: String,
+    barrier_challenger_version: Option<String>,
+    barrier_challenger_authority: Option<String>,
 }
 
 struct Sidecar {
@@ -103,6 +109,7 @@ struct Sidecar {
     calibration_state_dir: PathBuf,
     pending: BTreeMap<String, VecDeque<PendingHorizon>>,
     conformal: AdaptiveConformalCalibrator,
+    barrier_hazard_model: Option<BarrierHazardModelArtifact>,
     session_id: Option<SessionId>,
     code_version: String,
     producer_sequence: u64,
@@ -382,6 +389,8 @@ impl Sidecar {
             .unwrap_or_else(|| arguments.state_dir.clone());
         fs::create_dir_all(&calibration_state_dir)?;
         let conformal = load_conformal_calibrator(&calibration_state_dir)?;
+        let barrier_hazard_model =
+            load_barrier_hazard_model(arguments.barrier_hazard_model.as_deref())?;
         let primary_symbol = arguments.primary_symbol.trim().to_ascii_uppercase();
         if !allowlist.contains(&primary_symbol) {
             bail!("primary symbol is not in the allowlist")
@@ -415,6 +424,7 @@ impl Sidecar {
             calibration_state_dir,
             pending: BTreeMap::new(),
             conformal,
+            barrier_hazard_model,
             session_id: None,
             code_version: executable_code_version(),
             producer_sequence: 0,
@@ -504,6 +514,15 @@ impl Sidecar {
                 attach_cross_market_context(&mut forecast, context)?;
                 self.conformal.apply(&mut forecast)?;
                 attach_barrier_surface(&mut forecast)?;
+                if let Some(model) = self.barrier_hazard_model.as_ref() {
+                    // A same-day or future artifact is deliberately ignored. The analytical
+                    // baseline remains available while the challenger fails closed to no weight.
+                    if let Err(error) = attach_barrier_hazard_challenger(&mut forecast, model)
+                        && !matches!(error, TastyCastError::InvalidBarrierModel)
+                    {
+                        return Err(error.into());
+                    }
+                }
                 self.publish_forecast(forecast, event.event_id, state_dir)?;
             }
             Err(TastyCastError::InsufficientSamples | TastyCastError::StaleSamples) => {}
@@ -666,6 +685,14 @@ impl Sidecar {
             generated_at: Utc::now(),
             ensemble_version: self.config.ensemble_version.clone(),
             calibration_version: self.config.calibration_version.clone(),
+            barrier_challenger_version: self
+                .barrier_hazard_model
+                .as_ref()
+                .map(|model| model.model_version.clone()),
+            barrier_challenger_authority: self
+                .barrier_hazard_model
+                .as_ref()
+                .map(|model| model.authority.clone()),
         }
     }
 
@@ -783,6 +810,19 @@ fn load_conformal_calibrator(state_dir: &Path) -> Result<AdaptiveConformalCalibr
         bail!("persisted conformal state policy does not match the running sidecar")
     }
     Ok(calibrator)
+}
+
+fn load_barrier_hazard_model(path: Option<&Path>) -> Result<Option<BarrierHazardModelArtifact>> {
+    let Some(path) = path.filter(|path| path.is_file()) else {
+        return Ok(None);
+    };
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
+        bail!("barrier hazard model is not a bounded regular file")
+    }
+    let model = serde_json::from_slice(&fs::read(path)?)
+        .with_context(|| format!("invalid barrier hazard model {}", path.display()))?;
+    Ok(Some(model))
 }
 
 fn validate_arguments(arguments: &Arguments) -> Result<()> {

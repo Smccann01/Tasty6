@@ -62,6 +62,14 @@ pub struct CompatibilityBarrierEvidence {
     pub confidence_upper: Option<f64>,
     pub authority: String,
     pub model_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub challenger_probability_touch: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub challenger_touch_time_p50_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub challenger_authority: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub challenger_model_version: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -476,6 +484,10 @@ mod tests {
             confidence_upper: None,
             authority: authority.to_owned(),
             model_version: "barrier-v1".to_owned(),
+            challenger_probability_touch: None,
+            challenger_touch_time_p50_seconds: None,
+            challenger_authority: None,
+            challenger_model_version: None,
         }
     }
 

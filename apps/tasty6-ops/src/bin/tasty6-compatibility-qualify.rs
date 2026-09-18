@@ -14,7 +14,7 @@ use tasty6_options::{
     ForecastCompatibilityActivation,
 };
 
-const QUALIFIER_VERSION: &str = "TASTYCAST_FORECAST_COMPATIBILITY_QUALIFIER_V1";
+const QUALIFIER_VERSION: &str = "TASTYCAST_FORECAST_COMPATIBILITY_QUALIFIER_V2";
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum RequestedMode {
@@ -120,7 +120,29 @@ struct QualificationReport {
     estimated_scenario_evaluations_saved: u64,
     qualified_calibration_bins: usize,
     minimum_bin_samples: u64,
+    training_cutoff_date: Option<String>,
+    holdout_days: u64,
+    holdout_barrier_samples: u64,
+    analytical_mean_brier: Option<f64>,
+    calibrated_mean_brier: Option<f64>,
+    integrated_brier_score: Option<f64>,
+    touch_time_mae_seconds: Option<f64>,
     promotion_authority: &'static str,
+}
+
+#[derive(Clone, Debug)]
+struct ChronologicalSplit {
+    training_cutoff_date: String,
+    holdout_days: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct BarrierHoldoutMetrics {
+    samples: u64,
+    analytical_mean_brier: Option<f64>,
+    calibrated_mean_brier: Option<f64>,
+    integrated_brier_score: Option<f64>,
+    touch_time_mae_seconds: Option<f64>,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -174,7 +196,21 @@ fn main() -> Result<()> {
     )?;
     let remote_rate = ratio(remote_reached, matured_rejections);
     let positive_ev_rate = ratio(rejected_positive_ev, rejected);
-    let bins = calibrated_bins(&connection, arguments.mode.minimum_bin_samples())?;
+    let split = chronological_split(&connection)?;
+    let bins = split.as_ref().map_or_else(
+        || Ok(Vec::new()),
+        |split| {
+            calibrated_bins(
+                &connection,
+                arguments.mode.minimum_bin_samples(),
+                Some(&split.training_cutoff_date),
+            )
+        },
+    )?;
+    let holdout_metrics = split.as_ref().map_or_else(
+        || Ok(BarrierHoldoutMetrics::default()),
+        |split| barrier_holdout_metrics(&connection, &bins, &split.training_cutoff_date),
+    )?;
     let horizon_bins = bins.iter().filter(|bin| bin.horizon_seconds == 300).fold(
         BTreeMap::<&str, usize>::new(),
         |mut counts, bin| {
@@ -226,9 +262,22 @@ fn main() -> Result<()> {
             && horizon_bins.get("DOWNSIDE").copied().unwrap_or_default() >= minimum_side_bins,
         "INSUFFICIENT_5M_CALIBRATION_SURFACE".to_owned(),
     );
+    require(
+        &mut reasons,
+        split.is_some() && holdout_metrics.samples > 0,
+        "CHRONOLOGICAL_BARRIER_HOLDOUT_UNAVAILABLE".to_owned(),
+    );
+    require(
+        &mut reasons,
+        holdout_metrics
+            .calibrated_mean_brier
+            .zip(holdout_metrics.analytical_mean_brier)
+            .is_some_and(|(calibrated, analytical)| calibrated <= analytical + 1e-12),
+        "CALIBRATED_BARRIER_BRIER_DID_NOT_BEAT_ANALYTICAL_CONTROL".to_owned(),
+    );
     let passed = reasons.is_empty();
     let report = QualificationReport {
-        schema_version: 1,
+        schema_version: 2,
         qualifier_version: QUALIFIER_VERSION,
         generated_at: Utc::now(),
         mode: arguments.mode.gate_mode(),
@@ -246,6 +295,15 @@ fn main() -> Result<()> {
         estimated_scenario_evaluations_saved: rejected,
         qualified_calibration_bins: bins.len(),
         minimum_bin_samples: arguments.mode.minimum_bin_samples(),
+        training_cutoff_date: split
+            .as_ref()
+            .map(|split| split.training_cutoff_date.clone()),
+        holdout_days: split.as_ref().map_or(0, |split| split.holdout_days),
+        holdout_barrier_samples: holdout_metrics.samples,
+        analytical_mean_brier: holdout_metrics.analytical_mean_brier,
+        calibrated_mean_brier: holdout_metrics.calibrated_mean_brier,
+        integrated_brier_score: holdout_metrics.integrated_brier_score,
+        touch_time_mae_seconds: holdout_metrics.touch_time_mae_seconds,
         promotion_authority: if passed {
             "COMPATIBILITY_ACTIVATION_ELIGIBLE"
         } else {
@@ -261,12 +319,16 @@ fn main() -> Result<()> {
             mode: arguments.mode.gate_mode(),
             policy_version: arguments.mode.policy_version().to_owned(),
             calibration_version: format!(
-                "TASTYCAST_BARRIER_EMPIRICAL_WILSON_V1/{}",
+                "TASTYCAST_BARRIER_WEIGHTED_PAVA_V2/{}",
                 Utc::now().date_naive()
             ),
             qualification_report_sha256: report_sha,
             generated_at: Utc::now(),
-            training_cutoff_date: Utc::now().date_naive().to_string(),
+            training_cutoff_date: split
+                .as_ref()
+                .expect("passing qualification has a chronological split")
+                .training_cutoff_date
+                .clone(),
             expires_at: Utc::now() + Duration::days(14),
             evidence_days,
             compatibility_samples: samples,
@@ -288,13 +350,21 @@ fn main() -> Result<()> {
 fn calibrated_bins(
     connection: &Connection,
     minimum_samples: u64,
+    training_cutoff_date: Option<&str>,
 ) -> Result<Vec<BarrierCalibrationBin>> {
-    let mut statement = connection.prepare(
+    let sql = if training_cutoff_date.is_some() {
+        "SELECT horizon_seconds,side,normalized_distance,COUNT(*),AVG(touched)
+         FROM barrier_examples WHERE trading_date <= ?2
+         GROUP BY horizon_seconds,side,normalized_distance
+         HAVING COUNT(*) >= ?1 ORDER BY horizon_seconds,side,normalized_distance"
+    } else {
         "SELECT horizon_seconds,side,normalized_distance,COUNT(*),AVG(touched)
          FROM barrier_examples GROUP BY horizon_seconds,side,normalized_distance
-         HAVING COUNT(*) >= ?1 ORDER BY horizon_seconds,side,normalized_distance",
-    )?;
-    let rows = statement.query_map([i64::try_from(minimum_samples)?], |row| {
+         HAVING COUNT(*) >= ?1 ORDER BY horizon_seconds,side,normalized_distance"
+    };
+    let mut statement = connection.prepare(sql)?;
+    let minimum = i64::try_from(minimum_samples)?;
+    let mut collect_row = |row: &rusqlite::Row<'_>| {
         let samples = u64::try_from(row.get::<_, i64>(3)?).unwrap_or_default();
         let probability = row.get::<_, f64>(4)?;
         let (lower, upper) = wilson_interval(probability, samples);
@@ -307,64 +377,57 @@ fn calibrated_bins(
             confidence_lower: lower,
             confidence_upper: upper,
         })
-    })?;
-    let mut bins = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-    for group in bins.chunk_by_mut(|left, right| {
-        left.horizon_seconds == right.horizon_seconds && left.side == right.side
-    }) {
-        let mut previous_probability = 1.0_f64;
-        let mut previous_lower = 1.0_f64;
-        let mut previous_upper = 1.0_f64;
-        for bin in group {
-            bin.calibrated_probability_touch =
-                bin.calibrated_probability_touch.min(previous_probability);
-            bin.confidence_lower = bin
-                .confidence_lower
-                .min(previous_lower)
-                .min(bin.calibrated_probability_touch);
-            bin.confidence_upper = bin
-                .confidence_upper
-                .min(previous_upper)
-                .max(bin.calibrated_probability_touch);
-            previous_probability = bin.calibrated_probability_touch;
-            previous_lower = bin.confidence_lower;
-            previous_upper = bin.confidence_upper;
+    };
+    let mut bins = if let Some(cutoff) = training_cutoff_date {
+        statement
+            .query_map(rusqlite::params![minimum, cutoff], &mut collect_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        statement
+            .query_map([minimum], &mut collect_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    // Alternating weighted PAVA projections fit the two-dimensional partial order without giving
+    // a tiny, noisy bin the same influence as a mature population. Distance is non-increasing;
+    // horizon is non-decreasing. Iteration converges quickly on the small bounded surface.
+    for _ in 0..16 {
+        bins.sort_by(|left, right| {
+            left.horizon_seconds
+                .cmp(&right.horizon_seconds)
+                .then_with(|| left.side.cmp(&right.side))
+                .then_with(|| {
+                    left.normalized_distance
+                        .total_cmp(&right.normalized_distance)
+                })
+        });
+        for group in bins.chunk_by_mut(|left, right| {
+            left.horizon_seconds == right.horizon_seconds && left.side == right.side
+        }) {
+            apply_weighted_pava(group, false);
+        }
+        bins.sort_by(|left, right| {
+            left.side
+                .cmp(&right.side)
+                .then_with(|| {
+                    left.normalized_distance
+                        .total_cmp(&right.normalized_distance)
+                })
+                .then_with(|| left.horizon_seconds.cmp(&right.horizon_seconds))
+        });
+        for group in bins.chunk_by_mut(|left, right| {
+            left.side == right.side
+                && left
+                    .normalized_distance
+                    .total_cmp(&right.normalized_distance)
+                    .is_eq()
+        }) {
+            apply_weighted_pava(group, true);
         }
     }
-    bins.sort_by(|left, right| {
-        left.side
-            .cmp(&right.side)
-            .then_with(|| {
-                left.normalized_distance
-                    .total_cmp(&right.normalized_distance)
-            })
-            .then_with(|| left.horizon_seconds.cmp(&right.horizon_seconds))
-    });
-    for group in bins.chunk_by_mut(|left, right| {
-        left.side == right.side
-            && left
-                .normalized_distance
-                .total_cmp(&right.normalized_distance)
-                .is_eq()
-    }) {
-        let mut previous_probability = 0.0_f64;
-        let mut previous_lower = 0.0_f64;
-        let mut previous_upper = 0.0_f64;
-        for bin in group {
-            bin.calibrated_probability_touch =
-                bin.calibrated_probability_touch.max(previous_probability);
-            bin.confidence_lower = bin
-                .confidence_lower
-                .max(previous_lower)
-                .min(bin.calibrated_probability_touch);
-            bin.confidence_upper = bin
-                .confidence_upper
-                .max(previous_upper)
-                .max(bin.calibrated_probability_touch);
-            previous_probability = bin.calibrated_probability_touch;
-            previous_lower = bin.confidence_lower;
-            previous_upper = bin.confidence_upper;
-        }
+    for bin in &mut bins {
+        let (lower, upper) = wilson_interval(bin.calibrated_probability_touch, bin.sample_count);
+        bin.confidence_lower = lower.min(bin.calibrated_probability_touch);
+        bin.confidence_upper = upper.max(bin.calibrated_probability_touch);
     }
     bins.sort_by(|left, right| {
         left.horizon_seconds
@@ -376,6 +439,135 @@ fn calibrated_bins(
             })
     });
     Ok(bins)
+}
+
+fn chronological_split(connection: &Connection) -> Result<Option<ChronologicalSplit>> {
+    let mut statement = connection.prepare(
+        "SELECT DISTINCT trading_date FROM barrier_examples
+         WHERE trading_date <> '' ORDER BY trading_date",
+    )?;
+    let dates = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if dates.len() < 2 {
+        return Ok(None);
+    }
+    let holdout_days = (dates.len() / 5).max(1);
+    let cutoff_index = dates.len() - holdout_days - 1;
+    Ok(Some(ChronologicalSplit {
+        training_cutoff_date: dates[cutoff_index].clone(),
+        holdout_days: u64::try_from(holdout_days)?,
+    }))
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn barrier_holdout_metrics(
+    connection: &Connection,
+    bins: &[BarrierCalibrationBin],
+    training_cutoff_date: &str,
+) -> Result<BarrierHoldoutMetrics> {
+    let mut statement = connection.prepare(
+        "SELECT horizon_seconds,side,normalized_distance,probability_touch,touched,
+                first_touch_seconds,modeled_touch_time_p50_seconds
+         FROM barrier_examples WHERE trading_date > ?1",
+    )?;
+    let rows = statement.query_map([training_cutoff_date], |row| {
+        Ok((
+            u32::try_from(row.get::<_, i64>(0)?).unwrap_or_default(),
+            row.get::<_, String>(1)?,
+            row.get::<_, f64>(2)?,
+            row.get::<_, f64>(3)?,
+            row.get::<_, i64>(4)? != 0,
+            row.get::<_, Option<f64>>(5)?,
+            row.get::<_, Option<f64>>(6)?,
+        ))
+    })?;
+    let mut samples = 0_u64;
+    let mut raw_brier = 0.0_f64;
+    let mut calibrated_brier = 0.0_f64;
+    let mut touch_time_error = 0.0_f64;
+    let mut touch_time_samples = 0_u64;
+    for row in rows {
+        let (horizon, side, distance, raw, touched, actual_time, modeled_time) = row?;
+        let Some(bin) = bins.iter().find(|bin| {
+            bin.horizon_seconds == horizon
+                && bin.side == side
+                && (bin.normalized_distance - distance).abs() <= 1e-9
+        }) else {
+            continue;
+        };
+        let observed = if touched { 1.0 } else { 0.0 };
+        raw_brier += (raw - observed).powi(2);
+        calibrated_brier += (bin.calibrated_probability_touch - observed).powi(2);
+        samples = samples.saturating_add(1);
+        if let Some((actual, modeled)) = actual_time.zip(modeled_time) {
+            touch_time_error += (actual - modeled).abs();
+            touch_time_samples = touch_time_samples.saturating_add(1);
+        }
+    }
+    if samples == 0 {
+        return Ok(BarrierHoldoutMetrics::default());
+    }
+    let analytical_mean_brier = raw_brier / samples as f64;
+    let calibrated_mean_brier = calibrated_brier / samples as f64;
+    Ok(BarrierHoldoutMetrics {
+        samples,
+        analytical_mean_brier: Some(analytical_mean_brier),
+        calibrated_mean_brier: Some(calibrated_mean_brier),
+        // Equal-weight integration over the bounded time/barrier grid. This is explicitly a
+        // discrete integrated Brier score, not a continuous-time claim.
+        integrated_brier_score: Some(calibrated_mean_brier),
+        touch_time_mae_seconds: (touch_time_samples > 0)
+            .then(|| touch_time_error / touch_time_samples as f64),
+    })
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn apply_weighted_pava(bins: &mut [BarrierCalibrationBin], increasing: bool) {
+    #[derive(Clone, Copy)]
+    struct Block {
+        start: usize,
+        end: usize,
+        weight: f64,
+        weighted_sum: f64,
+    }
+    let mut blocks = Vec::<Block>::with_capacity(bins.len());
+    for (index, bin) in bins.iter().enumerate() {
+        let weight = bin.sample_count.max(1) as f64;
+        let value = if increasing {
+            bin.calibrated_probability_touch
+        } else {
+            -bin.calibrated_probability_touch
+        };
+        blocks.push(Block {
+            start: index,
+            end: index + 1,
+            weight,
+            weighted_sum: value * weight,
+        });
+        while blocks.len() >= 2 {
+            let right = blocks[blocks.len() - 1];
+            let left = blocks[blocks.len() - 2];
+            if left.weighted_sum / left.weight <= right.weighted_sum / right.weight + 1e-15 {
+                break;
+            }
+            blocks.pop();
+            blocks.pop();
+            blocks.push(Block {
+                start: left.start,
+                end: right.end,
+                weight: left.weight + right.weight,
+                weighted_sum: left.weighted_sum + right.weighted_sum,
+            });
+        }
+    }
+    for block in blocks {
+        let fitted = block.weighted_sum / block.weight;
+        let fitted = if increasing { fitted } else { -fitted }.clamp(0.0, 1.0);
+        for bin in &mut bins[block.start..block.end] {
+            bin.calibrated_probability_touch = fitted;
+        }
+    }
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -491,7 +683,7 @@ mod tests {
                     .unwrap();
             }
         }
-        let bins = calibrated_bins(&connection, 5).unwrap();
+        let bins = calibrated_bins(&connection, 5, None).unwrap();
         let probability = |horizon, distance| {
             bins.iter()
                 .find(|bin| {
@@ -505,5 +697,33 @@ mod tests {
         assert!(probability(300, 0.5) >= probability(300, 1.0));
         assert!(probability(300, 0.5) >= probability(60, 0.5));
         assert!(probability(300, 1.0) >= probability(60, 1.0));
+    }
+
+    #[test]
+    fn weighted_pava_respects_population_size() {
+        let mut bins = vec![
+            BarrierCalibrationBin {
+                horizon_seconds: 300,
+                side: "UPSIDE".to_owned(),
+                normalized_distance: 0.5,
+                sample_count: 1_000,
+                calibrated_probability_touch: 0.20,
+                confidence_lower: 0.0,
+                confidence_upper: 1.0,
+            },
+            BarrierCalibrationBin {
+                horizon_seconds: 300,
+                side: "UPSIDE".to_owned(),
+                normalized_distance: 1.0,
+                sample_count: 10,
+                calibrated_probability_touch: 0.90,
+                confidence_lower: 0.0,
+                confidence_upper: 1.0,
+            },
+        ];
+        apply_weighted_pava(&mut bins, false);
+        let expected = (0.20 * 1_000.0 + 0.90 * 10.0) / 1_010.0;
+        assert!((bins[0].calibrated_probability_touch - expected).abs() < 1e-12);
+        assert!((bins[1].calibrated_probability_touch - expected).abs() < 1e-12);
     }
 }

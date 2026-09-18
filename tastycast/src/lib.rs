@@ -5,7 +5,7 @@
 //! `TastyCast` has no order, account, or broker-write concepts. It transforms bounded
 //! point-in-time underlying observations into immutable probability forecasts.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
@@ -108,6 +108,18 @@ pub enum ForecastAcceptanceDisposition {
     Abstain,
 }
 
+/// Explicit authority carried beside the compatibility disposition. Research acceptance permits
+/// evidence collection only; hard strike pruning additionally requires an independently qualified
+/// barrier activation and is never inferred from interval calibration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ForecastAcceptanceAuthority {
+    ResearchAcceptedUncalibrated,
+    CalibratedForecastAccepted,
+    StrikeGateEligible,
+    Abstain,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ForecastArchetype {
@@ -137,6 +149,9 @@ pub struct ForecastAcceptance {
     pub horizon_seconds: u32,
     pub policy_version: String,
     pub disposition: ForecastAcceptanceDisposition,
+    pub authority: ForecastAcceptanceAuthority,
+    pub research_eligible: bool,
+    pub strike_gate_eligible: bool,
     pub archetype: ForecastArchetype,
     pub overall_score: f64,
     pub minimum_score: f64,
@@ -294,6 +309,11 @@ pub struct ForecastPathPoint {
 
 pub const BARRIER_SURFACE_VERSION: &str = "TASTYCAST_BARRIER_ANALYTICAL_V1";
 pub const BARRIER_SURFACE_AUTHORITY: &str = "ANALYTICAL_BASELINE_UNCALIBRATED";
+pub const BARRIER_HAZARD_MODEL_SCHEMA_VERSION: u16 = 1;
+pub const BARRIER_HAZARD_MODEL_VERSION: &str = "TASTYCAST_EMPIRICAL_DISCRETE_HAZARD_V1";
+pub const BARRIER_HAZARD_AUTHORITY: &str = "SHADOW_ONLY_UNCALIBRATED";
+pub const BARRIER_TIME_GRID_SECONDS: [u32; 10] =
+    [30, 60, 120, 180, 300, 450, 600, 900, 1_200, 1_800];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -312,6 +332,56 @@ pub struct BarrierHorizonProbability {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BarrierHazardInterval {
+    pub start_seconds: u32,
+    pub end_seconds: u32,
+    pub at_risk: u64,
+    pub events: u64,
+    pub hazard_probability: f64,
+    pub confidence_lower: f64,
+    pub confidence_upper: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BarrierHazardBin {
+    pub side: BarrierSide,
+    pub normalized_distance: f64,
+    pub episode_count: u64,
+    pub intervals: Vec<BarrierHazardInterval>,
+}
+
+/// Chronologically trained challenger. Loading this artifact never grants pruning or execution
+/// authority; promotion remains the responsibility of a separate qualification artifact.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BarrierHazardModelArtifact {
+    pub schema_version: u16,
+    pub status: String,
+    pub authority: String,
+    pub model_version: String,
+    pub generated_at: DateTime<Utc>,
+    pub training_cutoff_date: String,
+    pub evidence_days: u64,
+    pub episode_count: u64,
+    pub source_database_sha256: String,
+    pub bins: Vec<BarrierHazardBin>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BarrierChallengerForecast {
+    pub authority: String,
+    pub model_version: String,
+    pub episode_count: u64,
+    pub probabilities: Vec<BarrierHorizonProbability>,
+    pub touch_time_p25_seconds: Option<f64>,
+    pub touch_time_p50_seconds: Option<f64>,
+    pub touch_time_p75_seconds: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BarrierForecast {
     pub side: BarrierSide,
     pub price: f64,
@@ -320,6 +390,8 @@ pub struct BarrierForecast {
     pub touch_time_p25_seconds: Option<f64>,
     pub touch_time_p50_seconds: Option<f64>,
     pub touch_time_p75_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenger: Option<BarrierChallengerForecast>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -344,6 +416,8 @@ pub struct StrikeCrossingForecast {
     pub touch_time_p75_seconds: Option<f64>,
     pub authority: String,
     pub model_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenger: Option<BarrierChallengerForecast>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -444,11 +518,7 @@ impl TastyCastForecast {
                 .iter()
                 .map(|far| {
                     let direction_probability =
-                        self.horizon(far.horizon_seconds)
-                            .map_or(0.5, |horizon| match side {
-                                BarrierSide::Upside => horizon.probability_up,
-                                BarrierSide::Downside => 1.0 - horizon.probability_up,
-                            });
+                        direction_probability_at(self, far.horizon_seconds, side);
                     BarrierHorizonProbability {
                         horizon_seconds: far.horizon_seconds,
                         probability_touch: lerp(1.0, far.probability_touch, weight),
@@ -470,6 +540,32 @@ impl TastyCastForecast {
                 touch_time_p75_seconds: first.touch_time_p75_seconds.map(|value| value * weight),
                 authority: surface.authority.clone(),
                 model_version: surface.version.clone(),
+                challenger: first.challenger.as_ref().map(|challenger| {
+                    let probabilities = challenger
+                        .probabilities
+                        .iter()
+                        .map(|item| BarrierHorizonProbability {
+                            horizon_seconds: item.horizon_seconds,
+                            probability_touch: lerp(1.0, item.probability_touch, weight),
+                            probability_terminal_cross: item.probability_terminal_cross,
+                        })
+                        .collect();
+                    BarrierChallengerForecast {
+                        authority: challenger.authority.clone(),
+                        model_version: challenger.model_version.clone(),
+                        episode_count: challenger.episode_count,
+                        probabilities,
+                        touch_time_p25_seconds: challenger
+                            .touch_time_p25_seconds
+                            .map(|value| value * weight),
+                        touch_time_p50_seconds: challenger
+                            .touch_time_p50_seconds
+                            .map(|value| value * weight),
+                        touch_time_p75_seconds: challenger
+                            .touch_time_p75_seconds
+                            .map(|value| value * weight),
+                    }
+                }),
             });
         }
         let (lower, upper) = barriers
@@ -522,6 +618,11 @@ impl TastyCastForecast {
             ),
             authority: surface.authority.clone(),
             model_version: surface.version.clone(),
+            challenger: interpolate_barrier_challenger(
+                lower.challenger.as_ref(),
+                upper.challenger.as_ref(),
+                weight,
+            ),
         })
     }
 }
@@ -553,10 +654,11 @@ pub fn attach_barrier_surface(forecast: &mut TastyCastForecast) -> Result<(), Ta
                 continue;
             }
             let barrier_return = (price / forecast.source_price - 1.0).abs();
-            let mut probabilities = forecast
-                .horizons
+            let mut probabilities = BARRIER_TIME_GRID_SECONDS
                 .iter()
-                .map(|horizon| barrier_probability(horizon, side, barrier_return))
+                .filter_map(|seconds| {
+                    barrier_probability_at(forecast, *seconds, side, barrier_return)
+                })
                 .collect::<Vec<_>>();
             probabilities.sort_by_key(|item| item.horizon_seconds);
             let mut prior_touch: f64 = 0.0;
@@ -579,6 +681,7 @@ pub fn attach_barrier_surface(forecast: &mut TastyCastForecast) -> Result<(), Ta
                 touch_time_p50_seconds: conditional_touch_time(&probabilities, final_touch, 0.50),
                 touch_time_p75_seconds: conditional_touch_time(&probabilities, final_touch, 0.75),
                 probabilities,
+                challenger: None,
             });
         }
     }
@@ -653,6 +756,108 @@ fn barrier_probability(
     }
 }
 
+fn barrier_probability_at(
+    forecast: &TastyCastForecast,
+    horizon_seconds: u32,
+    side: BarrierSide,
+    barrier_return: f64,
+) -> Option<BarrierHorizonProbability> {
+    if let Some(exact) = forecast.horizon(horizon_seconds) {
+        return Some(barrier_probability(exact, side, barrier_return));
+    }
+    let mut horizons = forecast.horizons.iter().collect::<Vec<_>>();
+    horizons.sort_by_key(|horizon| horizon.horizon_seconds);
+    let first = *horizons.first()?;
+    let last = *horizons.last()?;
+    let (drift, sigma) = if horizon_seconds < first.horizon_seconds {
+        let ratio = f64::from(horizon_seconds) / f64::from(first.horizon_seconds);
+        let signed_drift = if side == BarrierSide::Upside {
+            first.return_quantiles.p50
+        } else {
+            -first.return_quantiles.p50
+        };
+        (
+            signed_drift * ratio,
+            quantile_sigma(&first.return_quantiles) * ratio.sqrt(),
+        )
+    } else if horizon_seconds > last.horizon_seconds {
+        return None;
+    } else {
+        let (lower, upper) = horizons.windows(2).find_map(|pair| {
+            (horizon_seconds > pair[0].horizon_seconds && horizon_seconds < pair[1].horizon_seconds)
+                .then_some((pair[0], pair[1]))
+        })?;
+        let weight = f64::from(horizon_seconds - lower.horizon_seconds)
+            / f64::from(upper.horizon_seconds - lower.horizon_seconds);
+        let lower_drift = if side == BarrierSide::Upside {
+            lower.return_quantiles.p50
+        } else {
+            -lower.return_quantiles.p50
+        };
+        let upper_drift = if side == BarrierSide::Upside {
+            upper.return_quantiles.p50
+        } else {
+            -upper.return_quantiles.p50
+        };
+        (
+            lerp(lower_drift, upper_drift, weight),
+            lerp(
+                quantile_sigma(&lower.return_quantiles),
+                quantile_sigma(&upper.return_quantiles),
+                weight,
+            ),
+        )
+    };
+    let sigma = sigma.max(1e-8);
+    let terminal = normal_cdf((drift - barrier_return) / sigma);
+    let exponent = (2.0 * drift * barrier_return / sigma.powi(2)).clamp(-50.0, 50.0);
+    let touch = (terminal + exponent.exp() * normal_cdf((-drift - barrier_return) / sigma))
+        .clamp(terminal, 1.0);
+    Some(BarrierHorizonProbability {
+        horizon_seconds,
+        probability_touch: touch,
+        probability_terminal_cross: terminal,
+    })
+}
+
+fn direction_probability_at(
+    forecast: &TastyCastForecast,
+    horizon_seconds: u32,
+    side: BarrierSide,
+) -> f64 {
+    let mut horizons = forecast.horizons.iter().collect::<Vec<_>>();
+    horizons.sort_by_key(|horizon| horizon.horizon_seconds);
+    let probability_up = if let Some(exact) = forecast.horizon(horizon_seconds) {
+        exact.probability_up
+    } else if let Some(first) = horizons
+        .first()
+        .filter(|first| horizon_seconds < first.horizon_seconds)
+    {
+        lerp(
+            0.5,
+            first.probability_up,
+            f64::from(horizon_seconds) / f64::from(first.horizon_seconds),
+        )
+    } else {
+        horizons
+            .windows(2)
+            .find_map(|pair| {
+                (horizon_seconds > pair[0].horizon_seconds
+                    && horizon_seconds < pair[1].horizon_seconds)
+                    .then(|| {
+                        let weight = f64::from(horizon_seconds - pair[0].horizon_seconds)
+                            / f64::from(pair[1].horizon_seconds - pair[0].horizon_seconds);
+                        lerp(pair[0].probability_up, pair[1].probability_up, weight)
+                    })
+            })
+            .unwrap_or_else(|| horizons.last().map_or(0.5, |last| last.probability_up))
+    };
+    match side {
+        BarrierSide::Upside => probability_up,
+        BarrierSide::Downside => 1.0 - probability_up,
+    }
+}
+
 fn quantile_sigma(quantiles: &ReturnQuantiles) -> f64 {
     let outer = (quantiles.p90 - quantiles.p10).abs() / (Z90 - Z10);
     let inner = (quantiles.p75 - quantiles.p25).abs() / (Z75 - Z25);
@@ -702,6 +907,166 @@ fn interpolate_optional(left: Option<f64>, right: Option<f64>, weight: f64) -> O
         (Some(value), None) | (None, Some(value)) => Some(value),
         (None, None) => None,
     }
+}
+
+fn interpolate_barrier_challenger(
+    left: Option<&BarrierChallengerForecast>,
+    right: Option<&BarrierChallengerForecast>,
+    weight: f64,
+) -> Option<BarrierChallengerForecast> {
+    let (left, right) = (left?, right?);
+    if left.authority != right.authority
+        || left.model_version != right.model_version
+        || left.probabilities.len() != right.probabilities.len()
+    {
+        return None;
+    }
+    let probabilities = left
+        .probabilities
+        .iter()
+        .zip(&right.probabilities)
+        .map(|(near, far)| {
+            (near.horizon_seconds == far.horizon_seconds).then_some(BarrierHorizonProbability {
+                horizon_seconds: near.horizon_seconds,
+                probability_touch: lerp(near.probability_touch, far.probability_touch, weight),
+                probability_terminal_cross: lerp(
+                    near.probability_terminal_cross,
+                    far.probability_terminal_cross,
+                    weight,
+                ),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(BarrierChallengerForecast {
+        authority: left.authority.clone(),
+        model_version: left.model_version.clone(),
+        episode_count: left.episode_count.min(right.episode_count),
+        probabilities,
+        touch_time_p25_seconds: interpolate_optional(
+            left.touch_time_p25_seconds,
+            right.touch_time_p25_seconds,
+            weight,
+        ),
+        touch_time_p50_seconds: interpolate_optional(
+            left.touch_time_p50_seconds,
+            right.touch_time_p50_seconds,
+            weight,
+        ),
+        touch_time_p75_seconds: interpolate_optional(
+            left.touch_time_p75_seconds,
+            right.touch_time_p75_seconds,
+            weight,
+        ),
+    })
+}
+
+/// Attaches a chronologically prior empirical discrete-hazard challenger to the analytical
+/// surface. The analytical probabilities remain authoritative; challenger values are shadow-only
+/// evidence until an independent compatibility activation qualifies them.
+///
+/// # Errors
+/// Returns an error when the artifact is malformed, future-dated, or trained through the current
+/// forecast date.
+pub fn attach_barrier_hazard_challenger(
+    forecast: &mut TastyCastForecast,
+    artifact: &BarrierHazardModelArtifact,
+) -> Result<(), TastyCastError> {
+    let cutoff = NaiveDate::parse_from_str(&artifact.training_cutoff_date, "%Y-%m-%d")
+        .map_err(|_| TastyCastError::InvalidBarrierModel)?;
+    if artifact.schema_version != BARRIER_HAZARD_MODEL_SCHEMA_VERSION
+        || artifact.status != "SHADOW"
+        || artifact.authority != BARRIER_HAZARD_AUTHORITY
+        || artifact.model_version != BARRIER_HAZARD_MODEL_VERSION
+        || artifact.generated_at > forecast.decision_timestamp
+        || cutoff >= forecast.decision_timestamp.date_naive()
+        || artifact.evidence_days == 0
+        || artifact.episode_count == 0
+        || artifact.source_database_sha256.len() != 64
+        || !artifact
+            .source_database_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+        || artifact.bins.is_empty()
+        || artifact.bins.iter().any(invalid_hazard_bin)
+    {
+        return Err(TastyCastError::InvalidBarrierModel);
+    }
+    let surface = forecast
+        .barrier_surface
+        .as_mut()
+        .ok_or(TastyCastError::InvalidBarrierSurface)?;
+    for barrier in &mut surface.barriers {
+        let Some(bin) = artifact.bins.iter().find(|bin| {
+            bin.side == barrier.side
+                && (bin.normalized_distance - barrier.normalized_distance).abs() <= 1e-9
+        }) else {
+            continue;
+        };
+        let mut survival = 1.0_f64;
+        let probabilities = bin
+            .intervals
+            .iter()
+            .map(|interval| {
+                survival *= 1.0 - interval.hazard_probability;
+                let terminal = barrier
+                    .probabilities
+                    .iter()
+                    .find(|item| item.horizon_seconds == interval.end_seconds)
+                    .map_or(0.0, |item| item.probability_terminal_cross);
+                BarrierHorizonProbability {
+                    horizon_seconds: interval.end_seconds,
+                    probability_touch: (1.0 - survival).clamp(0.0, 1.0),
+                    probability_terminal_cross: terminal,
+                }
+            })
+            .collect::<Vec<_>>();
+        let final_touch = probabilities
+            .last()
+            .map_or(0.0, |item| item.probability_touch);
+        barrier.challenger = Some(BarrierChallengerForecast {
+            authority: artifact.authority.clone(),
+            model_version: artifact.model_version.clone(),
+            episode_count: bin.episode_count,
+            touch_time_p25_seconds: conditional_touch_time(&probabilities, final_touch, 0.25),
+            touch_time_p50_seconds: conditional_touch_time(&probabilities, final_touch, 0.50),
+            touch_time_p75_seconds: conditional_touch_time(&probabilities, final_touch, 0.75),
+            probabilities,
+        });
+    }
+    let digest = hex::encode(Sha256::digest(canonical_json(artifact)?));
+    forecast.forecast_id = PredictionId::derived(&format!(
+        "{}/{}/{}",
+        forecast.forecast_id, artifact.model_version, digest
+    ));
+    Ok(())
+}
+
+fn invalid_hazard_bin(bin: &BarrierHazardBin) -> bool {
+    if bin.episode_count == 0
+        || !bin.normalized_distance.is_finite()
+        || bin.normalized_distance <= 0.0
+        || bin.intervals.is_empty()
+    {
+        return true;
+    }
+    let mut prior_end = 0_u32;
+    bin.intervals.iter().any(|interval| {
+        let invalid = interval.start_seconds != prior_end
+            || interval.end_seconds <= interval.start_seconds
+            || interval.at_risk == 0
+            || interval.events > interval.at_risk
+            || !valid_probability(interval.hazard_probability)
+            || !valid_probability(interval.confidence_lower)
+            || !valid_probability(interval.confidence_upper)
+            || interval.confidence_lower > interval.hazard_probability
+            || interval.hazard_probability > interval.confidence_upper;
+        prior_end = interval.end_seconds;
+        invalid
+    })
+}
+
+const fn valid_probability(value: f64) -> bool {
+    value.is_finite() && value >= 0.0 && value <= 1.0
 }
 
 /// Attaches a causal context snapshot and binds the forecast identity to its exact contents.
@@ -833,6 +1198,13 @@ pub fn assess_forecast(
         horizon_seconds,
         policy_version: FORECAST_ACCEPTANCE_POLICY_VERSION.to_owned(),
         disposition,
+        authority: if disposition == ForecastAcceptanceDisposition::Abstain {
+            ForecastAcceptanceAuthority::Abstain
+        } else {
+            ForecastAcceptanceAuthority::ResearchAcceptedUncalibrated
+        },
+        research_eligible: disposition != ForecastAcceptanceDisposition::Abstain,
+        strike_gate_eligible: false,
         archetype,
         overall_score,
         minimum_score: MINIMUM_SCORE,
@@ -1665,6 +2037,8 @@ pub enum TastyCastError {
     InvalidCrossMarketContext,
     #[error("invalid analytical barrier surface")]
     InvalidBarrierSurface,
+    #[error("invalid or non-causal barrier hazard challenger")]
+    InvalidBarrierModel,
     #[error(transparent)]
     Serialization(#[from] serde_json::Error),
 }
@@ -2002,6 +2376,14 @@ mod tests {
         assert_eq!(surface.barriers.len(), 12);
 
         for barrier in &surface.barriers {
+            assert_eq!(
+                barrier
+                    .probabilities
+                    .iter()
+                    .map(|item| item.horizon_seconds)
+                    .collect::<Vec<_>>(),
+                BARRIER_TIME_GRID_SECONDS
+            );
             assert!(
                 barrier
                     .probabilities
@@ -2073,5 +2455,96 @@ mod tests {
                         && actual.probability_touch >= lower.probability_touch
                 })
         );
+    }
+
+    #[test]
+    fn prior_day_hazard_artifact_attaches_as_shadow_and_interpolates() {
+        let input = samples(80, 0.01);
+        let mut forecast = forecast_at(
+            &TastyCastConfig::default(),
+            "AMD",
+            &input,
+            input.last().unwrap().timestamp,
+        )
+        .unwrap();
+        attach_barrier_surface(&mut forecast).unwrap();
+        let intervals = |hazard: f64| {
+            let mut start = 0;
+            BARRIER_TIME_GRID_SECONDS
+                .into_iter()
+                .map(|end| {
+                    let interval = BarrierHazardInterval {
+                        start_seconds: start,
+                        end_seconds: end,
+                        at_risk: 1_000,
+                        events: u64::from(end == 30),
+                        hazard_probability: hazard,
+                        confidence_lower: (hazard - 0.01).max(0.0),
+                        confidence_upper: (hazard + 0.01).min(1.0),
+                    };
+                    start = end;
+                    interval
+                })
+                .collect()
+        };
+        let artifact = BarrierHazardModelArtifact {
+            schema_version: BARRIER_HAZARD_MODEL_SCHEMA_VERSION,
+            status: "SHADOW".to_owned(),
+            authority: BARRIER_HAZARD_AUTHORITY.to_owned(),
+            model_version: BARRIER_HAZARD_MODEL_VERSION.to_owned(),
+            generated_at: forecast.decision_timestamp - Duration::hours(1),
+            training_cutoff_date: (forecast.decision_timestamp.date_naive() - Duration::days(1))
+                .to_string(),
+            evidence_days: 10,
+            episode_count: 2_000,
+            source_database_sha256: "0".repeat(64),
+            bins: vec![
+                BarrierHazardBin {
+                    side: BarrierSide::Upside,
+                    normalized_distance: 1.0,
+                    episode_count: 1_000,
+                    intervals: intervals(0.10),
+                },
+                BarrierHazardBin {
+                    side: BarrierSide::Upside,
+                    normalized_distance: 1.5,
+                    episode_count: 1_000,
+                    intervals: intervals(0.05),
+                },
+            ],
+        };
+        attach_barrier_hazard_challenger(&mut forecast, &artifact).unwrap();
+        let surface = forecast.barrier_surface.as_ref().unwrap();
+        let near = surface
+            .barriers
+            .iter()
+            .find(|barrier| {
+                barrier.side == BarrierSide::Upside
+                    && (barrier.normalized_distance - 1.0).abs() < f64::EPSILON
+            })
+            .unwrap();
+        let far = surface
+            .barriers
+            .iter()
+            .find(|barrier| {
+                barrier.side == BarrierSide::Upside
+                    && (barrier.normalized_distance - 1.5).abs() < f64::EPSILON
+            })
+            .unwrap();
+        assert_eq!(
+            near.challenger.as_ref().unwrap().authority,
+            BARRIER_HAZARD_AUTHORITY
+        );
+        let mapped = forecast
+            .crossing_forecast(f64::midpoint(near.price, far.price))
+            .unwrap();
+        assert!(mapped.challenger.is_some());
+
+        let mut same_day = artifact;
+        same_day.training_cutoff_date = forecast.decision_timestamp.date_naive().to_string();
+        assert!(matches!(
+            attach_barrier_hazard_challenger(&mut forecast, &same_day),
+            Err(TastyCastError::InvalidBarrierModel)
+        ));
     }
 }

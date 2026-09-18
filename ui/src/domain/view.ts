@@ -97,6 +97,16 @@ export interface BarrierHorizonProbabilityView {
   probabilityTerminalCross: number
 }
 
+export interface BarrierChallengerForecastView {
+  authority: 'SHADOW_ONLY_UNCALIBRATED'
+  modelVersion: string
+  episodeCount: number
+  probabilities: BarrierHorizonProbabilityView[]
+  touchTimeP25Seconds: number | null
+  touchTimeP50Seconds: number | null
+  touchTimeP75Seconds: number | null
+}
+
 export interface BarrierForecastView {
   side: BarrierSideView
   price: number
@@ -105,6 +115,7 @@ export interface BarrierForecastView {
   touchTimeP25Seconds: number | null
   touchTimeP50Seconds: number | null
   touchTimeP75Seconds: number | null
+  challenger?: BarrierChallengerForecastView
 }
 
 export interface BarrierSurfaceView {
@@ -125,6 +136,7 @@ export interface StrikeCrossingForecastView {
   touchTimeP75Seconds: number | null
   authority: 'ANALYTICAL_BASELINE_UNCALIBRATED'
   modelVersion: string
+  challenger?: BarrierChallengerForecastView
 }
 
 export interface TastyCastView {
@@ -150,6 +162,7 @@ export interface TastyCastView {
 }
 
 export type ForecastAcceptanceDisposition = 'ACCEPTED_CALIBRATED' | 'ACCEPTED_UNCALIBRATED' | 'ABSTAIN'
+export type ForecastAcceptanceAuthority = 'RESEARCH_ACCEPTED_UNCALIBRATED' | 'CALIBRATED_FORECAST_ACCEPTED' | 'STRIKE_GATE_ELIGIBLE' | 'ABSTAIN'
 export type ForecastArchetype = 'STRONG_BULLISH' | 'MODERATE_BULLISH' | 'NEUTRAL' | 'MODERATE_BEARISH' | 'STRONG_BEARISH' | 'UNCERTAIN'
 
 export interface ForecastAcceptanceView {
@@ -158,6 +171,9 @@ export interface ForecastAcceptanceView {
   horizonSeconds: number
   policyVersion: string
   disposition: ForecastAcceptanceDisposition
+  authority?: ForecastAcceptanceAuthority
+  researchEligible?: boolean
+  strikeGateEligible?: boolean
   archetype: ForecastArchetype
   overallScore: number
   minimumScore: number
@@ -189,6 +205,10 @@ export interface CompatibilityBarrierEvidenceView {
   confidenceUpper: number | null
   authority: string
   modelVersion: string
+  challengerProbabilityTouch?: number
+  challengerTouchTimeP50Seconds?: number
+  challengerAuthority?: 'SHADOW_ONLY_UNCALIBRATED'
+  challengerModelVersion?: string
 }
 
 export interface ForecastCompatibilityEvidenceView {
@@ -394,6 +414,18 @@ export interface StrategyOpportunityView {
   rankingPolicyVersion: string
   forecastCompatibility?: ForecastCompatibilityEvidenceView
   tradeQualification?: TradeQualificationView
+  shadowHierarchicalScore?: ShadowHierarchicalScoreView
+}
+
+export interface ShadowHierarchicalScoreView {
+  forecastQuality: number
+  barrierCompatibility: number
+  structureEconomics: number
+  executionQuality: number
+  portfolioRisk: number | null
+  total: number
+  authority: 'SHADOW_ONLY_NO_EXECUTION_AUTHORITY'
+  policyVersion: string
 }
 
 export type TradeQualificationDisposition = 'SHADOW_PASS' | 'SHADOW_REJECT' | 'INDETERMINATE'

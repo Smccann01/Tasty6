@@ -10,9 +10,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use tasty6_tastycast::{AdaptiveConformalCalibrator, ReturnQuantiles};
+use tasty6_tastycast::{
+    AdaptiveConformalCalibrator, BARRIER_HAZARD_AUTHORITY, BARRIER_HAZARD_MODEL_SCHEMA_VERSION,
+    BARRIER_HAZARD_MODEL_VERSION, BARRIER_TIME_GRID_SECONDS, BarrierHazardBin,
+    BarrierHazardInterval, BarrierHazardModelArtifact, BarrierSide, ReturnQuantiles,
+};
 
-const LEARNING_SCHEMA_VERSION: u16 = 1;
+const LEARNING_SCHEMA_VERSION: u16 = 2;
 const MAX_FORECAST_EXAMPLES: i64 = 250_000;
 const MAX_FORECAST_EXAMPLES_PER_BUCKET: i64 = 5_000;
 const MAX_BARRIER_EXAMPLES: i64 = 100_000;
@@ -112,6 +116,7 @@ fn main() -> Result<()> {
     transaction.commit()?;
     connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA incremental_vacuum;")?;
     rebuild_conformal_state(&connection, &arguments.learning_root)?;
+    rebuild_barrier_hazard_model(&connection, &arguments.learning_root, &database)?;
 
     let retained_forecasts = count_rows(&connection, "forecast_examples")?;
     let retained_barriers = count_rows(&connection, "barrier_examples")?;
@@ -183,7 +188,7 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
            key TEXT PRIMARY KEY,
            value TEXT NOT NULL
          );
-         INSERT INTO metadata(key, value) VALUES('schema_version', '1')
+         INSERT INTO metadata(key, value) VALUES('schema_version', '2')
            ON CONFLICT(key) DO NOTHING;
          CREATE TABLE IF NOT EXISTS forecast_examples (
            forecast_id TEXT NOT NULL,
@@ -272,7 +277,12 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
            probability_terminal_cross REAL NOT NULL,
            touched INTEGER NOT NULL,
            first_touch_seconds REAL,
+           modeled_touch_time_p50_seconds REAL,
            brier_score REAL NOT NULL,
+           trading_date TEXT NOT NULL DEFAULT '',
+           feature_cutoff_timestamp TEXT NOT NULL DEFAULT '',
+           censor_seconds INTEGER NOT NULL DEFAULT 0,
+           event_observed INTEGER NOT NULL DEFAULT 0,
            sample_rank INTEGER NOT NULL,
            PRIMARY KEY(forecast_id, horizon_seconds, side, normalized_distance)
          );
@@ -328,11 +338,24 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
            PRIMARY KEY(structure_kind, objective)
          );",
     )?;
-    let schema: String = connection.query_row(
+    let mut schema: String = connection.query_row(
         "SELECT value FROM metadata WHERE key='schema_version'",
         [],
         |row| row.get(0),
     )?;
+    if schema == "1" {
+        connection.execute_batch(
+            "ALTER TABLE barrier_examples ADD COLUMN trading_date TEXT NOT NULL DEFAULT '';
+             ALTER TABLE barrier_examples ADD COLUMN feature_cutoff_timestamp TEXT NOT NULL DEFAULT '';
+             ALTER TABLE barrier_examples ADD COLUMN censor_seconds INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE barrier_examples ADD COLUMN event_observed INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE barrier_examples ADD COLUMN modeled_touch_time_p50_seconds REAL;
+             UPDATE barrier_examples SET censor_seconds=horizon_seconds,
+               event_observed=touched WHERE censor_seconds=0;
+             UPDATE metadata SET value='2' WHERE key='schema_version';",
+        )?;
+        "2".clone_into(&mut schema);
+    }
     if schema != LEARNING_SCHEMA_VERSION.to_string() {
         bail!("learning database schema {schema} is unsupported")
     }
@@ -522,6 +545,12 @@ fn import_barrier_outcomes(
     forecast: &Value,
     outcome: &Value,
 ) -> Result<()> {
+    let (trading_date, feature_cutoff_timestamp): (String, String) = connection.query_row(
+        "SELECT trading_date,decision_timestamp FROM forecast_examples
+         WHERE forecast_id=?1 AND horizon_seconds=?2",
+        params![forecast_id, horizon_seconds],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
     let Some(surface_barriers) = forecast
         .get("barrierSurface")
         .and_then(|surface| surface.get("barriers"))
@@ -568,15 +597,21 @@ fn import_barrier_outcomes(
             "INSERT INTO barrier_examples(
                forecast_id,horizon_seconds,side,normalized_distance,barrier_price,
                probability_touch,probability_terminal_cross,touched,first_touch_seconds,
-               brier_score,sample_rank
-             ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+               modeled_touch_time_p50_seconds,brier_score,trading_date,feature_cutoff_timestamp,censor_seconds,event_observed,
+               sample_rank
+             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
              ON CONFLICT(forecast_id,horizon_seconds,side,normalized_distance) DO UPDATE SET
                barrier_price=excluded.barrier_price,
                probability_touch=excluded.probability_touch,
                probability_terminal_cross=excluded.probability_terminal_cross,
                touched=excluded.touched,
                first_touch_seconds=excluded.first_touch_seconds,
-               brier_score=excluded.brier_score",
+               modeled_touch_time_p50_seconds=excluded.modeled_touch_time_p50_seconds,
+               brier_score=excluded.brier_score,
+               trading_date=excluded.trading_date,
+               feature_cutoff_timestamp=excluded.feature_cutoff_timestamp,
+               censor_seconds=excluded.censor_seconds,
+               event_observed=excluded.event_observed",
             params![
                 forecast_id,
                 horizon_seconds,
@@ -587,7 +622,12 @@ fn import_barrier_outcomes(
                 required_f64(probability, "probabilityTerminalCross")?,
                 i64::from(touched),
                 optional_f64(actual, "firstTouchSeconds")?,
+                optional_f64(modeled, "touchTimeP50Seconds")?,
                 (probability_touch - observed).powi(2),
+                trading_date,
+                feature_cutoff_timestamp,
+                horizon_seconds,
+                i64::from(touched),
                 sample_rank(&identity),
             ],
         )?;
@@ -1009,6 +1049,151 @@ fn rebuild_conformal_state(connection: &Connection, learning_root: &Path) -> Res
     )
 }
 
+#[derive(Clone, Copy, Debug)]
+struct HazardEpisode {
+    censor_seconds: u32,
+    first_touch_seconds: Option<f64>,
+}
+
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+fn rebuild_barrier_hazard_model(
+    connection: &Connection,
+    learning_root: &Path,
+    database: &Path,
+) -> Result<()> {
+    let mut statement = connection.prepare(
+        "SELECT b.forecast_id,b.side,b.normalized_distance,
+                MAX(CASE WHEN b.censor_seconds > 0 THEN b.censor_seconds
+                         ELSE b.horizon_seconds END) AS censor_seconds,
+                MIN(b.first_touch_seconds) AS first_touch_seconds
+         FROM barrier_examples b
+         GROUP BY b.forecast_id,b.side,b.normalized_distance
+         ORDER BY b.side,b.normalized_distance,b.forecast_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(1)?,
+            row.get::<_, f64>(2)?,
+            HazardEpisode {
+                censor_seconds: u32::try_from(row.get::<_, i64>(3)?).unwrap_or_default(),
+                first_touch_seconds: row.get(4)?,
+            },
+        ))
+    })?;
+    let mut grouped = BTreeMap::<(String, String), Vec<HazardEpisode>>::new();
+    for row in rows {
+        let (side, distance, episode) = row?;
+        let distance_key = format!("{distance:.6}");
+        grouped
+            .entry((side, distance_key))
+            .or_default()
+            .push(episode);
+    }
+    let artifact_path = learning_root.join("barrier-hazard-shadow.json");
+    if grouped.is_empty() {
+        if artifact_path.is_file() {
+            fs::remove_file(artifact_path)?;
+        }
+        return Ok(());
+    }
+    let training_cutoff_date: String = connection.query_row(
+        "SELECT MAX(f.trading_date) FROM forecast_examples f
+         WHERE EXISTS(SELECT 1 FROM barrier_examples b WHERE b.forecast_id=f.forecast_id)",
+        [],
+        |row| row.get(0),
+    )?;
+    validate_date(&training_cutoff_date)?;
+    let evidence_days = u64::try_from(connection.query_row::<i64, _, _>(
+        "SELECT COUNT(DISTINCT f.trading_date) FROM forecast_examples f
+         WHERE EXISTS(SELECT 1 FROM barrier_examples b WHERE b.forecast_id=f.forecast_id)",
+        [],
+        |row| row.get(0),
+    )?)?;
+    let mut bins = Vec::new();
+    let mut total_episodes = 0_u64;
+    for ((side, distance_key), episodes) in grouped {
+        let side = match side.as_str() {
+            "UPSIDE" => BarrierSide::Upside,
+            "DOWNSIDE" => BarrierSide::Downside,
+            _ => bail!("barrier learning evidence has invalid side"),
+        };
+        let episode_count = u64::try_from(episodes.len())?;
+        total_episodes = total_episodes.saturating_add(episode_count);
+        let mut intervals = Vec::new();
+        let mut start_seconds = 0_u32;
+        for end_seconds in BARRIER_TIME_GRID_SECONDS {
+            let mut at_risk = 0_u64;
+            let mut events = 0_u64;
+            for episode in &episodes {
+                let touch = episode.first_touch_seconds;
+                let event_in_interval = touch.is_some_and(|seconds| {
+                    seconds > f64::from(start_seconds) && seconds <= f64::from(end_seconds)
+                });
+                let survived_to_start =
+                    touch.is_none_or(|seconds| seconds > f64::from(start_seconds));
+                let interval_observed = episode.censor_seconds >= end_seconds || event_in_interval;
+                if survived_to_start && interval_observed {
+                    at_risk = at_risk.saturating_add(1);
+                    events = events.saturating_add(u64::from(event_in_interval));
+                }
+            }
+            if at_risk == 0 {
+                break;
+            }
+            let probability = events as f64 / at_risk as f64;
+            let (confidence_lower, confidence_upper) = wilson_interval(probability, at_risk);
+            intervals.push(BarrierHazardInterval {
+                start_seconds,
+                end_seconds,
+                at_risk,
+                events,
+                hazard_probability: probability,
+                confidence_lower,
+                confidence_upper,
+            });
+            start_seconds = end_seconds;
+        }
+        if !intervals.is_empty() {
+            bins.push(BarrierHazardBin {
+                side,
+                normalized_distance: distance_key.parse()?,
+                episode_count,
+                intervals,
+            });
+        }
+    }
+    let artifact = BarrierHazardModelArtifact {
+        schema_version: BARRIER_HAZARD_MODEL_SCHEMA_VERSION,
+        status: "SHADOW".to_owned(),
+        authority: BARRIER_HAZARD_AUTHORITY.to_owned(),
+        model_version: BARRIER_HAZARD_MODEL_VERSION.to_owned(),
+        generated_at: Utc::now(),
+        training_cutoff_date,
+        evidence_days,
+        episode_count: total_episodes,
+        source_database_sha256: sha256_file(database)?,
+        bins,
+    };
+    atomic_json(&artifact_path, &artifact)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn wilson_interval(probability: f64, samples: u64) -> (f64, f64) {
+    let n = samples as f64;
+    if n <= 0.0 {
+        return (0.0, 1.0);
+    }
+    let z = 1.959_963_984_540_054_f64;
+    let denominator = 1.0 + z * z / n;
+    let center = (probability + z * z / (2.0 * n)) / denominator;
+    let margin =
+        z * ((probability * (1.0 - probability) / n + z * z / (4.0 * n * n)).sqrt()) / denominator;
+    (
+        (center - margin).clamp(0.0, 1.0),
+        (center + margin).clamp(0.0, 1.0),
+    )
+}
+
 fn rebuild_skill_maps(connection: &Connection) -> Result<()> {
     connection.execute_batch(
         "DELETE FROM forecast_skill;
@@ -1357,5 +1542,63 @@ mod tests {
         assert_eq!(sample_rank("forecast/1"), sample_rank("forecast/1"));
         assert_ne!(sample_rank("forecast/1"), sample_rank("forecast/2"));
         assert!(sample_rank("forecast/1") >= 0);
+    }
+
+    #[test]
+    fn barrier_hazard_artifact_uses_censored_first_touch_episodes() {
+        let directory = tempdir().unwrap();
+        let database = directory.path().join("learning.sqlite");
+        let connection = Connection::open(&database).unwrap();
+        initialize_schema(&connection).unwrap();
+        for (index, date, first_touch) in
+            [(1, "2026-09-16", Some(75.0_f64)), (2, "2026-09-17", None)]
+        {
+            let forecast_id = format!("forecast-{index}");
+            connection
+                .execute(
+                    "INSERT INTO forecast_examples(
+                       forecast_id,horizon_seconds,session_id,trading_date,symbol,
+                       decision_timestamp,ensemble_version,config_hash,regime,quality,
+                       probability_up,expected_return,direction_agreement,forecast_dispersion,
+                       sample_rank,forecast_payload_zstd
+                     ) VALUES(?1,1800,'s',?2,'AMD',?3,'e','c','TREND_UP','HIGH',
+                              0.7,0.01,0.8,0.1,?4,X'00')",
+                    params![forecast_id, date, format!("{date}T14:30:00Z"), index],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO barrier_examples(
+                       forecast_id,horizon_seconds,side,normalized_distance,barrier_price,
+                       probability_touch,probability_terminal_cross,touched,first_touch_seconds,
+                       modeled_touch_time_p50_seconds,brier_score,trading_date,
+                       feature_cutoff_timestamp,censor_seconds,event_observed,sample_rank
+                     ) VALUES(?1,1800,'UPSIDE',1.0,101.0,0.4,0.2,?2,?3,120.0,0.16,
+                              ?4,?5,1800,?2,?6)",
+                    params![
+                        forecast_id,
+                        i64::from(first_touch.is_some()),
+                        first_touch,
+                        date,
+                        format!("{date}T14:30:00Z"),
+                        index,
+                    ],
+                )
+                .unwrap();
+        }
+        connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        rebuild_barrier_hazard_model(&connection, directory.path(), &database).unwrap();
+        let artifact: BarrierHazardModelArtifact = serde_json::from_slice(
+            &fs::read(directory.path().join("barrier-hazard-shadow.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(artifact.authority, BARRIER_HAZARD_AUTHORITY);
+        assert_eq!(artifact.episode_count, 2);
+        assert_eq!(artifact.training_cutoff_date, "2026-09-17");
+        assert_eq!(artifact.bins.len(), 1);
+        assert_eq!(artifact.bins[0].intervals[0].end_seconds, 30);
+        assert_eq!(artifact.bins[0].intervals[2].events, 1);
     }
 }

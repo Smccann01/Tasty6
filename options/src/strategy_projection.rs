@@ -6,6 +6,19 @@ use crate::{
 };
 use serde::Serialize;
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShadowHierarchicalScore {
+    pub forecast_quality: f64,
+    pub barrier_compatibility: f64,
+    pub structure_economics: f64,
+    pub execution_quality: f64,
+    pub portfolio_risk: Option<f64>,
+    pub total: f64,
+    pub authority: &'static str,
+    pub policy_version: &'static str,
+}
+
 /// Read-only strategy evidence for the operating UI. Probabilities and P&L are copied from the
 /// frozen contract/spread evaluations; this layer only performs versioned cross-strategy ranking.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -42,6 +55,9 @@ pub struct StrategyOpportunityUiView {
     pub trade_qualification_input: Option<TradeQualificationInput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trade_qualification: Option<TradeQualificationResult>,
+    /// Observational hierarchy only. It cannot alter candidate eligibility or SIM selection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow_hierarchical_score: Option<ShadowHierarchicalScore>,
 }
 
 /// Produces one comparable opportunity population from single-leg and defined-risk evidence that
@@ -144,6 +160,7 @@ fn single_contract_opportunity(
         forecast_compatibility: None,
         trade_qualification_input: None,
         trade_qualification: None,
+        shadow_hierarchical_score: None,
     }
 }
 
@@ -202,6 +219,60 @@ fn spread_opportunity(
         forecast_compatibility: None,
         trade_qualification_input: None,
         trade_qualification: None,
+        shadow_hierarchical_score: None,
+    }
+}
+
+/// Scores the causal decision hierarchy without feeding it back into execution. Portfolio risk is
+/// intentionally absent here because it belongs to the later SIM risk-policy gate.
+#[must_use]
+pub fn score_shadow_hierarchy(
+    opportunity: &StrategyOpportunityUiView,
+    forecast_quality: f64,
+) -> ShadowHierarchicalScore {
+    let compatibility = opportunity
+        .forecast_compatibility
+        .as_ref()
+        .map_or(0.5, |evidence| match evidence.fit {
+            crate::ForecastFit::High => 1.0,
+            crate::ForecastFit::Medium => 0.70,
+            crate::ForecastFit::Low => 0.20,
+            crate::ForecastFit::Indeterminate => 0.50,
+        });
+    let target_advantage = opportunity
+        .probability_target
+        .zip(opportunity.probability_stop)
+        .map_or(0.5, |(target, stop)| (0.5 + target - stop).clamp(0.0, 1.0));
+    let structure = (0.45 * opportunity.modeled_probability_profit
+        + 0.35 * opportunity.expected_return_on_risk.clamp(0.0, 1.0)
+        + 0.20 * target_advantage)
+        .clamp(0.0, 1.0);
+    let execution = opportunity
+        .trade_qualification
+        .as_ref()
+        .map_or(0.0, |qualification| {
+            qualification.overall_score.clamp(0.0, 1.0)
+        });
+    let stages = [
+        forecast_quality.clamp(0.0, 1.0),
+        compatibility,
+        structure,
+        execution,
+    ];
+    let total = stages
+        .iter()
+        .copied()
+        .product::<f64>()
+        .powf(1.0 / stages.len() as f64);
+    ShadowHierarchicalScore {
+        forecast_quality: stages[0],
+        barrier_compatibility: stages[1],
+        structure_economics: stages[2],
+        execution_quality: stages[3],
+        portfolio_risk: None,
+        total,
+        authority: "SHADOW_ONLY_NO_EXECUTION_AUTHORITY",
+        policy_version: "TASTY6_HIERARCHICAL_CANDIDATE_SHADOW_V1",
     }
 }
 

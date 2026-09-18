@@ -109,12 +109,21 @@ if [[ ! -s "${NORMALIZED_JOURNAL}" ]]; then
   exit 1
 fi
 
+BARRIER_HAZARD_ARGS=()
+if [[ -f "${LEARNING_ROOT}/barrier-hazard-shadow.json" ]]; then
+  BARRIER_HAZARD_ARGS=(
+    --barrier-hazard-model
+    "${LEARNING_ROOT}/barrier-hazard-shadow.json"
+  )
+fi
+
 "${BIN_DIR}/tasty6-forecast-sidecar" \
   "${NORMALIZED_JOURNAL}" \
   --state-dir "${TASTYCAST_STATE}" \
   --symbols-file "${REPOSITORY_DIR}/config/mover-universe.txt" \
   --focus-file "${TASTYCAST_STATE}/focus.json" \
   --learning-state-dir "${LEARNING_ROOT}/calibration" \
+  "${BARRIER_HAZARD_ARGS[@]}" \
   --primary-symbol "${PRIMARY_SYMBOL}" \
   --decision-interval-seconds 15 \
   --duration-seconds "$((DURATION_SECONDS + 120))" \

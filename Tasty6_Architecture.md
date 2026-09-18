@@ -142,11 +142,11 @@ names.
 | Raw replay | Implemented | Repeatability marker PASS | Available by CLI, not running continuously |
 | Normalized replay | Implemented | Equivalent/repeatable marker PASS | Available by CLI, not running continuously |
 | Journal, manifests, archives, bounded readers, session storage report | Implemented and tested | Large-file bounded-memory measurements and migration report retained | End-of-session learning compilation and verified transient deletion are automatic |
-| Bounded cross-session learning store | Implemented: compressed forecast/outcome joins, normalized barrier-touch examples, completed-trade examples, terminal/barrier/trade skill maps, shared conformal state, and daily reports | 74,552 pre-V3 forecast examples, nineteen completed SIM trades, four 512-observation conformal buckets, and migration hashes/report retained; barrier examples begin with the next V3 session | Loaded by the next scheduled sidecar; evidence remains unvalidated and grants no promotion authority |
+| Bounded cross-session learning store | Implemented: compressed forecast/outcome joins, explicit censored barrier-survival examples, completed-trade examples, terminal/barrier/trade skill maps, shared conformal state, a discrete-time hazard challenger artifact, and daily reports | The schema records trading date, feature cutoff, censor time, event observation, first-touch time, and modeled median touch time; all populations remain hard-bounded | Loaded by the next scheduled sidecar only when its training cutoff predates the forecast; evidence remains shadow-only and grants no promotion authority |
 | Mover ranking and daily 10-up/10-down roster | Implemented and replay-exercised | Raw/normalized mover equivalence PASS | Stopped between sessions; complete-session rotation qualification remains open |
 | Dynamic focused-option subscription state machine | Implemented and connected in-process to `DailyMoverTracker` | Unit/protocol tests, closed-market connectivity smoke, and current regular-hours admissions/hydration exercised | Enabled by default; end-of-session rotation/reconnect/replay qualification is still open |
 | Prediction dispositions and baseline forecasts | Implemented and replay-exercised | Stream completeness demonstrated on retained runs | Published predictions are explicitly unvalidated |
-| `TastyCast` causal ensemble sidecar | V1 ensemble, V2.0 bounded adaptive conformal intervals, V2.1 causal cross-market features, and V3.0 analytical first-passage surfaces are implemented and tested; all preserve immutable forecast/outcome lineage and four horizons | Unit tests enforce strike-distance/time monotonicity and touch ≥ terminal-cross; live exact-strike projection and responsive Strike Map UI are staged | V3 is an `ANALYTICAL_BASELINE_UNCALIBRATED`, not a learned survival model. Boosted, temporal, foundation, and calibrated barrier members have no authority or nonzero weight. |
+| `TastyCast` causal ensemble sidecar | V1 ensemble, V2.0 bounded adaptive conformal intervals, V2.1 causal cross-market features, V3.0 analytical first-passage surfaces, and a V3.1 empirical discrete-hazard challenger are implemented and tested | The analytical control publishes a 30s–30m barrier grid; prior-day challenger evidence is attached and interpolated to real strikes as `SHADOW_ONLY_UNCALIBRATED` | The challenger has no pruning, ensemble-weight, SIM-selection, promotion, or broker authority. Boosted, temporal, and foundation members remain unavailable. |
 | Delayed outcomes and forecast metrics | Terminal scores plus realized path volatility, upside/downside excursion, forecast-aligned MFE/MAE, source-cross pattern, interquartile touch/first-touch, terminal direction, every standardized barrier touch, and first-touch time are implemented | Unit-tested; normalized bounded barrier examples and Brier skill maps start with the next clean session | No multi-regime barrier calibration or learned first-passage claim |
 | Immutable `ScenarioSet` and option repricing | Implemented, tested, and connected to the live read-only session engine | Fresh real quote/Greek frames have produced lineage-consistent contract projections for admitted movers; SPY remains blocked when Greeks are stale | Selected admitted movers publish authoritative `SCENARIO_EVALUATED_UNCALIBRATED` contracts; stale symbols remain reference-only |
 | Forecast acceptance and archetype | Implemented and tested as `TASTYCAST_FORECAST_ACCEPTANCE_V1`; it uses only causal underlying-forecast evidence and cannot inspect option economics | Unit and UI contract tests cover accepted/abstained decisions, score integrity, lineage, and fail-closed legacy payloads | Staged for the next clean scheduled session; the completed prior session predates this release |
@@ -825,7 +825,8 @@ Chronological holdout, purge/embargo, regime stability, multiple-testing correct
 
 TastyCast V3.0 augments terminal price distributions with a standardized first-passage surface. It
 does not train one model per literal option strike. Each immutable forecast publishes upside and
-downside barriers at `0.5σ` through `3.0σ` and evaluates every available 1/5/15/30-minute horizon:
+downside barriers at `0.5σ` through `3.0σ` and evaluates a dedicated barrier grid at
+30s/1m/2m/3m/5m/7.5m/10m/15m/20m/30m:
 
 ```text
 P(touch barrier by horizon)
@@ -852,11 +853,23 @@ exit policy.
 
 The sidecar observes the actual intrahorizon stream for every published standardized barrier and
 emits immutable `touched` plus `firstTouchSeconds` labels when each horizon matures. The bounded
-learning compiler normalizes these into `barrier_examples`, caps every
+learning compiler normalizes these into schema-V2 `barrier_examples`, explicitly records the
+feature cutoff, censor time, event-observed flag, first-touch time, and modeled median touch time, caps every
 `horizon × side × distance` bucket at 2,000 observations and the total at 100,000, and rebuilds
-modeled-versus-realized touch rates and Brier skill. This retained interpretation is the input for
-a future chronologically trained hazard/survival challenger; raw daily market journals remain
-transient.
+modeled-versus-realized touch rates and Brier skill. It also trains a bounded nonparametric
+discrete-time hazard challenger over the dedicated time grid. The artifact is
+`TASTYCAST_EMPIRICAL_DISCRETE_HAZARD_V1`, carries its database digest and training cutoff, and can
+attach only to a forecast on a later trading date. The analytical values remain the control;
+challenger cumulative-touch and conditional-touch-time values are separate shadow evidence and
+receive no execution or pruning authority. Raw daily market journals remain transient.
+
+Compatibility calibration uses sample-count-weighted PAVA rather than sequential clipping. It
+alternates the two required monotone projections—probability decreases with distance and increases
+with horizon—and evaluates the fitted surface on the chronologically later holdout dates. Reports
+include analytical and calibrated Brier score, discrete integrated Brier score, touch-time MAE,
+false-prune evidence, rejected positive-EV rate, and estimated evaluations saved. An activation
+cannot pass without a chronological holdout or when calibrated Brier fails to beat the analytical
+control.
 
 Current one-second normalized observations can miss an intrasecond excursion. Therefore V3.0
 labels are observation-stream touches, not tick-perfect exchange high/low truth. Trade/high-frequency
@@ -876,12 +889,22 @@ forecast_id
 horizon_seconds
 policy_version
 disposition
+authority
+research_eligible
+strike_gate_eligible
 forecast_archetype
 overall_score
 minimum_score
 component_scores
 reason_codes
 ```
+
+The disposition remains compatible with the existing acceptance contract, while authority is now
+explicitly separated into `RESEARCH_ACCEPTED_UNCALIBRATED`, `CALIBRATED_FORECAST_ACCEPTED`,
+`STRIKE_GATE_ELIGIBLE`, or `ABSTAIN`. Interval calibration alone never promotes direction
+probability. `STRIKE_GATE_ELIGIBLE` is projected only when an accepted parent forecast is paired
+with a currently valid qualified HARD compatibility activation; otherwise the research path may
+continue but hard pruning remains unavailable.
 
 The V1 score is deliberately decomposable rather than magical:
 
@@ -1580,6 +1603,10 @@ socket. The projection server validates the frame and swaps one `Arc<ProjectionS
 cache. REST and SSE read that cache; the compact files in `/run/user/<uid>/tasty6/projections`
 remain a startup/reconnect bridge. The engine never waits for the browser or projection server,
 and malformed, oversized, older, or missing generations cannot outrank journals/checkpoints.
+The publisher establishes the Unix connection before serializing the latest snapshot, so an absent
+consumer cannot cause repeated encoding of undeliverable generations. Metrics separately expose
+submitted count, last delivered generation identity, delivery count, successful connections,
+reconnections, obsolete replacements, and transport errors.
 
 Position marking, once-per-second policy decisions, five-second durable maturity samples, and
 ScenarioSet probability refresh remain distinct cadences. Performance output separates blocked

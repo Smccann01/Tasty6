@@ -36,7 +36,7 @@ export function ForecastAcceptanceBar({ acceptance }: { acceptance?: ForecastAcc
         ))}
       </div>
       <div className="acceptance-reasons">
-        <span>{acceptance.disposition.replaceAll('_', ' ')}</span>
+        <span>{(acceptance.authority ?? acceptance.disposition).replaceAll('_', ' ')}</span>
         <small>{acceptance.reasonCodes.map(label).join(' · ')}</small>
       </div>
     </section>

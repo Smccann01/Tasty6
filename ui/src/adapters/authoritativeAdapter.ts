@@ -248,6 +248,7 @@ function forecastAcceptance(value: unknown, predictionId: string | null): boolea
   if (!record(value) || !record(value.components)) return false
   const dispositions = new Set(['ACCEPTED_CALIBRATED', 'ACCEPTED_UNCALIBRATED', 'ABSTAIN'])
   const archetypes = new Set(['STRONG_BULLISH', 'MODERATE_BULLISH', 'NEUTRAL', 'MODERATE_BEARISH', 'STRONG_BEARISH', 'UNCERTAIN'])
+  const authorities = new Set(['RESEARCH_ACCEPTED_UNCALIBRATED', 'CALIBRATED_FORECAST_ACCEPTED', 'STRIKE_GATE_ELIGIBLE', 'ABSTAIN'])
   const componentsValid = probability(value.components.directionEdge)
     && probability(value.components.calibration)
     && probability(value.components.modelConsensus)
@@ -267,6 +268,10 @@ function forecastAcceptance(value: unknown, predictionId: string | null): boolea
     && Number(value.horizonSeconds) > 0
     && nonEmpty(value.policyVersion)
     && dispositions.has(disposition)
+    && (value.authority === undefined || authorities.has(String(value.authority)))
+    && (value.researchEligible === undefined || typeof value.researchEligible === 'boolean')
+    && (value.strikeGateEligible === undefined || typeof value.strikeGateEligible === 'boolean')
+    && (value.strikeGateEligible !== true || value.authority === 'STRIKE_GATE_ELIGIBLE')
     && archetypes.has(String(value.archetype))
     && Math.abs(Number(value.overallScore) - weightedScore) <= 1e-6
     && (!disposition.startsWith('ACCEPTED_') || Number(value.overallScore) >= Number(value.minimumScore))
@@ -334,6 +339,23 @@ function barrierProbability(value: unknown): boolean {
     && Number(value.probabilityTouch) >= Number(value.probabilityTerminalCross)
 }
 
+function barrierChallenger(value: unknown): boolean {
+  if (!record(value)
+    || value.authority !== 'SHADOW_ONLY_UNCALIBRATED'
+    || !nonEmpty(value.modelVersion)
+    || !nonnegativeInteger(value.episodeCount)
+    || Number(value.episodeCount) === 0
+    || !Array.isArray(value.probabilities)
+    || value.probabilities.length === 0
+    || !value.probabilities.every(barrierProbability)
+    || !nonnegativeOrNull(value.touchTimeP25Seconds)
+    || !nonnegativeOrNull(value.touchTimeP50Seconds)
+    || !nonnegativeOrNull(value.touchTimeP75Seconds)) return false
+  const probabilities = value.probabilities as Array<Record<string, unknown>>
+  return probabilities.every((item, index) => index === 0
+    || Number(item.probabilityTouch) >= Number(probabilities[index - 1]?.probabilityTouch))
+}
+
 function barrierForecast(value: unknown): boolean {
   if (!record(value)
     || (value.side !== 'UPSIDE' && value.side !== 'DOWNSIDE')
@@ -344,7 +366,8 @@ function barrierForecast(value: unknown): boolean {
     || !value.probabilities.every(barrierProbability)
     || !nonnegativeOrNull(value.touchTimeP25Seconds)
     || !nonnegativeOrNull(value.touchTimeP50Seconds)
-    || !nonnegativeOrNull(value.touchTimeP75Seconds)) return false
+    || !nonnegativeOrNull(value.touchTimeP75Seconds)
+    || (value.challenger !== undefined && !barrierChallenger(value.challenger))) return false
   const probabilities = value.probabilities as Array<Record<string, unknown>>
   return probabilities.every((item, index) => index === 0
     || Number(item.probabilityTouch) >= Number(probabilities[index - 1]?.probabilityTouch))
@@ -387,6 +410,7 @@ function strikeCrossing(value: unknown): boolean {
     && nonnegativeOrNull(value.touchTimeP75Seconds)
     && value.authority === 'ANALYTICAL_BASELINE_UNCALIBRATED'
     && nonEmpty(value.modelVersion)
+    && (value.challenger === undefined || barrierChallenger(value.challenger))
 }
 
 function tastycastCalibration(value: unknown): boolean {
@@ -779,8 +803,21 @@ function strategyOpportunity(value: unknown): value is StrategyOpportunityView {
     && nonEmpty(item.rankingPolicyVersion)
     && (item.forecastCompatibility === undefined || forecastCompatibilityEvidence(item.forecastCompatibility, item.candidateId))
     && (item.tradeQualification === undefined || tradeQualification(item.tradeQualification, item))
+    && (item.shadowHierarchicalScore === undefined || shadowHierarchicalScore(item.shadowHierarchicalScore))
     && (!isSingle || (item.legs[0].action === 'BUY'
       && item.legs[0].side === (item.kind === 'LONG_CALL' ? 'CALL' : 'PUT')))
+}
+
+function shadowHierarchicalScore(value: unknown): boolean {
+  return record(value)
+    && probability(value.forecastQuality)
+    && probability(value.barrierCompatibility)
+    && probability(value.structureEconomics)
+    && probability(value.executionQuality)
+    && probabilityOrNull(value.portfolioRisk)
+    && probability(value.total)
+    && value.authority === 'SHADOW_ONLY_NO_EXECUTION_AUTHORITY'
+    && nonEmpty(value.policyVersion)
 }
 
 function tradeQualification(value: unknown, opportunity: StrategyOpportunityView): boolean {
@@ -831,6 +868,10 @@ function compatibilityBarrier(value: unknown): boolean {
     && probabilityOrNull(value.confidenceUpper)
     && nonEmpty(value.authority)
     && nonEmpty(value.modelVersion)
+    && (value.challengerProbabilityTouch === undefined || probability(value.challengerProbabilityTouch))
+    && (value.challengerTouchTimeP50Seconds === undefined || nonnegativeOrNull(value.challengerTouchTimeP50Seconds))
+    && (value.challengerAuthority === undefined || value.challengerAuthority === 'SHADOW_ONLY_UNCALIBRATED')
+    && (value.challengerModelVersion === undefined || nonEmpty(value.challengerModelVersion))
 }
 
 function forecastCompatibilityEvidence(value: unknown, candidateId?: string): value is ForecastCompatibilityEvidenceView {

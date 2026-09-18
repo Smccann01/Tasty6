@@ -31,7 +31,7 @@ use tasty6_options::{
     TradeQualificationInput, TradeQualificationPolicy, apply_barrier_calibration,
     assess_forecast_compatibility, evaluate_spreads, generate_spreads, model_option_scenario,
     project_contracts_for_ui, project_strategy_opportunities, project_uncalibrated_spreads_for_ui,
-    qualify_trade,
+    qualify_trade, score_shadow_hierarchy,
 };
 use tasty6_platform::{PerformanceMode, PerformanceMonitor};
 use tasty6_positions::{
@@ -1610,6 +1610,12 @@ impl LiveOptionSurfaces {
             .and_then(|point| point.get("p50"))
             .and_then(Value::as_f64)
             .map_or(0.0, |price| price - projection.underlying_price);
+        let forecast_quality = projection
+            .forecast_acceptance
+            .as_ref()
+            .and_then(|acceptance| acceptance.get("overallScore"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
         for opportunity in &mut strategy_opportunities {
             let input = trade_qualification_input(
                 opportunity,
@@ -1621,6 +1627,8 @@ impl LiveOptionSurfaces {
             opportunity.trade_qualification_input = Some(input.clone());
             opportunity.trade_qualification =
                 Some(qualify_trade(&input, TradeQualificationPolicy::shadow_v1()));
+            opportunity.shadow_hierarchical_score =
+                Some(score_shadow_hierarchy(opportunity, forecast_quality));
         }
         let spreads = if forecast_accepted {
             project_uncalibrated_spreads_for_ui(
@@ -2754,6 +2762,11 @@ impl SessionEngine {
                 now,
                 self.last_snapshot_at,
             )?;
+            apply_strike_gate_acceptance_authority(
+                &mut projection,
+                self.compatibility_policy,
+                self.compatibility_activation.as_ref(),
+            );
             let symbol_freshness_ms = u64::try_from(
                 (now - projection.decision_timestamp)
                     .num_milliseconds()
@@ -4008,6 +4021,18 @@ fn compatibility_barrier(
             confidence_upper: Some(1.0),
             authority: "OBSERVED_AT_DECISION".to_owned(),
             model_version: surface.version.clone(),
+            challenger_probability_touch: Some(1.0),
+            challenger_touch_time_p50_seconds: Some(0.0),
+            challenger_authority: surface
+                .barriers
+                .iter()
+                .find_map(|barrier| barrier.challenger.as_ref())
+                .map(|challenger| challenger.authority.clone()),
+            challenger_model_version: surface
+                .barriers
+                .iter()
+                .find_map(|barrier| barrier.challenger.as_ref())
+                .map(|challenger| challenger.model_version.clone()),
         };
         return Some(activation.map_or(barrier.clone(), |artifact| {
             apply_barrier_calibration(barrier, artifact)
@@ -4018,6 +4043,13 @@ fn compatibility_barrier(
         .probabilities
         .iter()
         .find(|item| item.horizon_seconds == horizon_seconds)?;
+    let challenger_horizon = crossing.challenger.as_ref().and_then(|challenger| {
+        challenger
+            .probabilities
+            .iter()
+            .find(|item| item.horizon_seconds == horizon_seconds)
+            .map(|probability| (challenger, probability))
+    });
     let barrier = CompatibilityBarrierEvidence {
         level,
         side: if upside { "UPSIDE" } else { "DOWNSIDE" },
@@ -4032,6 +4064,14 @@ fn compatibility_barrier(
         confidence_upper: None,
         authority: crossing.authority,
         model_version: crossing.model_version,
+        challenger_probability_touch: challenger_horizon
+            .map(|(_, probability)| probability.probability_touch),
+        challenger_touch_time_p50_seconds: challenger_horizon
+            .and_then(|(challenger, _)| challenger.touch_time_p50_seconds),
+        challenger_authority: challenger_horizon
+            .map(|(challenger, _)| challenger.authority.clone()),
+        challenger_model_version: challenger_horizon
+            .map(|(challenger, _)| challenger.model_version.clone()),
     };
     Some(activation.map_or(barrier.clone(), |artifact| {
         apply_barrier_calibration(barrier, artifact)
@@ -4509,6 +4549,41 @@ fn forecast_is_accepted(projection: &ReplayUiProjection) -> bool {
         .and_then(Value::as_str)
         .is_some_and(|value| matches!(value, "ACCEPTED_CALIBRATED" | "ACCEPTED_UNCALIBRATED"));
     accepted && forecast_acceptance_id(projection).is_some()
+}
+
+fn apply_strike_gate_acceptance_authority(
+    projection: &mut ReplayUiProjection,
+    policy: ForecastCompatibilityPolicy,
+    activation: Option<&ForecastCompatibilityActivation>,
+) {
+    let eligible = policy.mode == CompatibilityGateMode::Hard
+        && activation
+            .and_then(|artifact| ForecastCompatibilityPolicy::from_activation(artifact).ok())
+            .is_some_and(|qualified| qualified.mode == CompatibilityGateMode::Hard)
+        && forecast_is_accepted(projection);
+    let Some(acceptance) = projection
+        .forecast_acceptance
+        .as_mut()
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    acceptance.insert("strikeGateEligible".to_owned(), Value::Bool(eligible));
+    acceptance.insert(
+        "researchEligible".to_owned(),
+        Value::Bool(
+            acceptance
+                .get("disposition")
+                .and_then(Value::as_str)
+                .is_some_and(|value| value != "ABSTAIN"),
+        ),
+    );
+    if eligible {
+        acceptance.insert(
+            "authority".to_owned(),
+            Value::String("STRIKE_GATE_ELIGIBLE".to_owned()),
+        );
+    }
 }
 
 fn forecast_acceptance_id(projection: &ReplayUiProjection) -> Option<&str> {

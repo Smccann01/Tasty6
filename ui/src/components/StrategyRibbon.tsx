@@ -92,7 +92,7 @@ export function StrategyRibbon({
                   </td>
                   <td><strong>{legLabel(opportunity)}</strong><small>{opportunity.expiration}</small></td>
                   <td>{opportunity.tradeQualification
-                    ? <span className={`qualification-chip qualification-${opportunity.tradeQualification.disposition.toLowerCase().replace('_', '-')}`} title={opportunity.tradeQualification.reasonCodes.join(' · ')}>{qualificationLabel(opportunity.tradeQualification.disposition)} · {(opportunity.tradeQualification.overallScore * 100).toFixed(0)}</span>
+                    ? <><span className={`qualification-chip qualification-${opportunity.tradeQualification.disposition.toLowerCase().replace('_', '-')}`} title={opportunity.tradeQualification.reasonCodes.join(' · ')}>{qualificationLabel(opportunity.tradeQualification.disposition)} · {(opportunity.tradeQualification.overallScore * 100).toFixed(0)}</span>{opportunity.shadowHierarchicalScore && <small title="Forecast → barrier → economics → execution; shadow evidence only">Hierarchy {(opportunity.shadowHierarchicalScore.total * 100).toFixed(0)}</small>}</>
                     : '—'}</td>
                   <td>{opportunity.forecastCompatibility
                     ? <span className={`forecast-fit fit-${opportunity.forecastCompatibility.fit.toLowerCase()}`} title={opportunity.forecastCompatibility.reasonCodes.join(' · ')}>{opportunity.forecastCompatibility.fit} · {opportunity.forecastCompatibility.gateMode}</span>

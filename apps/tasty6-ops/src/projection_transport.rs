@@ -66,10 +66,12 @@ impl ProjectionSnapshot {
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotPublisherStats {
-    pub submitted_generations: u64,
-    pub delivered_generations: u64,
+    pub submitted_count: u64,
+    pub last_delivered_generation: u64,
+    pub delivered_count: u64,
     pub replaced_obsolete_generations: u64,
-    pub reconnects: u64,
+    pub successful_connections: u64,
+    pub reconnect_count: u64,
     pub transport_errors: u64,
 }
 
@@ -79,9 +81,11 @@ pub struct SnapshotPublisherStats {
 pub struct SnapshotPublisher {
     sender: watch::Sender<Option<Arc<ProjectionSnapshot>>>,
     submitted: Arc<AtomicU64>,
-    delivered: Arc<AtomicU64>,
+    last_delivered: Arc<AtomicU64>,
+    delivered_count: Arc<AtomicU64>,
     replaced: Arc<AtomicU64>,
-    reconnects: Arc<AtomicU64>,
+    successful_connections: Arc<AtomicU64>,
+    reconnect_count: Arc<AtomicU64>,
     errors: Arc<AtomicU64>,
 }
 
@@ -92,16 +96,20 @@ impl SnapshotPublisher {
         let publisher = Self {
             sender,
             submitted: Arc::new(AtomicU64::new(0)),
-            delivered: Arc::new(AtomicU64::new(0)),
+            last_delivered: Arc::new(AtomicU64::new(0)),
+            delivered_count: Arc::new(AtomicU64::new(0)),
             replaced: Arc::new(AtomicU64::new(0)),
-            reconnects: Arc::new(AtomicU64::new(0)),
+            successful_connections: Arc::new(AtomicU64::new(0)),
+            reconnect_count: Arc::new(AtomicU64::new(0)),
             errors: Arc::new(AtomicU64::new(0)),
         };
         tokio::spawn(run_publisher(
             socket_path,
             receiver,
-            Arc::clone(&publisher.delivered),
-            Arc::clone(&publisher.reconnects),
+            Arc::clone(&publisher.last_delivered),
+            Arc::clone(&publisher.delivered_count),
+            Arc::clone(&publisher.successful_connections),
+            Arc::clone(&publisher.reconnect_count),
             Arc::clone(&publisher.errors),
         ));
         publisher
@@ -113,7 +121,7 @@ impl SnapshotPublisher {
             .sender
             .borrow()
             .as_ref()
-            .is_some_and(|pending| pending.generation > self.delivered.load(Ordering::Acquire))
+            .is_some_and(|pending| pending.generation > self.last_delivered.load(Ordering::Acquire))
         {
             self.replaced.fetch_add(1, Ordering::Relaxed);
         }
@@ -123,10 +131,12 @@ impl SnapshotPublisher {
     #[must_use]
     pub fn stats(&self) -> SnapshotPublisherStats {
         SnapshotPublisherStats {
-            submitted_generations: self.submitted.load(Ordering::Relaxed),
-            delivered_generations: self.delivered.load(Ordering::Acquire),
+            submitted_count: self.submitted.load(Ordering::Relaxed),
+            last_delivered_generation: self.last_delivered.load(Ordering::Acquire),
+            delivered_count: self.delivered_count.load(Ordering::Relaxed),
             replaced_obsolete_generations: self.replaced.load(Ordering::Relaxed),
-            reconnects: self.reconnects.load(Ordering::Relaxed),
+            successful_connections: self.successful_connections.load(Ordering::Relaxed),
+            reconnect_count: self.reconnect_count.load(Ordering::Relaxed),
             transport_errors: self.errors.load(Ordering::Relaxed),
         }
     }
@@ -135,13 +145,45 @@ impl SnapshotPublisher {
 async fn run_publisher(
     socket_path: PathBuf,
     mut receiver: watch::Receiver<Option<Arc<ProjectionSnapshot>>>,
-    delivered: Arc<AtomicU64>,
-    reconnects: Arc<AtomicU64>,
+    last_delivered: Arc<AtomicU64>,
+    delivered_count: Arc<AtomicU64>,
+    successful_connections: Arc<AtomicU64>,
+    reconnect_count: Arc<AtomicU64>,
     errors: Arc<AtomicU64>,
 ) {
     let mut stream = None;
+    let mut has_connected = false;
     while receiver.changed().await.is_ok() {
         loop {
+            if stream.is_none() {
+                match UnixStream::connect(&socket_path).await {
+                    Ok(connected) => {
+                        stream = Some(connected);
+                        successful_connections.fetch_add(1, Ordering::Relaxed);
+                        if has_connected {
+                            reconnect_count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        has_connected = true;
+                    }
+                    Err(_) => {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            // Connection establishment deliberately precedes serialization. While the consumer is
+            // unavailable the watch channel keeps only the newest Arc, so no CPU is spent encoding
+            // presentation generations that cannot be delivered.
+            if stream.is_none() {
+                tokio::select! {
+                    changed = receiver.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+                continue;
+            }
             let Some(snapshot) = receiver.borrow_and_update().clone() else {
                 break;
             };
@@ -152,20 +194,10 @@ async fn run_publisher(
                     break;
                 }
             };
-            if stream.is_none() {
-                match UnixStream::connect(&socket_path).await {
-                    Ok(connected) => {
-                        stream = Some(connected);
-                        reconnects.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Err(_) => {
-                        errors.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
             if let Some(connected) = stream.as_mut() {
                 if write_snapshot_frame(connected, &encoded).await.is_ok() {
-                    delivered.store(snapshot.generation, Ordering::Release);
+                    last_delivered.store(snapshot.generation, Ordering::Release);
+                    delivered_count.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
                 stream = None;
@@ -265,5 +297,35 @@ mod tests {
         let error = read_snapshot_frame(&mut reader).await.unwrap_err();
         task.await.unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn publisher_stats_separate_generation_identity_from_delivery_count() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("publisher.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let publisher = SnapshotPublisher::spawn(socket);
+        publisher.publish(Arc::new(ProjectionSnapshot::new(
+            42,
+            "run-42".to_owned(),
+            Utc::now(),
+            serde_json::json!({"symbol":"SPY"}),
+            BTreeMap::new(),
+        )));
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let received = read_snapshot_frame(&mut stream).await.unwrap().unwrap();
+        assert_eq!(received.generation, 42);
+        for _ in 0..50 {
+            if publisher.stats().delivered_count == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let stats = publisher.stats();
+        assert_eq!(stats.submitted_count, 1);
+        assert_eq!(stats.last_delivered_generation, 42);
+        assert_eq!(stats.delivered_count, 1);
+        assert_eq!(stats.successful_connections, 1);
+        assert_eq!(stats.reconnect_count, 0);
     }
 }

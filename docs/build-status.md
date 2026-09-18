@@ -2,6 +2,36 @@
 
 Acceptance gates are recorded here. A later failure or contract change reopens affected gates.
 
+## 2026-09-18 learned first-passage shadow release
+
+- Expanded the analytical strike-crossing control from the four terminal forecast horizons to a
+  dedicated 30-second through 30-minute barrier-time grid. The existing terminal forecast remains
+  authoritative; the finer grid only improves path and conditional touch-time resolution.
+- Upgraded the bounded learning database to schema V2. Barrier examples now preserve trading date,
+  causal feature cutoff, censor time, event observation, first-touch time, and the analytical
+  median-touch control. The compiler builds a bounded empirical discrete-hazard artifact from
+  unique censored episodes rather than treating non-events as missing data.
+- The scheduled forecast sidecar may load only a structurally valid, prior-day artifact. It attaches
+  learned cumulative touch probabilities and touch-time quantiles as
+  `SHADOW_ONLY_UNCALIBRATED`; the learned challenger cannot change the analytical forecast,
+  candidate pruning, ranking, SIM selection, position management, or broker authority.
+- Split forecast acceptance into explicit research, calibrated, and strike-gate authority. A
+  research-accepted uncalibrated forecast remains useful for evidence collection, while hard strike
+  gating requires a current qualified HARD activation and is visible as a separate authority.
+- Replaced sequential calibration clipping with sample-weighted alternating PAVA projections over
+  barrier distance and horizon. Qualification now uses a chronological day holdout and publishes
+  analytical versus calibrated Brier score, integrated Brier score, and touch-time MAE. Promotion
+  fails closed without holdout evidence or if calibration does not beat the analytical control.
+- Added a decomposed shadow hierarchy score—forecast quality, barrier compatibility, structure
+  economics, and execution quality—to strategy projections. It is presentation/research evidence
+  only; the existing authoritative ranking and SIM policy are unchanged.
+- Hardened the RAM-first projection publisher so it connects before serializing, and separated
+  delivered generation identity from delivery count, obsolete-generation replacement, successful
+  connections, reconnects, and transport errors.
+- Rust formatting, strict workspace Clippy, the complete Rust workspace test suite, all UI tests,
+  and the production UI build pass. Chronological market evidence still has to accumulate before
+  the hazard challenger or compatibility policy can be promoted; no LIVE authority was added.
+
 ## 2026-09-18 consolidated control-plane and operator release
 
 - Added one immutable `TASTY6_OPERATING_POLICY_BUNDLE_V1` to the continuous engine. Forecast
