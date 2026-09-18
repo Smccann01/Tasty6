@@ -1,0 +1,13 @@
+[Unit]
+Description=Start Tasty 6 before the regular US market session
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 08:15:00 America/Chicago
+AccuracySec=1s
+RandomizedDelaySec=0
+Persistent=true
+Unit=tasty6-market-session.service
+
+[Install]
+WantedBy=timers.target
+

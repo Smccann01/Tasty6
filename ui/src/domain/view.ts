@@ -1,0 +1,691 @@
+export type DataState = 'REPLAY' | 'HYBRID_READ_ONLY' | 'LIVE_HEALTHY' | 'STALE' | 'UNAVAILABLE'
+export type OptionSide = 'CALL' | 'PUT'
+export type ScanMode = 'AUTO' | 'PAUSED' | 'LOCKED'
+export type BrokerWriteCapability = 'NONE' | 'CONFIRMED_ONLY'
+export type LiveGatewayState = 'UNAVAILABLE' | 'READY' | 'BLOCKED'
+export type SpreadKind = 'BULL_CALL_DEBIT' | 'BULL_PUT_CREDIT' | 'BEAR_PUT_DEBIT' | 'BEAR_CALL_CREDIT'
+export type StrategyKind = 'LONG_CALL' | 'LONG_PUT' | SpreadKind
+export type PriceEffect = 'DEBIT' | 'CREDIT'
+export type MarketHours = 'NORMAL' | 'EXTENDED'
+export type ExecutionMode = 'SIM' | 'LIVE'
+export type BrokerEnvironment = 'PROD' | 'CERT'
+export type ConnectionState = 'CONNECTED' | 'RECONNECTING' | 'DISCONNECTED' | 'REPLAY'
+export type PositionSource = 'SIM' | 'LIVE'
+export type ManagerAction = 'PENDING_MARK' | 'HOLD' | 'EXIT_REQUIRED' | 'MANAGEMENT_BLOCKED' | 'CLOSED'
+export type EvidenceAuthorityLevel = 'REFERENCE_ONLY' | 'QUOTE_FRESH' | 'GREEKS_FRESH' | 'MODEL_ELIGIBLE' | 'SCENARIO_EVALUATED' | 'CALIBRATED' | 'VALIDATED' | 'GATE_ELIGIBLE'
+
+export interface OperatingContextSelection {
+  marketHours: MarketHours
+  executionMode: ExecutionMode
+  brokerEnvironment: BrokerEnvironment
+}
+
+export interface OperatingContextView extends OperatingContextSelection {
+  connectionState: ConnectionState
+  latencyMs: number | null
+  latencySource: 'BROKER_ROUND_TRIP' | null
+  measuredAt: string | null
+}
+
+export interface LiveControlView {
+  brokerWriteCapability: BrokerWriteCapability
+  gatewayState: LiveGatewayState
+  armRequired: true
+  armTtlSeconds: number
+  armEndpoint: string | null
+  gateDecisionId: string | null
+  orderFingerprint: string | null
+}
+
+export interface PricePoint {
+  minute: number
+  price: number
+}
+
+export interface ForecastPoint extends PricePoint {
+  p10: number
+  p25: number
+  p50: number
+  p75: number
+  p90: number
+}
+
+export type TastyCastRegime = 'TREND_UP' | 'TREND_DOWN' | 'MEAN_REVERTING' | 'HIGH_VOLATILITY' | 'LOW_VOLATILITY' | 'EVENT_SHOCK' | 'CHOP'
+export type TastyCastQuality = 'HIGH' | 'MEDIUM' | 'LOW' | 'ABSTAIN'
+
+export interface TastyCastMemberView {
+  model: string
+  modelVersion: string
+  status: 'ACTIVE' | 'UNAVAILABLE'
+  reason: string | null
+  probabilityUp: number | null
+  expectedReturn: number | null
+  returnSigma: number | null
+  weight: number
+}
+
+export interface TastyCastHorizonCalibrationView {
+  version: string
+  status: 'WARMING' | 'ACTIVE'
+  sampleSize: number
+  minimumSamples: number
+  trailingRaw80Coverage: number | null
+  trailingServed80Coverage: number | null
+  trailingRaw50Coverage: number | null
+  trailingServed50Coverage: number | null
+  calibrated80HalfWidth: number | null
+  calibrated50HalfWidth: number | null
+}
+
+export interface TastyCastHorizonView {
+  horizonSeconds: number
+  probabilityUp: number
+  expectedReturn: number
+  expectedPrice: number
+  directionAgreement: number
+  forecastDispersion: number
+  members: TastyCastMemberView[]
+  path: ForecastPoint[]
+  calibration?: TastyCastHorizonCalibrationView
+}
+
+export type BarrierSideView = 'UPSIDE' | 'DOWNSIDE'
+
+export interface BarrierHorizonProbabilityView {
+  horizonSeconds: number
+  probabilityTouch: number
+  probabilityTerminalCross: number
+}
+
+export interface BarrierForecastView {
+  side: BarrierSideView
+  price: number
+  normalizedDistance: number
+  probabilities: BarrierHorizonProbabilityView[]
+  touchTimeP25Seconds: number | null
+  touchTimeP50Seconds: number | null
+  touchTimeP75Seconds: number | null
+}
+
+export interface BarrierSurfaceView {
+  version: string
+  authority: 'ANALYTICAL_BASELINE_UNCALIBRATED'
+  referenceHorizonSeconds: number
+  referenceVolatility: number
+  barriers: BarrierForecastView[]
+}
+
+export interface StrikeCrossingForecastView {
+  strike: number
+  side: BarrierSideView
+  normalizedDistance: number
+  probabilities: BarrierHorizonProbabilityView[]
+  touchTimeP25Seconds: number | null
+  touchTimeP50Seconds: number | null
+  touchTimeP75Seconds: number | null
+  authority: 'ANALYTICAL_BASELINE_UNCALIBRATED'
+  modelVersion: string
+}
+
+export interface TastyCastView {
+  forecastId: string
+  symbol: string
+  decisionTimestamp: string
+  sourceSnapshotId: string
+  sourcePriceTimestamp: string
+  sourcePrice: number
+  sourceSampleCount: number
+  sourceAgeMs: number
+  regime: TastyCastRegime
+  regimeConfidence: number
+  quality: TastyCastQuality
+  qualityReason: string
+  ensembleVersion: string
+  weightPolicyVersion: string
+  calibrationVersion: string
+  calibrationSnapshotId?: string
+  barrierSurface?: BarrierSurfaceView
+  strikeMap?: StrikeCrossingForecastView[]
+  horizons: TastyCastHorizonView[]
+}
+
+export type ForecastAcceptanceDisposition = 'ACCEPTED_CALIBRATED' | 'ACCEPTED_UNCALIBRATED' | 'ABSTAIN'
+export type ForecastArchetype = 'STRONG_BULLISH' | 'MODERATE_BULLISH' | 'NEUTRAL' | 'MODERATE_BEARISH' | 'STRONG_BEARISH' | 'UNCERTAIN'
+
+export interface ForecastAcceptanceView {
+  acceptanceId: string
+  forecastId: string
+  horizonSeconds: number
+  policyVersion: string
+  disposition: ForecastAcceptanceDisposition
+  archetype: ForecastArchetype
+  overallScore: number
+  minimumScore: number
+  components: {
+    directionEdge: number
+    calibration: number
+    modelConsensus: number
+    regimeConfidence: number
+    dataQuality: number
+  }
+  reasonCodes: string[]
+}
+
+export type CompatibilityDisposition = 'PASS' | 'SHADOW_REJECT' | 'REJECT' | 'INDETERMINATE'
+export type CompatibilityGateMode = 'SHADOW' | 'SOFT' | 'HARD'
+export type ForecastFit = 'HIGH' | 'MEDIUM' | 'LOW' | 'INDETERMINATE'
+
+export interface CompatibilityBarrierEvidenceView {
+  level: 'ECONOMIC_BREAKEVEN' | 'STRIKE' | 'SHORT_STRIKE'
+  side: 'UPSIDE' | 'DOWNSIDE'
+  price: number
+  normalizedDistance: number
+  horizonSeconds: number
+  rawProbabilityTouch: number
+  probabilityTouch: number
+  probabilityTerminalCross: number
+  touchTimeP50Seconds: number | null
+  confidenceLower: number | null
+  confidenceUpper: number | null
+  authority: string
+  modelVersion: string
+}
+
+export interface ForecastCompatibilityEvidenceView {
+  compatibilityId: string
+  forecastId: string
+  snapshotId: string
+  candidateId: string
+  structureKind: StrategyKind
+  objective: 'REACH_ECONOMIC_BREAKEVEN' | 'DEFEND_ECONOMIC_BREAKEVEN'
+  fit: ForecastFit
+  disposition: CompatibilityDisposition
+  gateMode: CompatibilityGateMode
+  gateEligible: boolean
+  primaryBarrier: CompatibilityBarrierEvidenceView | null
+  secondaryBarrier: CompatibilityBarrierEvidenceView | null
+  reasonCodes: string[]
+  policyVersion: string
+}
+
+export interface ForecastCompatibilitySummaryView {
+  gateMode: CompatibilityGateMode
+  policyVersion: string
+  authority: string
+  observations: number
+  passes: number
+  shadowRejections: number
+  indeterminate: number
+  gateEligible: boolean
+  evidence: ForecastCompatibilityEvidenceView[]
+}
+
+export interface PnlForecastPoint {
+  minute: number
+  p10: number
+  p25: number
+  p50: number
+  p75: number
+  p90: number
+}
+
+export interface MoverView {
+  symbol: string
+  direction?: 'UP' | 'DOWN' | 'FLAT'
+  rank: number
+  previousRank: number
+  price: number
+  changePercent: number
+  modelUpProbability: number | null
+  freshnessMs: number
+  sparkline: number[]
+  status?: string
+  windowSeconds?: number
+}
+
+export interface ContractView {
+  candidateId: string
+  scenarioSetId: string
+  authorityLevel: EvidenceAuthorityLevel
+  contractId: string
+  comparisonPairId: string
+  side: OptionSide
+  strike: number
+  expiration: string
+  bid: number
+  ask: number
+  breakeven: number
+  pProfitAtHorizonAfterCost: number
+  pProfitAtExpirationAfterCost: number | null
+  pTargetBeforeStopAfterCost: number | null
+  expectedPnl: number
+  expectedReturn: number
+  maxLoss?: number
+  delta: number
+  gamma: number
+  theta: number
+  vega: number
+  impliedVolatility: number
+  quoteAgeSeconds: number
+  greeksAgeSeconds: number
+  liquidityScore: number
+  candidateScore: number
+  pricingModelVersion: string
+  costPolicyVersion: string
+  scenarioPolicyVersion: string
+  pnlForecast: PnlForecastPoint[]
+}
+
+export interface OptionReferenceView {
+  contractId: string
+  side: OptionSide
+  strike: number
+  expiration: string
+  capturedAt: string
+}
+
+export interface ContractPairView {
+  pairId: string
+  call: ContractView
+  put: ContractView
+}
+
+/**
+ * A display-only pair built from a captured chain. It proves that both contract
+ * identifiers existed at the point-in-time snapshot, but carries no pricing or
+ * profitability authority. The UI may draw these strike levels; it must not
+ * derive premiums, breakevens, POP, EV, or P&L fans from them.
+ */
+export interface OptionReferencePairView {
+  pairId: string
+  call: OptionReferenceView
+  put: OptionReferenceView
+}
+
+export interface SpreadLegView {
+  contractId: string
+  action: 'BUY' | 'SELL'
+  side: OptionSide
+  strike: number
+  quantity: number
+}
+
+export interface SpreadView {
+  evaluationId: string
+  candidateId: string
+  /** Mandatory on forecast-first producer versions; optional only for retained legacy replay data. */
+  forecastAcceptanceId?: string
+  scenarioSetId: string
+  authorityLevel: EvidenceAuthorityLevel
+  kind: SpreadKind
+  expiration: string
+  priceEffect: PriceEffect
+  netPrice: number
+  width: number
+  breakeven: number
+  maxLoss: number
+  maxProfit: number
+  longLeg: SpreadLegView
+  shortLeg: SpreadLegView
+  rawProbabilityProfit: number
+  calibratedProbabilityProfit: number | null
+  calibrationSampleSize: number | null
+  calibrationError: number | null
+  probabilityTarget: number
+  probabilityStop: number
+  probabilityInvalidation: number
+  probabilityTimeExit: number
+  expectedPnl: number
+  medianPnl: number
+  pnlQuantiles: {
+    p05: number
+    p25: number
+    p50: number
+    p75: number
+    p95: number
+  }
+  expectedShortfall05: number
+  expectedReturnOnRisk: number
+  payoffZones: {
+    maxProfit: number
+    profitBelowMax: number
+    lossAboveMaxLoss: number
+    maxLoss: number
+  }
+  liquidityScore: number
+  fillUncertainty: number
+  balancedScore: number | null
+  rankingLabels: string[]
+  versions: {
+    generator: string
+    costPolicy: string
+    scenarioSet: string
+    exitPolicy: string
+    calibration: string
+    rankingPolicy: string
+  }
+}
+
+export interface StrategyOpportunityView {
+  opportunityId: string
+  /** Stable across ScenarioSet refreshes; suitable for preserving operator selection. */
+  strategyKey: string
+  candidateId: string
+  /** Acceptance decision that authorized this expression. */
+  forecastAcceptanceId?: string
+  scenarioSetId: string
+  authorityLevel: EvidenceAuthorityLevel
+  kind: StrategyKind
+  expiration: string
+  legs: SpreadLegView[]
+  modeledProbabilityProfit: number
+  calibratedProbabilityProfit: number | null
+  probabilityTarget: number | null
+  probabilityStop: number | null
+  expectedPnl: number
+  expectedReturnOnRisk: number
+  expectedShortfall05: number | null
+  maxLoss: number
+  maxProfit: number | null
+  liquidityScore: number
+  fillUncertainty: number
+  rankingLabels: Array<'HIGHEST_POP' | 'HIGHEST_EXPECTED_VALUE' | 'BEST_RISK_EFFICIENCY' | 'BEST_BALANCED'>
+  rankingScore: number
+  rankingPolicyVersion: string
+  forecastCompatibility?: ForecastCompatibilityEvidenceView
+  tradeQualification?: TradeQualificationView
+}
+
+export type TradeQualificationDisposition = 'SHADOW_PASS' | 'SHADOW_REJECT' | 'INDETERMINATE'
+export type TradeQualificationStatus = 'PASS' | 'WARN' | 'FAIL' | 'INDETERMINATE'
+
+export interface GreekExposureView {
+  netDelta: number
+  netGamma: number
+  netThetaPerDay: number
+  netVegaPerIvPoint: number
+  expectedDirectionalPnl: number
+}
+
+export interface TradeQualificationCheckView {
+  key: string
+  status: TradeQualificationStatus
+  score: number
+  summary: string
+}
+
+export interface TradeQualificationView {
+  qualificationId: string
+  opportunityId: string
+  candidateId: string
+  forecastAcceptanceId: string
+  scenarioSetId: string
+  disposition: TradeQualificationDisposition
+  authority: 'SHADOW_ONLY_UNVALIDATED'
+  overallScore: number
+  stressedExpectedPnl: number
+  directionProbability: number
+  greekExposure: GreekExposureView | null
+  checks: TradeQualificationCheckView[]
+  reasonCodes: string[]
+  policyVersion: string
+}
+
+export interface PositionView {
+  positionId: string
+  source: PositionSource
+  symbol: string
+  structure: string
+  quantity: number
+  openedAt: string
+  entryValue: number
+  markValue: number | null
+  unrealizedPnl: number | null
+  maxLoss: number | null
+  targetValue: number | null
+  stopValue: number | null
+  exitDeadline: string | null
+  freshnessMs: number | null
+  status: string
+  managerAction: ManagerAction
+  exitTrigger: string | null
+  executionInstruction: string
+  returnOnRisk: number | null
+  policyVersion: string
+  decisionAt: string | null
+  reasonCodes: string[]
+  predictionId: string
+  candidateId: string
+  /** Atomic position legs, when the producer has authoritative structure evidence. */
+  legs?: SpreadLegView[]
+  /** Bounded, causal management marks used to visualize how the trade has matured. */
+  markHistory?: PositionMarkView[]
+  /** Modeled probabilities are optional and must never be inferred by the browser. */
+  entryProbabilityProfit?: number | null
+  currentProbabilityProfit?: number | null
+  probabilityTargetBeforeStop?: number | null
+  probabilityStopBeforeTarget?: number | null
+  probabilityAuthorityLevel?: EvidenceAuthorityLevel | null
+  probabilityUpdatedAt?: string | null
+}
+
+export interface PositionMarkView {
+  at: string
+  markValue: number | null
+  unrealizedPnl: number | null
+  returnOnRisk: number | null
+  underlyingPrice: number | null
+  probabilityProfit: number | null
+}
+
+export interface ResearchMetricView {
+  population: string
+  observations: number
+  completed_trades: number
+  wins: number
+  losses: number
+  win_rate: number | null
+  average_win_micros: number | null
+  average_loss_micros: number | null
+  expectancy_micros: number | null
+  expectancy_standard_error_micros?: number | null
+  expectancy_ci95_lower_micros?: number | null
+  expectancy_ci95_upper_micros?: number | null
+  pnl_p05_micros?: number | null
+  pnl_p25_micros?: number | null
+  pnl_median_micros?: number | null
+  pnl_p75_micros?: number | null
+  pnl_p95_micros?: number | null
+  expected_shortfall_5_micros?: number | null
+  total_pnl_micros: number
+  total_defined_risk_micros?: number
+  return_on_defined_risk?: number | null
+  maximum_drawdown_micros: number
+  total_slippage_micros: number
+  total_fees_micros: number
+}
+
+export interface ResearchTradeLegView {
+  contract_id: string
+  action: 'BUY' | 'SELL'
+  side: OptionSide
+  strike_micros: number
+  quantity: number
+}
+
+export interface ResearchTradeView {
+  trade_id: string
+  trading_date: string
+  symbol: string
+  structure: string
+  status: 'OPEN' | 'EXIT_PENDING' | 'CLOSED'
+  result: 'OPEN' | 'WIN' | 'LOSS' | 'BREAKEVEN'
+  quantity: number
+  opened_at: string
+  closed_at: string | null
+  duration_seconds: number | null
+  entry_cash_flow_micros: number
+  exit_cash_flow_micros: number | null
+  pnl_micros: number | null
+  maximum_loss_micros: number
+  return_on_defined_risk: number | null
+  entry_probability_profit: number
+  exit_probability_profit: number | null
+  exit_trigger: string | null
+  fees_micros: number | null
+  prediction_id: string
+  candidate_id: string
+  policy_version: string
+  legs: ResearchTradeLegView[]
+}
+
+export interface ResearchDailySummaryView {
+  trading_date: string
+  filled_trades: number
+  completed_trades: number
+  open_trades: number
+  wins: number
+  losses: number
+  win_rate: number | null
+  realized_pnl_micros: number
+  expectancy_micros: number | null
+  maximum_drawdown_micros: number
+  total_fees_micros: number
+}
+
+export interface ResearchReportView {
+  schema_version: number
+  status: string
+  experiment_name: string
+  source_sha256: string
+  code_version: string
+  config_hash: string
+  cost_model_version: string
+  fill_policy_version: string
+  observations: number
+  filled_trades?: number
+  daily_summaries?: ResearchDailySummaryView[]
+  trades?: ResearchTradeView[]
+  metrics: ResearchMetricView[]
+}
+
+export interface ControlPlanePolicyView {
+  bundleVersion: string
+  bundleHash: string
+  forecastAcceptanceVersion: string
+  optionAuthorityVersion: string
+  compatibilityVersion: string
+  qualificationVersion: string
+  simExecutionVersion: string
+  fillVersion: string
+  positionVersion: string
+  simExecution: {
+    minimumModeledProbabilityProfit: number
+    minimumReturnOnRisk: number
+    minimumLiquidityScore: number
+    maximumFillUncertaintyBps: number
+    maximumCandidateLoss: number
+    maximumTotalDefinedRisk: number
+    maximumOpenPositions: number
+    maximumDailySelectedOrders: number
+    maximumDailyLoss: number
+    symbolCooldownSeconds: number
+  }
+}
+
+export interface DecisionFunnelView {
+  forecastAccepted: number
+  forecastRejected: number
+  optionEvaluations: number
+  selected: number
+  filled: number
+  open: number
+  closed: number
+  rejectionReasons: Record<string, number>
+}
+
+export interface CounterfactualPolicyView {
+  policy: string
+  minimumPop: number
+  minimumReturnOnRisk: number
+  eligibleNow: number
+}
+
+export interface ControlPlaneView {
+  schemaVersion: number
+  runId: string
+  generatedAt: string
+  engine: {
+    state: 'ACTIVE' | 'PAUSED' | 'RECOVERING' | 'STOPPED'
+    sourceLagMs: number
+    recovery: boolean
+    performanceMode: 'NORMAL' | 'DEGRADED' | 'OVERLOAD'
+    newEntriesPaused: boolean
+    brokerWriteCapability: 'NONE' | 'CONFIRMED_ONLY'
+  }
+  policy: ControlPlanePolicyView
+  funnel: DecisionFunnelView
+  counterfactuals: CounterfactualPolicyView[]
+  managementShadow: Array<{
+    positionId: string
+    disposition: 'HOLD' | 'FORECAST_DECAY' | 'FORECAST_INVALIDATED' | 'INSUFFICIENT_EVIDENCE'
+    entryProbabilityProfit: number | null
+    currentProbabilityProfit: number | null
+    probabilityChange: number | null
+  }>
+  pendingOrders: Array<{
+    orderId: string
+    symbol: string
+    state: 'SUBMITTED' | 'ACKNOWLEDGED' | 'PARTIALLY_FILLED'
+  }>
+  operator: {
+    authority: 'READ_ONLY' | 'AUDITED_SIM_OPERATIONS'
+    endpoint: string | null
+    supportedCommands: string[]
+  }
+}
+
+export interface PredictiveTradeView {
+  provenance: {
+    dataState: DataState
+    label: string
+    generatedAt: string
+  }
+  liveControl: LiveControlView
+  operatingContext: OperatingContextView
+  availability: {
+    marketData: string
+    movers: string
+    prediction: string
+    options: string
+    spreads: string
+    positions: string
+    /** Process capability, separate from the selected SIM/LIVE operating label. */
+    simulation?: string
+  }
+  symbol: string
+  snapshotId: string
+  predictionId: string | null
+  decisionTimestamp: string
+  horizonMinutes: number | null
+  underlyingPrice: number
+  modelUpProbability: number | null
+  confidence: number | null
+  calibrationVersion: string | null
+  modelVersion: string | null
+  freshnessMs: number
+  marketState: string | null
+  actual: PricePoint[]
+  forecast: ForecastPoint[]
+  movers: MoverView[]
+  optionChain?: OptionReferenceView[]
+  contracts: ContractView[]
+  spreads: SpreadView[]
+  strategyOpportunities?: StrategyOpportunityView[]
+  positions: PositionView[]
+  tastycast?: TastyCastView
+  forecastAcceptance?: ForecastAcceptanceView
+  forecastCompatibility?: ForecastCompatibilitySummaryView
+  research?: ResearchReportView
+  controlPlane?: ControlPlaneView
+}

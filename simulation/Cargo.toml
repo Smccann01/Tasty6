@@ -1,0 +1,16 @@
+[package]
+name = "tasty6-simulation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tasty6-core = { path = "../core" }
+tasty6-options = { path = "../options" }
+
+[lints]
+workspace = true

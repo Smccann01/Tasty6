@@ -1,0 +1,28 @@
+[package]
+name = "tasty6-sim-exchange-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "tasty6-sim-exchange"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+hex.workspace = true
+journal = { package = "tasty6-journal", path = "../../journal" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tasty6-core = { path = "../../core" }
+tasty6-simulation = { path = "../../simulation" }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,25 @@
+[package]
+name = "tasty6-candidates"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "tasty6-candidates"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tasty6-options = { path = "../../options" }
+tasty6-simulation = { path = "../../simulation" }
+journal = { package = "tasty6-journal", path = "../../journal" }
+tasty6-core = { path = "../../core" }
+chrono.workspace = true
+
+[lints]
+workspace = true

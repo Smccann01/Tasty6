@@ -1,0 +1,327 @@
+#![allow(clippy::cast_precision_loss)]
+
+use crate::{
+    ContractUiView, ForecastCompatibilityEvidence, SpreadEvaluation, SpreadLegUiView,
+    TradeQualificationInput, TradeQualificationResult,
+};
+use serde::Serialize;
+
+/// Read-only strategy evidence for the operating UI. Probabilities and P&L are copied from the
+/// frozen contract/spread evaluations; this layer only performs versioned cross-strategy ranking.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StrategyOpportunityUiView {
+    pub opportunity_id: String,
+    pub strategy_key: String,
+    pub candidate_id: String,
+    pub forecast_acceptance_id: String,
+    pub scenario_set_id: String,
+    pub authority_level: &'static str,
+    pub kind: &'static str,
+    pub expiration: String,
+    pub legs: Vec<SpreadLegUiView>,
+    pub modeled_probability_profit: f64,
+    pub calibrated_probability_profit: Option<f64>,
+    pub probability_target: Option<f64>,
+    pub probability_stop: Option<f64>,
+    pub expected_pnl: f64,
+    pub expected_return_on_risk: f64,
+    pub expected_shortfall05: Option<f64>,
+    pub max_loss: f64,
+    pub max_profit: Option<f64>,
+    pub liquidity_score: f64,
+    pub fill_uncertainty: f64,
+    pub ranking_labels: Vec<String>,
+    pub ranking_score: f64,
+    pub ranking_policy_version: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forecast_compatibility: Option<ForecastCompatibilityEvidence>,
+    /// Complete causal request copied into the transient projection so an independent shadow
+    /// sidecar can reproduce and audit the engine verdict. This is never order authority.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trade_qualification_input: Option<TradeQualificationInput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trade_qualification: Option<TradeQualificationResult>,
+}
+
+/// Produces one comparable opportunity population from single-leg and defined-risk evidence that
+/// share the current immutable `ScenarioSet`. No missing probabilities are estimated here.
+#[must_use]
+pub fn project_strategy_opportunities(
+    contracts: &[ContractUiView],
+    spreads: &[SpreadEvaluation],
+    forecast_acceptance_id: &str,
+) -> Vec<StrategyOpportunityUiView> {
+    let mut opportunities = contracts
+        .iter()
+        .map(|contract| single_contract_opportunity(contract, forecast_acceptance_id))
+        .chain(
+            spreads
+                .iter()
+                .map(|spread| spread_opportunity(spread, forecast_acceptance_id)),
+        )
+        .collect::<Vec<_>>();
+    if opportunities.is_empty() {
+        return opportunities;
+    }
+
+    let expected_values = opportunities
+        .iter()
+        .map(|item| item.expected_pnl)
+        .collect::<Vec<_>>();
+    let returns = opportunities
+        .iter()
+        .map(|item| item.expected_return_on_risk)
+        .collect::<Vec<_>>();
+    for opportunity in &mut opportunities {
+        opportunity.ranking_score = 0.35 * normalize(opportunity.expected_pnl, &expected_values)
+            + 0.30 * opportunity.modeled_probability_profit
+            + 0.25 * normalize(opportunity.expected_return_on_risk, &returns)
+            + 0.10 * (opportunity.liquidity_score / 100.0).clamp(0.0, 1.0);
+    }
+
+    label_maximum(&mut opportunities, "HIGHEST_POP", |item| {
+        item.modeled_probability_profit
+    });
+    label_maximum(&mut opportunities, "HIGHEST_EXPECTED_VALUE", |item| {
+        item.expected_pnl
+    });
+    label_maximum(&mut opportunities, "BEST_RISK_EFFICIENCY", |item| {
+        item.expected_return_on_risk
+    });
+    label_maximum(&mut opportunities, "BEST_BALANCED", |item| {
+        item.ranking_score
+    });
+    opportunities.sort_by(|left, right| {
+        right
+            .ranking_score
+            .total_cmp(&left.ranking_score)
+            .then_with(|| left.strategy_key.cmp(&right.strategy_key))
+    });
+    opportunities
+}
+
+fn single_contract_opportunity(
+    contract: &ContractUiView,
+    forecast_acceptance_id: &str,
+) -> StrategyOpportunityUiView {
+    let kind = if contract.side == "CALL" {
+        "LONG_CALL"
+    } else {
+        "LONG_PUT"
+    };
+    let strategy_key = format!("{kind}:{}:{}", contract.expiration, contract.contract_id);
+    StrategyOpportunityUiView {
+        opportunity_id: format!("{}:{}", contract.scenario_set_id, strategy_key),
+        strategy_key,
+        candidate_id: contract.candidate_id.to_string(),
+        forecast_acceptance_id: forecast_acceptance_id.to_owned(),
+        scenario_set_id: contract.scenario_set_id.clone(),
+        authority_level: contract.authority_level,
+        kind,
+        expiration: contract.expiration.clone(),
+        legs: vec![SpreadLegUiView {
+            contract_id: contract.contract_id.clone(),
+            action: "BUY",
+            side: contract.side,
+            strike: contract.strike,
+            quantity: 1,
+        }],
+        modeled_probability_profit: contract.p_profit_at_horizon_after_cost,
+        calibrated_probability_profit: None,
+        probability_target: contract.p_target_before_stop_after_cost,
+        probability_stop: None,
+        expected_pnl: contract.expected_pnl,
+        expected_return_on_risk: contract.expected_return,
+        expected_shortfall05: None,
+        max_loss: contract.max_loss,
+        max_profit: None,
+        liquidity_score: contract.liquidity_score,
+        fill_uncertainty: (contract.ask - contract.bid).max(0.0) * 100.0,
+        ranking_labels: Vec::new(),
+        ranking_score: 0.0,
+        ranking_policy_version: "strategy_opportunity_balanced_v1",
+        forecast_compatibility: None,
+        trade_qualification_input: None,
+        trade_qualification: None,
+    }
+}
+
+fn spread_opportunity(
+    evaluation: &SpreadEvaluation,
+    forecast_acceptance_id: &str,
+) -> StrategyOpportunityUiView {
+    let candidate = &evaluation.candidate;
+    let kind = spread_kind(candidate.kind);
+    let strategy_key = format!(
+        "{kind}:{}:{}:{}",
+        candidate.expiration, candidate.long_leg.symbol, candidate.short_leg.symbol
+    );
+    StrategyOpportunityUiView {
+        opportunity_id: format!("{}:{strategy_key}", evaluation.scenario_set_id),
+        strategy_key,
+        candidate_id: candidate.candidate_id.to_string(),
+        forecast_acceptance_id: forecast_acceptance_id.to_owned(),
+        scenario_set_id: evaluation.scenario_set_id.to_string(),
+        authority_level: "SCENARIO_EVALUATED",
+        kind,
+        expiration: candidate.expiration.clone(),
+        legs: vec![
+            SpreadLegUiView {
+                contract_id: candidate.long_leg.symbol.clone(),
+                action: "BUY",
+                side: option_side(candidate.long_leg.right),
+                strike: dollars(candidate.long_leg.strike_micros),
+                quantity: candidate.long_leg.quantity,
+            },
+            SpreadLegUiView {
+                contract_id: candidate.short_leg.symbol.clone(),
+                action: "SELL",
+                side: option_side(candidate.short_leg.right),
+                strike: dollars(candidate.short_leg.strike_micros),
+                quantity: candidate.short_leg.quantity,
+            },
+        ],
+        modeled_probability_profit: evaluation.probability_profit,
+        calibrated_probability_profit: evaluation
+            .calibration
+            .as_ref()
+            .map(|value| value.calibrated_probability_profit),
+        probability_target: Some(evaluation.probability_target),
+        probability_stop: Some(evaluation.probability_stop),
+        expected_pnl: evaluation.expected_pnl_micros / 1_000_000.0,
+        expected_return_on_risk: evaluation.expected_return_on_risk,
+        expected_shortfall05: Some(evaluation.expected_shortfall_05_micros / 1_000_000.0),
+        max_loss: dollars(candidate.max_loss_micros),
+        max_profit: Some(dollars(candidate.max_profit_micros)),
+        liquidity_score: candidate.liquidity_score,
+        fill_uncertainty: dollars(candidate.fill_uncertainty_micros),
+        ranking_labels: Vec::new(),
+        ranking_score: 0.0,
+        ranking_policy_version: "strategy_opportunity_balanced_v1",
+        forecast_compatibility: None,
+        trade_qualification_input: None,
+        trade_qualification: None,
+    }
+}
+
+fn label_maximum(
+    opportunities: &mut [StrategyOpportunityUiView],
+    label: &str,
+    metric: impl Fn(&StrategyOpportunityUiView) -> f64,
+) {
+    let selected = opportunities
+        .iter()
+        .enumerate()
+        .max_by(|(_, left), (_, right)| {
+            metric(left)
+                .total_cmp(&metric(right))
+                .then_with(|| right.strategy_key.cmp(&left.strategy_key))
+        })
+        .map(|(index, _)| index);
+    if let Some(index) = selected {
+        opportunities[index].ranking_labels.push(label.to_owned());
+    }
+}
+
+fn normalize(value: f64, population: &[f64]) -> f64 {
+    let minimum = population.iter().copied().fold(f64::INFINITY, f64::min);
+    let maximum = population.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !minimum.is_finite() || !maximum.is_finite() || (maximum - minimum).abs() < f64::EPSILON {
+        return 0.5;
+    }
+    ((value - minimum) / (maximum - minimum)).clamp(0.0, 1.0)
+}
+
+const fn spread_kind(kind: crate::SpreadKind) -> &'static str {
+    match kind {
+        crate::SpreadKind::BullCallDebit => "BULL_CALL_DEBIT",
+        crate::SpreadKind::BullPutCredit => "BULL_PUT_CREDIT",
+        crate::SpreadKind::BearPutDebit => "BEAR_PUT_DEBIT",
+        crate::SpreadKind::BearCallCredit => "BEAR_CALL_CREDIT",
+    }
+}
+
+const fn option_side(right: crate::OptionRight) -> &'static str {
+    match right {
+        crate::OptionRight::Call => "CALL",
+        crate::OptionRight::Put => "PUT",
+    }
+}
+
+fn dollars(value: i64) -> f64 {
+    value as f64 / 1_000_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tasty6_core::CandidateId;
+
+    fn contract(id: &str, side: &'static str, pop: f64, ev: f64) -> ContractUiView {
+        ContractUiView {
+            candidate_id: CandidateId::derived(id),
+            scenario_set_id: "scenario-1".to_owned(),
+            authority_level: "SCENARIO_EVALUATED",
+            contract_id: id.to_owned(),
+            comparison_pair_id: "pair-1".to_owned(),
+            side,
+            strike: 100.0,
+            expiration: "2026-09-18".to_owned(),
+            bid: 1.0,
+            ask: 1.1,
+            breakeven: 101.1,
+            p_profit_at_horizon_after_cost: pop,
+            p_profit_at_expiration_after_cost: None,
+            p_target_before_stop_after_cost: Some(pop / 2.0),
+            expected_pnl: ev,
+            expected_return: ev / 110.0,
+            max_loss: 111.0,
+            delta: 0.5,
+            gamma: 0.1,
+            theta: -0.1,
+            vega: 0.1,
+            implied_volatility: 0.3,
+            quote_age_seconds: 0,
+            greeks_age_seconds: 0,
+            liquidity_score: 90.0,
+            candidate_score: 0.1,
+            pricing_model_version: "pricing-v1".to_owned(),
+            cost_policy_version: "cost-v1".to_owned(),
+            scenario_policy_version: "scenario-v1".to_owned(),
+            pnl_forecast: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn labels_cross_strategy_rankings_without_claiming_calibration() {
+        let projected = project_strategy_opportunities(
+            &[
+                contract("call", "CALL", 0.7, 14.0),
+                contract("put", "PUT", 0.4, 25.0),
+            ],
+            &[],
+            "forecast-acceptance-test",
+        );
+        assert_eq!(projected.len(), 2);
+        assert!(
+            projected
+                .iter()
+                .all(|item| item.forecast_acceptance_id == "forecast-acceptance-test")
+        );
+        assert!(
+            projected
+                .iter()
+                .all(|item| item.calibrated_probability_profit.is_none())
+        );
+        assert!(
+            projected
+                .iter()
+                .any(|item| item.ranking_labels.contains(&"HIGHEST_POP".to_owned()))
+        );
+        assert!(projected.iter().any(|item| {
+            item.ranking_labels
+                .contains(&"HIGHEST_EXPECTED_VALUE".to_owned())
+        }));
+    }
+}

@@ -1,0 +1,269 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    io,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+    sync::watch,
+};
+
+pub const SNAPSHOT_TRANSPORT_SCHEMA_VERSION: u16 = 1;
+pub const MAX_SNAPSHOT_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+/// One atomic latest-state generation. It is presentation state, not durable evidence: journals
+/// and checkpoints remain the recovery authority. Symbol values intentionally omit portfolio-wide
+/// collections; the projection server merges those fields from `base` when serving a symbol.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectionSnapshot {
+    pub schema_version: u16,
+    pub generation: u64,
+    pub run_id: String,
+    pub generated_at: DateTime<Utc>,
+    pub base: Value,
+    pub views: BTreeMap<String, Value>,
+}
+
+impl ProjectionSnapshot {
+    #[must_use]
+    pub fn new(
+        generation: u64,
+        run_id: String,
+        generated_at: DateTime<Utc>,
+        base: Value,
+        views: BTreeMap<String, Value>,
+    ) -> Self {
+        Self {
+            schema_version: SNAPSHOT_TRANSPORT_SCHEMA_VERSION,
+            generation,
+            run_id,
+            generated_at,
+            base,
+            views,
+        }
+    }
+
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.schema_version == SNAPSHOT_TRANSPORT_SCHEMA_VERSION
+            && self.generation > 0
+            && !self.run_id.trim().is_empty()
+            && self.base.is_object()
+            && self.views.values().all(Value::is_object)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotPublisherStats {
+    pub submitted_generations: u64,
+    pub delivered_generations: u64,
+    pub replaced_obsolete_generations: u64,
+    pub reconnects: u64,
+    pub transport_errors: u64,
+}
+
+/// Non-blocking engine-side latest-state publisher. `watch` has capacity one by construction:
+/// replacing a pending generation never queues stale presentation work behind the market loop.
+#[derive(Clone)]
+pub struct SnapshotPublisher {
+    sender: watch::Sender<Option<Arc<ProjectionSnapshot>>>,
+    submitted: Arc<AtomicU64>,
+    delivered: Arc<AtomicU64>,
+    replaced: Arc<AtomicU64>,
+    reconnects: Arc<AtomicU64>,
+    errors: Arc<AtomicU64>,
+}
+
+impl SnapshotPublisher {
+    #[must_use]
+    pub fn spawn(socket_path: PathBuf) -> Self {
+        let (sender, receiver) = watch::channel(None);
+        let publisher = Self {
+            sender,
+            submitted: Arc::new(AtomicU64::new(0)),
+            delivered: Arc::new(AtomicU64::new(0)),
+            replaced: Arc::new(AtomicU64::new(0)),
+            reconnects: Arc::new(AtomicU64::new(0)),
+            errors: Arc::new(AtomicU64::new(0)),
+        };
+        tokio::spawn(run_publisher(
+            socket_path,
+            receiver,
+            Arc::clone(&publisher.delivered),
+            Arc::clone(&publisher.reconnects),
+            Arc::clone(&publisher.errors),
+        ));
+        publisher
+    }
+
+    pub fn publish(&self, snapshot: Arc<ProjectionSnapshot>) {
+        self.submitted.fetch_add(1, Ordering::Relaxed);
+        if self
+            .sender
+            .borrow()
+            .as_ref()
+            .is_some_and(|pending| pending.generation > self.delivered.load(Ordering::Acquire))
+        {
+            self.replaced.fetch_add(1, Ordering::Relaxed);
+        }
+        self.sender.send_replace(Some(snapshot));
+    }
+
+    #[must_use]
+    pub fn stats(&self) -> SnapshotPublisherStats {
+        SnapshotPublisherStats {
+            submitted_generations: self.submitted.load(Ordering::Relaxed),
+            delivered_generations: self.delivered.load(Ordering::Acquire),
+            replaced_obsolete_generations: self.replaced.load(Ordering::Relaxed),
+            reconnects: self.reconnects.load(Ordering::Relaxed),
+            transport_errors: self.errors.load(Ordering::Relaxed),
+        }
+    }
+}
+
+async fn run_publisher(
+    socket_path: PathBuf,
+    mut receiver: watch::Receiver<Option<Arc<ProjectionSnapshot>>>,
+    delivered: Arc<AtomicU64>,
+    reconnects: Arc<AtomicU64>,
+    errors: Arc<AtomicU64>,
+) {
+    let mut stream = None;
+    while receiver.changed().await.is_ok() {
+        loop {
+            let Some(snapshot) = receiver.borrow_and_update().clone() else {
+                break;
+            };
+            let encoded = match serde_json::to_vec(snapshot.as_ref()) {
+                Ok(encoded) if encoded.len() <= MAX_SNAPSHOT_FRAME_BYTES => encoded,
+                _ => {
+                    errors.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+            };
+            if stream.is_none() {
+                match UnixStream::connect(&socket_path).await {
+                    Ok(connected) => {
+                        stream = Some(connected);
+                        reconnects.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(_) => {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            if let Some(connected) = stream.as_mut() {
+                if write_snapshot_frame(connected, &encoded).await.is_ok() {
+                    delivered.store(snapshot.generation, Ordering::Release);
+                    break;
+                }
+                stream = None;
+                errors.fetch_add(1, Ordering::Relaxed);
+            }
+            tokio::select! {
+                changed = receiver.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                () = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+        }
+    }
+}
+
+async fn write_snapshot_frame(stream: &mut UnixStream, encoded: &[u8]) -> io::Result<()> {
+    let length = u32::try_from(encoded.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "snapshot frame is too large"))?;
+    stream.write_all(&length.to_be_bytes()).await?;
+    stream.write_all(encoded).await
+}
+
+/// Reads and validates one bounded length-prefixed snapshot.
+///
+/// # Errors
+///
+/// Returns an I/O error when framing is incomplete, oversized, malformed, or fails the transport
+/// schema contract.
+pub async fn read_snapshot_frame(
+    stream: &mut UnixStream,
+) -> io::Result<Option<ProjectionSnapshot>> {
+    let mut length = [0_u8; 4];
+    match stream.read_exact(&mut length).await {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let length = usize::try_from(u32::from_be_bytes(length))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid snapshot length"))?;
+    if length == 0 || length > MAX_SNAPSHOT_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "snapshot frame is outside the bounded size",
+        ));
+    }
+    let mut bytes = vec![0_u8; length];
+    stream.read_exact(&mut bytes).await?;
+    let snapshot = serde_json::from_slice::<ProjectionSnapshot>(&bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if !snapshot.is_valid() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "snapshot failed its transport contract",
+        ));
+    }
+    Ok(Some(snapshot))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn frame_round_trip_preserves_atomic_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("projection.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let expected = ProjectionSnapshot::new(
+            7,
+            "run-1".to_owned(),
+            Utc::now(),
+            serde_json::json!({"symbol":"SPY"}),
+            BTreeMap::from([("AMD".to_owned(), serde_json::json!({"symbol":"AMD"}))]),
+        );
+        let encoded = serde_json::to_vec(&expected).unwrap();
+        let sender = tokio::spawn(async move {
+            let mut stream = UnixStream::connect(socket).await.unwrap();
+            write_snapshot_frame(&mut stream, &encoded).await.unwrap();
+        });
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let actual = read_snapshot_frame(&mut stream).await.unwrap().unwrap();
+        sender.await.unwrap();
+        assert_eq!(actual.generation, 7);
+        assert_eq!(actual.base["symbol"], "SPY");
+        assert_eq!(actual.views["AMD"]["symbol"], "AMD");
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_is_rejected_before_allocation() {
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(async move {
+            let length = u32::try_from(MAX_SNAPSHOT_FRAME_BYTES + 1).unwrap();
+            writer.write_all(&length.to_be_bytes()).await.unwrap();
+        });
+        let error = read_snapshot_frame(&mut reader).await.unwrap_err();
+        task.await.unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+}

@@ -1,0 +1,26 @@
+[Unit]
+Description=Tasty 6 real-market forecast observation session (SIM context, no broker writes)
+Wants=network-online.target tasty6-ui.service tasty6-projection.service
+After=network-online.target tasty6-ui.service tasty6-projection.service
+Conflicts=tasty6-qualification-20260916.service
+StartLimitIntervalSec=5min
+StartLimitBurst=6
+
+[Service]
+Type=exec
+WorkingDirectory=/home/r2d2/Desktop/Tasty 6
+ExecStartPre=/usr/bin/bash "/home/r2d2/Desktop/Tasty 6/scripts/sim-morning-readiness.sh" --infrastructure-only
+ExecStart=/usr/bin/bash "/home/r2d2/Desktop/Tasty 6/scripts/run-read-only-market-session.sh" 25200 SPY
+TimeoutStartSec=infinity
+TimeoutStopSec=2min
+KillSignal=SIGINT
+SuccessExitStatus=130
+Restart=on-failure
+RestartSec=10s
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

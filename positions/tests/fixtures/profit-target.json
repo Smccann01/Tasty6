@@ -1,0 +1,43 @@
+{
+  "position": {
+    "position_id": "sim-position-fixture",
+    "source": "SIMULATION",
+    "symbol": "SPY",
+    "structure": "185/190 CALL DEBIT SPREAD",
+    "quantity": 1,
+    "opened_at": "2027-01-15T14:30:00Z",
+    "entry_cash_flow_micros": -248000000,
+    "maximum_loss_micros": 248000000,
+    "prediction_id": "10000000-0000-5000-8000-000000000001",
+    "candidate_id": "10000000-0000-5000-8000-000000000002",
+    "mover_observation_id": "10000000-0000-5000-8000-000000000003",
+    "entry_snapshot_id": "10000000-0000-5000-8000-000000000004",
+    "fill_event_ids": ["10000000-0000-5000-8000-000000000005"],
+    "exit_policy_version": "exit-fixture-v1",
+    "status": "OPEN"
+  },
+  "policy": {
+    "policy_version": "exit-fixture-v1",
+    "profit_target_return_on_risk": 0.30,
+    "stop_loss_return_on_risk": -0.20,
+    "invalidation": {
+      "direction": "UNDERLYING_BELOW",
+      "threshold_micros": 183700000
+    },
+    "time_exit_at": "2027-01-15T14:45:00Z",
+    "expiration_exit_at": "2027-01-15T20:45:00Z",
+    "maximum_mark_age_ms": 1000
+  },
+  "mark": {
+    "position_id": "sim-position-fixture",
+    "snapshot_id": "10000000-0000-5000-8000-000000000006",
+    "marked_at": "2027-01-15T14:31:00Z",
+    "source_timestamp": "2027-01-15T14:31:00Z",
+    "close_cash_flow_micros": 330000000,
+    "exit_fees_micros": 2000000,
+    "underlying_price_micros": 187000000,
+    "health": "HEALTHY",
+    "signal_valid": true,
+    "portfolio_risk_exit": false
+  }
+}

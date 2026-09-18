@@ -1,0 +1,25 @@
+/target/
+/data/
+*.tmp
+*.partial
+*.log
+*.t6j
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.env
+secrets/
+ui/node_modules/
+ui/dist/
+ui/coverage/
+ui/playwright-report/
+ui/test-results/
+
+# Rebuildable live UI projections. The compatibility replay seed remains tracked.
+ui/public/views/
+ui/public/active-views.json
+
+# Local editor and operating-system state.
+.DS_Store
+.idea/
+.vscode/

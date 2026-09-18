@@ -1,0 +1,1361 @@
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+use clap::Parser;
+use journal::JournalReader;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use tasty6_tastycast::{AdaptiveConformalCalibrator, ReturnQuantiles};
+
+const LEARNING_SCHEMA_VERSION: u16 = 1;
+const MAX_FORECAST_EXAMPLES: i64 = 250_000;
+const MAX_FORECAST_EXAMPLES_PER_BUCKET: i64 = 5_000;
+const MAX_BARRIER_EXAMPLES: i64 = 100_000;
+const MAX_BARRIER_EXAMPLES_PER_BUCKET: i64 = 2_000;
+const MAX_TRADE_EXAMPLES: i64 = 100_000;
+const MAX_COMPATIBILITY_EXAMPLES: i64 = 250_000;
+const MAX_COMPATIBILITY_EXAMPLES_PER_STRUCTURE: i64 = 20_000;
+const MAX_INPUT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_LEARNING_DATABASE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_DAILY_REPORTS: usize = 366;
+const CONFORMAL_VERSION: &str = "TASTYCAST_ADAPTIVE_CONFORMAL_V2";
+const MINIMUM_CONFORMAL_SAMPLES: usize = 30;
+const MAXIMUM_CONFORMAL_SAMPLES_PER_HORIZON: usize = 512;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "tasty6-learning-compiler",
+    about = "Compile transient session evidence into a bounded, cross-session learning store"
+)]
+struct Arguments {
+    /// Completed read-only session root containing tastycast journals and a storage report.
+    session_root: PathBuf,
+    /// Shared bounded learning directory.
+    #[arg(long, default_value = "data/learning")]
+    learning_root: PathBuf,
+    /// Local market trading date in YYYY-MM-DD form.
+    #[arg(long)]
+    trading_date: String,
+    /// Optional shared completed-SIM-trade ledger.
+    #[arg(long)]
+    trade_ledger_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Serialize)]
+struct LearningBundleMarker {
+    schema_version: u16,
+    status: &'static str,
+    session: String,
+    trading_date: String,
+    compiled_at: DateTime<Utc>,
+    forecast_examples_seen: u64,
+    forecast_outcomes_seen: u64,
+    unmatched_outcomes: u64,
+    completed_trades_seen: u64,
+    retained_forecast_examples: u64,
+    retained_barrier_examples: u64,
+    retained_trade_examples: u64,
+    compatibility_examples_seen: u64,
+    retained_compatibility_examples: u64,
+    forecast_journal_sha256: String,
+    outcome_journal_sha256: String,
+    storage_report_sha256: String,
+    learning_database_sha256: String,
+    compiler_version: &'static str,
+}
+
+fn main() -> Result<()> {
+    let arguments = Arguments::parse();
+    validate_date(&arguments.trading_date)?;
+    let session_root = arguments.session_root.canonicalize().with_context(|| {
+        format!(
+            "session root {} is unavailable",
+            arguments.session_root.display()
+        )
+    })?;
+    let forecast_journal = session_root.join("tastycast/forecasts.t6j");
+    let outcome_journal = session_root.join("tastycast/forecast-outcomes.t6j");
+    let storage_report = session_root.join("session-storage-report.json");
+    validate_input(&forecast_journal)?;
+    validate_input(&outcome_journal)?;
+    validate_input(&storage_report)?;
+
+    fs::create_dir_all(&arguments.learning_root)?;
+    fs::create_dir_all(arguments.learning_root.join("daily"))?;
+    let database = arguments.learning_root.join("learning.sqlite");
+    let mut connection = Connection::open(&database)?;
+    initialize_schema(&connection)?;
+    let transaction = connection.transaction()?;
+    let forecasts = import_forecasts(&transaction, &forecast_journal, &arguments.trading_date)?;
+    let (outcomes, unmatched_outcomes) = import_outcomes(&transaction, &outcome_journal)?;
+    if unmatched_outcomes > 0 {
+        bail!("{unmatched_outcomes} forecast outcomes have no causal forecast example")
+    }
+    let mut trade_ids = arguments
+        .trade_ledger_file
+        .as_deref()
+        .filter(|path| path.is_file())
+        .map(|path| import_trades(&transaction, path))
+        .transpose()?
+        .unwrap_or_default();
+    trade_ids.extend(import_position_journals(&transaction, &session_root)?);
+    let trades = u64::try_from(trade_ids.len())?;
+    let compatibility =
+        import_compatibility_journals(&transaction, &session_root, &arguments.trading_date)?;
+    prune_learning_store(&transaction)?;
+    rebuild_skill_maps(&transaction)?;
+    transaction.commit()?;
+    connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA incremental_vacuum;")?;
+    rebuild_conformal_state(&connection, &arguments.learning_root)?;
+
+    let retained_forecasts = count_rows(&connection, "forecast_examples")?;
+    let retained_barriers = count_rows(&connection, "barrier_examples")?;
+    let retained_trades = count_rows(&connection, "trade_examples")?;
+    let retained_compatibility = count_rows(&connection, "compatibility_examples")?;
+    let report = daily_report(
+        &connection,
+        &arguments.trading_date,
+        forecasts,
+        outcomes,
+        trades,
+        compatibility,
+    )?;
+    let report_path = arguments
+        .learning_root
+        .join("daily")
+        .join(format!("{}.json", arguments.trading_date));
+    atomic_json(&report_path, &report)?;
+    prune_daily_reports(&arguments.learning_root.join("daily"))?;
+
+    let database_bytes = fs::metadata(&database)?.len();
+    if database_bytes > MAX_LEARNING_DATABASE_BYTES {
+        bail!(
+            "bounded learning database is {database_bytes} bytes, above the {MAX_LEARNING_DATABASE_BYTES}-byte ceiling"
+        )
+    }
+
+    let marker = LearningBundleMarker {
+        schema_version: LEARNING_SCHEMA_VERSION,
+        status: "LEARNING_BUNDLE_VERIFIED",
+        session: session_root
+            .file_name()
+            .and_then(|value| value.to_str())
+            .context("session root has no valid name")?
+            .to_owned(),
+        trading_date: arguments.trading_date,
+        compiled_at: Utc::now(),
+        forecast_examples_seen: forecasts,
+        forecast_outcomes_seen: outcomes,
+        unmatched_outcomes,
+        completed_trades_seen: trades,
+        retained_forecast_examples: retained_forecasts,
+        retained_barrier_examples: retained_barriers,
+        retained_trade_examples: retained_trades,
+        compatibility_examples_seen: compatibility,
+        retained_compatibility_examples: retained_compatibility,
+        forecast_journal_sha256: sha256_file(&forecast_journal)?,
+        outcome_journal_sha256: sha256_file(&outcome_journal)?,
+        storage_report_sha256: sha256_file(&storage_report)?,
+        learning_database_sha256: sha256_file(&database)?,
+        compiler_version: env!("CARGO_PKG_VERSION"),
+    };
+    atomic_json(&session_root.join("learning-bundle-verified.json"), &marker)?;
+    atomic_json(&arguments.learning_root.join("latest-bundle.json"), &marker)?;
+    println!(
+        "LEARNING_BUNDLE_VERIFIED forecasts={forecasts} outcomes={outcomes} trades={trades} compatibility={compatibility} retained_forecasts={retained_forecasts} retained_barriers={retained_barriers} retained_trades={retained_trades} retained_compatibility={retained_compatibility}"
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn initialize_schema(connection: &Connection) -> Result<()> {
+    connection.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=FULL;
+         PRAGMA foreign_keys=ON;
+         PRAGMA auto_vacuum=INCREMENTAL;
+         CREATE TABLE IF NOT EXISTS metadata (
+           key TEXT PRIMARY KEY,
+           value TEXT NOT NULL
+         );
+         INSERT INTO metadata(key, value) VALUES('schema_version', '1')
+           ON CONFLICT(key) DO NOTHING;
+         CREATE TABLE IF NOT EXISTS forecast_examples (
+           forecast_id TEXT NOT NULL,
+           horizon_seconds INTEGER NOT NULL,
+           session_id TEXT NOT NULL,
+           trading_date TEXT NOT NULL,
+           symbol TEXT NOT NULL,
+           decision_timestamp TEXT NOT NULL,
+           ensemble_version TEXT NOT NULL,
+           config_hash TEXT NOT NULL,
+           regime TEXT NOT NULL,
+           quality TEXT NOT NULL,
+           probability_up REAL NOT NULL,
+           expected_return REAL NOT NULL,
+           direction_agreement REAL NOT NULL,
+           forecast_dispersion REAL NOT NULL,
+           sample_rank INTEGER NOT NULL,
+           forecast_payload_zstd BLOB NOT NULL,
+           outcome_timestamp TEXT,
+           realized_return REAL,
+           maximum_favorable_excursion REAL,
+           maximum_adverse_excursion REAL,
+           realized_path_volatility REAL,
+           brier_score REAL,
+           log_loss REAL,
+           mean_quantile_loss REAL,
+           approximate_crps REAL,
+           p10_p90_covered INTEGER,
+           p25_p75_covered INTEGER,
+           outcome_payload_zstd BLOB,
+           PRIMARY KEY(forecast_id, horizon_seconds)
+         );
+         CREATE INDEX IF NOT EXISTS forecast_examples_date_idx
+           ON forecast_examples(trading_date, horizon_seconds, regime);
+         CREATE TABLE IF NOT EXISTS trade_examples (
+           trade_id TEXT PRIMARY KEY,
+           trading_date TEXT NOT NULL,
+           symbol TEXT NOT NULL,
+           structure TEXT NOT NULL,
+           prediction_id TEXT NOT NULL,
+           candidate_id TEXT NOT NULL,
+           result TEXT NOT NULL,
+           pnl_micros INTEGER NOT NULL,
+           return_on_defined_risk REAL,
+           sample_rank INTEGER NOT NULL,
+           trade_payload_zstd BLOB NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS trade_examples_date_idx
+           ON trade_examples(trading_date, structure);
+         CREATE TABLE IF NOT EXISTS forecast_skill (
+           horizon_seconds INTEGER NOT NULL,
+           regime TEXT NOT NULL,
+           sample_count INTEGER NOT NULL,
+           mean_brier REAL,
+           mean_log_loss REAL,
+           mean_quantile_loss REAL,
+           mean_crps REAL,
+           p10_p90_coverage REAL,
+           p25_p75_coverage REAL,
+           PRIMARY KEY(horizon_seconds, regime)
+         );
+         CREATE TABLE IF NOT EXISTS trade_skill (
+           structure TEXT PRIMARY KEY,
+           sample_count INTEGER NOT NULL,
+           wins INTEGER NOT NULL,
+           win_rate REAL,
+           total_pnl_micros INTEGER NOT NULL,
+           expectancy_micros REAL
+         );
+         CREATE TABLE IF NOT EXISTS calibration_observations (
+           forecast_id TEXT NOT NULL,
+           horizon_seconds INTEGER NOT NULL,
+           outcome_timestamp TEXT NOT NULL,
+           raw_quantiles_json TEXT NOT NULL,
+           served_quantiles_json TEXT NOT NULL,
+           realized_return REAL NOT NULL,
+           PRIMARY KEY(forecast_id, horizon_seconds)
+         );
+         CREATE TABLE IF NOT EXISTS barrier_examples (
+           forecast_id TEXT NOT NULL,
+           horizon_seconds INTEGER NOT NULL,
+           side TEXT NOT NULL,
+           normalized_distance REAL NOT NULL,
+           barrier_price REAL NOT NULL,
+           probability_touch REAL NOT NULL,
+           probability_terminal_cross REAL NOT NULL,
+           touched INTEGER NOT NULL,
+           first_touch_seconds REAL,
+           brier_score REAL NOT NULL,
+           sample_rank INTEGER NOT NULL,
+           PRIMARY KEY(forecast_id, horizon_seconds, side, normalized_distance)
+         );
+         CREATE INDEX IF NOT EXISTS barrier_examples_bucket_idx
+           ON barrier_examples(horizon_seconds, side, normalized_distance);
+         CREATE TABLE IF NOT EXISTS barrier_skill (
+           horizon_seconds INTEGER NOT NULL,
+           side TEXT NOT NULL,
+           normalized_distance REAL NOT NULL,
+           sample_count INTEGER NOT NULL,
+           modeled_touch_probability REAL NOT NULL,
+           realized_touch_rate REAL NOT NULL,
+           mean_brier REAL NOT NULL,
+           PRIMARY KEY(horizon_seconds, side, normalized_distance)
+         );
+         CREATE TABLE IF NOT EXISTS compatibility_examples (
+           compatibility_id TEXT PRIMARY KEY,
+           forecast_id TEXT NOT NULL,
+           horizon_seconds INTEGER NOT NULL,
+           trading_date TEXT NOT NULL,
+           symbol TEXT NOT NULL,
+           candidate_id TEXT NOT NULL,
+           structure_kind TEXT NOT NULL,
+           objective TEXT NOT NULL,
+           disposition TEXT NOT NULL,
+           gate_mode TEXT NOT NULL,
+           source_price REAL NOT NULL,
+           barrier_side TEXT,
+           barrier_price REAL,
+           normalized_distance REAL,
+           raw_probability_touch REAL,
+           probability_touch REAL,
+           confidence_lower REAL,
+           confidence_upper REAL,
+           modeled_expected_pnl REAL,
+           realized_touched INTEGER,
+           remote_barrier_reached INTEGER,
+           rejected_positive_modeled_ev INTEGER NOT NULL,
+           sample_rank INTEGER NOT NULL,
+           evidence_payload_zstd BLOB NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS compatibility_examples_date_idx
+           ON compatibility_examples(trading_date, structure_kind, disposition);
+         CREATE TABLE IF NOT EXISTS compatibility_skill (
+           structure_kind TEXT NOT NULL,
+           objective TEXT NOT NULL,
+           sample_count INTEGER NOT NULL,
+           rejected_count INTEGER NOT NULL,
+           matured_rejected_count INTEGER NOT NULL,
+           remote_barrier_reached_count INTEGER NOT NULL,
+           rejected_positive_modeled_ev_count INTEGER NOT NULL,
+           estimated_evaluations_saved INTEGER NOT NULL,
+           PRIMARY KEY(structure_kind, objective)
+         );",
+    )?;
+    let schema: String = connection.query_row(
+        "SELECT value FROM metadata WHERE key='schema_version'",
+        [],
+        |row| row.get(0),
+    )?;
+    if schema != LEARNING_SCHEMA_VERSION.to_string() {
+        bail!("learning database schema {schema} is unsupported")
+    }
+    Ok(())
+}
+
+fn import_forecasts(connection: &Connection, path: &Path, trading_date: &str) -> Result<u64> {
+    let mut reader = JournalReader::open(path)?;
+    let mut count = 0_u64;
+    while let Some(record) = reader.read_next()? {
+        let event = record.to_event()?;
+        if event.event_type != "TASTYCAST_FORECAST" {
+            continue;
+        }
+        let payload = &event.payload;
+        let forecast_id = required_string(payload, "forecastId")?;
+        let symbol = required_string(payload, "symbol")?;
+        let decision_timestamp = required_string(payload, "decisionTimestamp")?;
+        let ensemble_version = required_string(payload, "ensembleVersion")?;
+        let regime = required_string(payload, "regime")?;
+        let quality = required_string(payload, "quality")?;
+        let config_hash = required_string(payload, "configHash")?;
+        let horizons = payload
+            .get("horizons")
+            .and_then(Value::as_array)
+            .context("forecast has no horizons")?;
+        for horizon in horizons {
+            let horizon_seconds = required_i64(horizon, "horizonSeconds")?;
+            let learning_payload = json!({
+                "forecastId": forecast_id,
+                "symbol": symbol,
+                "decisionTimestamp": decision_timestamp,
+                "sourceSnapshotId": payload.get("sourceSnapshotId"),
+                "sourcePriceTimestamp": payload.get("sourcePriceTimestamp"),
+                "sourcePrice": payload.get("sourcePrice"),
+                "sourceSampleCount": payload.get("sourceSampleCount"),
+                "sourceAgeMs": payload.get("sourceAgeMs"),
+                "regime": regime,
+                "regimeConfidence": payload.get("regimeConfidence"),
+                "quality": quality,
+                "qualityReason": payload.get("qualityReason"),
+                "ensembleVersion": ensemble_version,
+                "weightPolicyVersion": payload.get("weightPolicyVersion"),
+                "calibrationVersion": payload.get("calibrationVersion"),
+                "calibrationSnapshotId": payload.get("calibrationSnapshotId"),
+                "crossMarketContext": payload.get("crossMarketContext"),
+                "barrierSurface": payload.get("barrierSurface"),
+                "configHash": config_hash,
+                "horizon": horizon,
+            });
+            let payload_bytes = zstd_json(&learning_payload)?;
+            connection.execute(
+                "INSERT INTO forecast_examples(
+                   forecast_id,horizon_seconds,session_id,trading_date,symbol,
+                   decision_timestamp,ensemble_version,config_hash,regime,quality,
+                   probability_up,expected_return,direction_agreement,forecast_dispersion,
+                   sample_rank,forecast_payload_zstd
+                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 ON CONFLICT(forecast_id,horizon_seconds) DO UPDATE SET
+                   session_id=excluded.session_id,
+                   trading_date=excluded.trading_date,
+                   symbol=excluded.symbol,
+                   decision_timestamp=excluded.decision_timestamp,
+                   ensemble_version=excluded.ensemble_version,
+                   config_hash=excluded.config_hash,
+                   regime=excluded.regime,
+                   quality=excluded.quality,
+                   probability_up=excluded.probability_up,
+                   expected_return=excluded.expected_return,
+                   direction_agreement=excluded.direction_agreement,
+                   forecast_dispersion=excluded.forecast_dispersion,
+                   forecast_payload_zstd=excluded.forecast_payload_zstd",
+                params![
+                    forecast_id,
+                    horizon_seconds,
+                    event.session_id.to_string(),
+                    trading_date,
+                    symbol,
+                    decision_timestamp,
+                    ensemble_version,
+                    config_hash,
+                    regime,
+                    quality,
+                    required_f64(horizon, "probabilityUp")?,
+                    required_f64(horizon, "expectedReturn")?,
+                    required_f64(horizon, "directionAgreement")?,
+                    required_f64(horizon, "forecastDispersion")?,
+                    sample_rank(&format!("{forecast_id}/{horizon_seconds}")),
+                    payload_bytes,
+                ],
+            )?;
+            count = count.saturating_add(1);
+        }
+    }
+    Ok(count)
+}
+
+fn import_outcomes(connection: &Connection, path: &Path) -> Result<(u64, u64)> {
+    let mut reader = JournalReader::open(path)?;
+    let mut count = 0_u64;
+    let mut unmatched = 0_u64;
+    while let Some(record) = reader.read_next()? {
+        let event = record.to_event()?;
+        if event.event_type != "TASTYCAST_FORECAST_OUTCOME" {
+            continue;
+        }
+        let payload = &event.payload;
+        let forecast_id = required_string(payload, "forecastId")?;
+        let horizon_seconds = required_i64(payload, "horizonSeconds")?;
+        let path_value = payload.get("path");
+        let score = payload.get("score").context("outcome has no score")?;
+        let updated = connection.execute(
+            "UPDATE forecast_examples SET
+               outcome_timestamp=?,realized_return=?,maximum_favorable_excursion=?,
+               maximum_adverse_excursion=?,realized_path_volatility=?,brier_score=?,
+               log_loss=?,mean_quantile_loss=?,approximate_crps=?,p10_p90_covered=?,
+               p25_p75_covered=?,outcome_payload_zstd=?
+             WHERE forecast_id=? AND horizon_seconds=?",
+            params![
+                required_string(payload, "outcomeTimestamp")?,
+                required_f64(payload, "realizedReturn")?,
+                nested_optional_f64(path_value, "maximumFavorableExcursion")?,
+                nested_optional_f64(path_value, "maximumAdverseExcursion")?,
+                nested_optional_f64(path_value, "realizedPathVolatility")?,
+                required_f64(score, "brierScore")?,
+                required_f64(score, "logLoss")?,
+                required_f64(score, "meanQuantileLoss")?,
+                required_f64(score, "approximateCrps")?,
+                bool_i64(score, "p10P90Covered")?,
+                bool_i64(score, "p25P75Covered")?,
+                zstd_json(payload)?,
+                forecast_id,
+                horizon_seconds,
+            ],
+        )?;
+        if updated == 0 {
+            unmatched = unmatched.saturating_add(1);
+        } else {
+            let compressed: Vec<u8> = connection.query_row(
+                "SELECT forecast_payload_zstd FROM forecast_examples
+                 WHERE forecast_id=?1 AND horizon_seconds=?2",
+                params![forecast_id, horizon_seconds],
+                |row| row.get(0),
+            )?;
+            let forecast: Value =
+                serde_json::from_slice(&zstd::stream::decode_all(compressed.as_slice())?)?;
+            let horizon = forecast
+                .get("horizon")
+                .context("compact forecast has no horizon")?;
+            let served = horizon
+                .get("returnQuantiles")
+                .context("compact forecast has no served return quantiles")?;
+            let raw = horizon
+                .get("rawReturnQuantiles")
+                .filter(|value| !value.is_null())
+                .unwrap_or(served);
+            connection.execute(
+                "INSERT INTO calibration_observations(
+                   forecast_id,horizon_seconds,outcome_timestamp,raw_quantiles_json,
+                   served_quantiles_json,realized_return
+                 ) VALUES(?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(forecast_id,horizon_seconds) DO UPDATE SET
+                   outcome_timestamp=excluded.outcome_timestamp,
+                   raw_quantiles_json=excluded.raw_quantiles_json,
+                   served_quantiles_json=excluded.served_quantiles_json,
+                   realized_return=excluded.realized_return",
+                params![
+                    forecast_id,
+                    horizon_seconds,
+                    required_string(payload, "outcomeTimestamp")?,
+                    serde_json::to_string(raw)?,
+                    serde_json::to_string(served)?,
+                    required_f64(payload, "realizedReturn")?,
+                ],
+            )?;
+            import_barrier_outcomes(connection, forecast_id, horizon_seconds, &forecast, payload)?;
+        }
+        count = count.saturating_add(1);
+    }
+    Ok((count, unmatched))
+}
+
+fn import_barrier_outcomes(
+    connection: &Connection,
+    forecast_id: &str,
+    horizon_seconds: i64,
+    forecast: &Value,
+    outcome: &Value,
+) -> Result<()> {
+    let Some(surface_barriers) = forecast
+        .get("barrierSurface")
+        .and_then(|surface| surface.get("barriers"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(());
+    };
+    let Some(outcomes) = outcome
+        .get("path")
+        .and_then(|path| path.get("barrierOutcomes"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(());
+    };
+    for actual in outcomes {
+        let side = required_string(actual, "side")?;
+        let distance = required_f64(actual, "normalizedDistance")?;
+        let Some(modeled) = surface_barriers.iter().find(|barrier| {
+            barrier.get("side").and_then(Value::as_str) == Some(side)
+                && barrier
+                    .get("normalizedDistance")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|value| (value - distance).abs() <= 1e-9)
+        }) else {
+            bail!("barrier outcome has no matching immutable forecast barrier")
+        };
+        let probability = modeled
+            .get("probabilities")
+            .and_then(Value::as_array)
+            .and_then(|probabilities| {
+                probabilities.iter().find(|candidate| {
+                    candidate.get("horizonSeconds").and_then(Value::as_i64) == Some(horizon_seconds)
+                })
+            })
+            .context("barrier forecast has no matching horizon probability")?;
+        let probability_touch = required_f64(probability, "probabilityTouch")?;
+        let touched = actual
+            .get("touched")
+            .and_then(Value::as_bool)
+            .context("barrier outcome has no touched label")?;
+        let observed = if touched { 1.0 } else { 0.0 };
+        let identity = format!("{forecast_id}/{horizon_seconds}/{side}/{distance:.6}");
+        connection.execute(
+            "INSERT INTO barrier_examples(
+               forecast_id,horizon_seconds,side,normalized_distance,barrier_price,
+               probability_touch,probability_terminal_cross,touched,first_touch_seconds,
+               brier_score,sample_rank
+             ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+             ON CONFLICT(forecast_id,horizon_seconds,side,normalized_distance) DO UPDATE SET
+               barrier_price=excluded.barrier_price,
+               probability_touch=excluded.probability_touch,
+               probability_terminal_cross=excluded.probability_terminal_cross,
+               touched=excluded.touched,
+               first_touch_seconds=excluded.first_touch_seconds,
+               brier_score=excluded.brier_score",
+            params![
+                forecast_id,
+                horizon_seconds,
+                side,
+                distance,
+                required_f64(actual, "price")?,
+                probability_touch,
+                required_f64(probability, "probabilityTerminalCross")?,
+                i64::from(touched),
+                optional_f64(actual, "firstTouchSeconds")?,
+                (probability_touch - observed).powi(2),
+                sample_rank(&identity),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn import_trades(connection: &Connection, path: &Path) -> Result<BTreeSet<String>> {
+    validate_input(path)?;
+    let root: Value = serde_json::from_slice(&fs::read(path)?)?;
+    let trades = root
+        .get("trades")
+        .and_then(Value::as_array)
+        .context("trade ledger has no trades array")?;
+    let mut imported = BTreeSet::new();
+    for trade in trades {
+        if required_string(trade, "status")? != "CLOSED" {
+            continue;
+        }
+        let trade_id = required_string(trade, "trade_id")?;
+        connection.execute(
+            "INSERT INTO trade_examples(
+               trade_id,trading_date,symbol,structure,prediction_id,candidate_id,result,
+               pnl_micros,return_on_defined_risk,sample_rank,trade_payload_zstd
+             ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+             ON CONFLICT(trade_id) DO UPDATE SET
+               trading_date=excluded.trading_date,symbol=excluded.symbol,
+               structure=excluded.structure,prediction_id=excluded.prediction_id,
+               candidate_id=excluded.candidate_id,result=excluded.result,
+               pnl_micros=excluded.pnl_micros,
+               return_on_defined_risk=excluded.return_on_defined_risk,
+               trade_payload_zstd=excluded.trade_payload_zstd",
+            params![
+                trade_id,
+                required_string(trade, "trading_date")?,
+                required_string(trade, "symbol")?,
+                required_string(trade, "structure")?,
+                required_string(trade, "prediction_id")?,
+                required_string(trade, "candidate_id")?,
+                required_string(trade, "result")?,
+                required_i64(trade, "pnl_micros")?,
+                optional_f64(trade, "return_on_defined_risk")?,
+                sample_rank(trade_id),
+                zstd_json(trade)?,
+            ],
+        )?;
+        imported.insert(trade_id.to_owned());
+    }
+    Ok(imported)
+}
+
+fn import_position_journals(
+    connection: &Connection,
+    session_root: &Path,
+) -> Result<BTreeSet<String>> {
+    let runs_root = session_root.join("engine/runs");
+    if !runs_root.is_dir() {
+        return Ok(BTreeSet::new());
+    }
+    let mut journals = fs::read_dir(runs_root)?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path().join("position-updates.t6j"))
+        .filter(|path| path.is_file())
+        .collect::<Vec<_>>();
+    journals.sort();
+    let mut imported = BTreeSet::new();
+    for journal in journals {
+        validate_input(&journal)?;
+        let mut reader = JournalReader::open(&journal)?;
+        while let Some(record) = reader.read_next()? {
+            let event = record.to_event()?;
+            if event.event_type != "SIMULATION_POSITION_UPDATE" {
+                continue;
+            }
+            let position = event
+                .payload
+                .get("position")
+                .context("position update has no position")?;
+            if required_string(position, "status")? != "CLOSED" {
+                continue;
+            }
+            let decision = event
+                .payload
+                .get("decision")
+                .context("position update has no decision")?;
+            let trade_id = required_string(position, "position_id")?;
+            let opened_at = required_string(position, "opened_at")?;
+            let pnl_micros = required_i64(decision, "after_cost_pnl_micros")?;
+            let result = match pnl_micros.cmp(&0) {
+                std::cmp::Ordering::Greater => "WIN",
+                std::cmp::Ordering::Less => "LOSS",
+                std::cmp::Ordering::Equal => "BREAKEVEN",
+            };
+            connection.execute(
+                "INSERT INTO trade_examples(
+                   trade_id,trading_date,symbol,structure,prediction_id,candidate_id,result,
+                   pnl_micros,return_on_defined_risk,sample_rank,trade_payload_zstd
+                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                 ON CONFLICT(trade_id) DO UPDATE SET
+                   trading_date=excluded.trading_date,symbol=excluded.symbol,
+                   structure=excluded.structure,prediction_id=excluded.prediction_id,
+                   candidate_id=excluded.candidate_id,result=excluded.result,
+                   pnl_micros=excluded.pnl_micros,
+                   return_on_defined_risk=excluded.return_on_defined_risk,
+                   trade_payload_zstd=excluded.trade_payload_zstd",
+                params![
+                    trade_id,
+                    opened_at
+                        .get(..10)
+                        .context("position opened_at has no date")?,
+                    required_string(position, "symbol")?,
+                    required_string(position, "structure")?,
+                    required_string(position, "prediction_id")?,
+                    required_string(position, "candidate_id")?,
+                    result,
+                    pnl_micros,
+                    required_f64(decision, "return_on_risk")?,
+                    sample_rank(trade_id),
+                    zstd_json(&event.payload)?,
+                ],
+            )?;
+            imported.insert(trade_id.to_owned());
+        }
+    }
+    Ok(imported)
+}
+
+#[allow(clippy::too_many_lines)]
+fn import_compatibility_journals(
+    connection: &Connection,
+    session_root: &Path,
+    trading_date: &str,
+) -> Result<u64> {
+    let runs_root = session_root.join("engine/runs");
+    if !runs_root.is_dir() {
+        return Ok(0);
+    }
+    let mut journals = fs::read_dir(runs_root)?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path().join("forecast-compatibility.t6j"))
+        .filter(|path| path.is_file())
+        .collect::<Vec<_>>();
+    journals.sort();
+    let mut imported = 0_u64;
+    for journal in journals {
+        validate_input(&journal)?;
+        let mut reader = JournalReader::open(&journal)?;
+        while let Some(record) = reader.read_next()? {
+            let event = record.to_event()?;
+            if event.event_type != "FORECAST_COMPATIBILITY_OBSERVATION" {
+                continue;
+            }
+            let payload = &event.payload;
+            let summary = payload
+                .get("summary")
+                .context("compatibility observation has no summary")?;
+            let evidence = summary
+                .get("evidence")
+                .and_then(Value::as_array)
+                .context("compatibility summary has no evidence")?;
+            let evaluations = payload
+                .get("evaluations")
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|row| {
+                            Some((required_string(row, "candidateId").ok()?.to_owned(), row))
+                        })
+                        .collect::<BTreeMap<_, _>>()
+                })
+                .unwrap_or_default();
+            let horizon_seconds = required_i64(payload, "horizonSeconds")?;
+            let source_price = required_f64(payload, "sourcePrice")?;
+            let symbol = required_string(payload, "symbol")?;
+            for item in evidence {
+                let compatibility_id = required_string(item, "compatibilityId")?;
+                let forecast_id = required_string(item, "forecastId")?;
+                let candidate_id = required_string(item, "candidateId")?;
+                let disposition = required_string(item, "disposition")?;
+                let rejected = matches!(disposition, "SHADOW_REJECT" | "REJECT");
+                let evaluation = evaluations.get(candidate_id).copied();
+                let modeled_expected_pnl = evaluation
+                    .and_then(|row| row.get("expectedPnl"))
+                    .and_then(Value::as_f64);
+                let barrier = item.get("primaryBarrier").filter(|value| !value.is_null());
+                let barrier_side = barrier
+                    .and_then(|value| value.get("side"))
+                    .and_then(Value::as_str);
+                let barrier_price = barrier
+                    .and_then(|value| value.get("price"))
+                    .and_then(Value::as_f64);
+                let realized_touched = match (barrier_side, barrier_price) {
+                    (Some(side), Some(price)) => realized_barrier_touch(
+                        connection,
+                        forecast_id,
+                        horizon_seconds,
+                        source_price,
+                        side,
+                        price,
+                    )?,
+                    _ => None,
+                };
+                let remote_barrier_reached = realized_touched.map(|touched| rejected && touched);
+                let rejected_positive_modeled_ev =
+                    rejected && modeled_expected_pnl.is_some_and(|value| value > 0.0);
+                let retained_evidence = json!({
+                    "forecastCompatibility": item,
+                    "tradeQualification": evaluation
+                        .and_then(|row| row.get("tradeQualification")),
+                });
+                connection.execute(
+                    "INSERT INTO compatibility_examples(
+                       compatibility_id,forecast_id,horizon_seconds,trading_date,symbol,
+                       candidate_id,structure_kind,objective,disposition,gate_mode,source_price,
+                       barrier_side,barrier_price,normalized_distance,raw_probability_touch,
+                       probability_touch,confidence_lower,confidence_upper,modeled_expected_pnl,
+                       realized_touched,remote_barrier_reached,rejected_positive_modeled_ev,
+                       sample_rank,evidence_payload_zstd
+                     ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                     ON CONFLICT(compatibility_id) DO UPDATE SET
+                       disposition=excluded.disposition,gate_mode=excluded.gate_mode,
+                       modeled_expected_pnl=excluded.modeled_expected_pnl,
+                       realized_touched=excluded.realized_touched,
+                       remote_barrier_reached=excluded.remote_barrier_reached,
+                       rejected_positive_modeled_ev=excluded.rejected_positive_modeled_ev,
+                       evidence_payload_zstd=excluded.evidence_payload_zstd",
+                    params![
+                        compatibility_id,
+                        forecast_id,
+                        horizon_seconds,
+                        trading_date,
+                        symbol,
+                        candidate_id,
+                        required_string(item, "structureKind")?,
+                        required_string(item, "objective")?,
+                        disposition,
+                        required_string(item, "gateMode")?,
+                        source_price,
+                        barrier_side,
+                        barrier_price,
+                        barrier
+                            .and_then(|value| value.get("normalizedDistance"))
+                            .and_then(Value::as_f64),
+                        barrier
+                            .and_then(|value| value.get("rawProbabilityTouch"))
+                            .and_then(Value::as_f64),
+                        barrier
+                            .and_then(|value| value.get("probabilityTouch"))
+                            .and_then(Value::as_f64),
+                        barrier
+                            .and_then(|value| value.get("confidenceLower"))
+                            .and_then(Value::as_f64),
+                        barrier
+                            .and_then(|value| value.get("confidenceUpper"))
+                            .and_then(Value::as_f64),
+                        modeled_expected_pnl,
+                        realized_touched.map(i64::from),
+                        remote_barrier_reached.map(i64::from),
+                        i64::from(rejected_positive_modeled_ev),
+                        sample_rank(compatibility_id),
+                        zstd_json(&retained_evidence)?,
+                    ],
+                )?;
+                imported = imported.saturating_add(1);
+            }
+        }
+    }
+    Ok(imported)
+}
+
+fn realized_barrier_touch(
+    connection: &Connection,
+    forecast_id: &str,
+    horizon_seconds: i64,
+    source_price: f64,
+    side: &str,
+    barrier_price: f64,
+) -> Result<Option<bool>> {
+    let compressed = connection
+        .query_row(
+            "SELECT outcome_payload_zstd FROM forecast_examples
+             WHERE forecast_id=?1 AND horizon_seconds=?2",
+            params![forecast_id, horizon_seconds],
+            |row| row.get::<_, Option<Vec<u8>>>(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(compressed) = compressed else {
+        return Ok(None);
+    };
+    let outcome: Value = serde_json::from_slice(&zstd::stream::decode_all(compressed.as_slice())?)?;
+    let path = outcome
+        .get("path")
+        .context("forecast outcome has no path")?;
+    let touched = match side {
+        "UPSIDE" => {
+            let excursion = required_f64(path, "maximumUpsideExcursion")?;
+            source_price * (1.0 + excursion) >= barrier_price
+        }
+        "DOWNSIDE" => {
+            let excursion = required_f64(path, "maximumDownsideExcursion")?;
+            source_price * (1.0 - excursion) <= barrier_price
+        }
+        _ => bail!("compatibility evidence has invalid barrier side"),
+    };
+    Ok(Some(touched))
+}
+
+fn prune_learning_store(connection: &Connection) -> Result<()> {
+    connection.execute(
+        "DELETE FROM compatibility_examples WHERE rowid IN (
+           SELECT rowid FROM (
+             SELECT rowid, ROW_NUMBER() OVER (
+               PARTITION BY structure_kind, objective ORDER BY sample_rank ASC
+             ) AS bucket_rank
+             FROM compatibility_examples
+           ) WHERE bucket_rank > ?
+         )",
+        [MAX_COMPATIBILITY_EXAMPLES_PER_STRUCTURE],
+    )?;
+    connection.execute(
+        "DELETE FROM compatibility_examples WHERE rowid IN (
+           SELECT rowid FROM compatibility_examples
+           ORDER BY sample_rank DESC LIMIT MAX(0, (SELECT COUNT(*) FROM compatibility_examples) - ?)
+         )",
+        [MAX_COMPATIBILITY_EXAMPLES],
+    )?;
+    connection.execute(
+        "DELETE FROM barrier_examples WHERE rowid IN (
+           SELECT rowid FROM (
+             SELECT rowid, ROW_NUMBER() OVER (
+               PARTITION BY horizon_seconds, side, normalized_distance ORDER BY sample_rank ASC
+             ) AS bucket_rank
+             FROM barrier_examples
+           ) WHERE bucket_rank > ?
+         )",
+        [MAX_BARRIER_EXAMPLES_PER_BUCKET],
+    )?;
+    connection.execute(
+        "DELETE FROM barrier_examples WHERE rowid IN (
+           SELECT rowid FROM barrier_examples
+           ORDER BY sample_rank DESC LIMIT MAX(0, (SELECT COUNT(*) FROM barrier_examples) - ?)
+         )",
+        [MAX_BARRIER_EXAMPLES],
+    )?;
+    connection.execute(
+        "DELETE FROM forecast_examples WHERE rowid IN (
+           SELECT rowid FROM (
+             SELECT rowid, ROW_NUMBER() OVER (
+               PARTITION BY horizon_seconds, regime ORDER BY sample_rank ASC
+             ) AS bucket_rank
+             FROM forecast_examples
+           ) WHERE bucket_rank > ?
+         )",
+        [MAX_FORECAST_EXAMPLES_PER_BUCKET],
+    )?;
+    connection.execute(
+        "DELETE FROM forecast_examples WHERE rowid IN (
+           SELECT rowid FROM forecast_examples
+           ORDER BY sample_rank DESC LIMIT MAX(0, (SELECT COUNT(*) FROM forecast_examples) - ?)
+         )",
+        [MAX_FORECAST_EXAMPLES],
+    )?;
+    connection.execute(
+        "DELETE FROM trade_examples WHERE rowid IN (
+           SELECT rowid FROM trade_examples
+           ORDER BY sample_rank DESC LIMIT MAX(0, (SELECT COUNT(*) FROM trade_examples) - ?)
+         )",
+        [MAX_TRADE_EXAMPLES],
+    )?;
+    connection.execute(
+        "DELETE FROM calibration_observations WHERE rowid IN (
+           SELECT rowid FROM (
+             SELECT rowid, ROW_NUMBER() OVER (
+               PARTITION BY horizon_seconds ORDER BY outcome_timestamp DESC, forecast_id DESC
+             ) AS horizon_rank
+             FROM calibration_observations
+           ) WHERE horizon_rank > ?
+         )",
+        [i64::try_from(MAXIMUM_CONFORMAL_SAMPLES_PER_HORIZON)?],
+    )?;
+    Ok(())
+}
+
+fn rebuild_conformal_state(connection: &Connection, learning_root: &Path) -> Result<()> {
+    let mut calibrator = AdaptiveConformalCalibrator::new(
+        CONFORMAL_VERSION,
+        MINIMUM_CONFORMAL_SAMPLES,
+        MAXIMUM_CONFORMAL_SAMPLES_PER_HORIZON,
+    )?;
+    let mut statement = connection.prepare(
+        "SELECT horizon_seconds,raw_quantiles_json,served_quantiles_json,realized_return
+         FROM calibration_observations ORDER BY outcome_timestamp,forecast_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, f64>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (horizon, raw, served, realized_return) = row?;
+        calibrator.observe_quantiles(
+            u32::try_from(horizon)?,
+            &serde_json::from_str::<ReturnQuantiles>(&raw)?,
+            &serde_json::from_str::<ReturnQuantiles>(&served)?,
+            realized_return,
+        )?;
+    }
+    atomic_json(
+        &learning_root
+            .join("calibration")
+            .join("adaptive-conformal-state.json"),
+        &calibrator,
+    )
+}
+
+fn rebuild_skill_maps(connection: &Connection) -> Result<()> {
+    connection.execute_batch(
+        "DELETE FROM forecast_skill;
+         INSERT INTO forecast_skill(
+           horizon_seconds,regime,sample_count,mean_brier,mean_log_loss,
+           mean_quantile_loss,mean_crps,p10_p90_coverage,p25_p75_coverage
+         )
+         SELECT horizon_seconds,regime,COUNT(*),AVG(brier_score),AVG(log_loss),
+                AVG(mean_quantile_loss),AVG(approximate_crps),AVG(p10_p90_covered),
+                AVG(p25_p75_covered)
+         FROM forecast_examples WHERE outcome_timestamp IS NOT NULL
+         GROUP BY horizon_seconds,regime;
+         DELETE FROM barrier_skill;
+         INSERT INTO barrier_skill(
+           horizon_seconds,side,normalized_distance,sample_count,
+           modeled_touch_probability,realized_touch_rate,mean_brier
+         )
+         SELECT horizon_seconds,side,normalized_distance,COUNT(*),
+                AVG(probability_touch),AVG(touched),AVG(brier_score)
+         FROM barrier_examples
+         GROUP BY horizon_seconds,side,normalized_distance;
+         DELETE FROM compatibility_skill;
+         INSERT INTO compatibility_skill(
+           structure_kind,objective,sample_count,rejected_count,matured_rejected_count,
+           remote_barrier_reached_count,rejected_positive_modeled_ev_count,
+           estimated_evaluations_saved
+         )
+         SELECT structure_kind,objective,COUNT(*),
+                SUM(CASE WHEN disposition IN ('SHADOW_REJECT','REJECT') THEN 1 ELSE 0 END),
+                SUM(CASE WHEN disposition IN ('SHADOW_REJECT','REJECT')
+                          AND realized_touched IS NOT NULL THEN 1 ELSE 0 END),
+                SUM(COALESCE(remote_barrier_reached,0)),
+                SUM(rejected_positive_modeled_ev),
+                SUM(CASE WHEN disposition IN ('SHADOW_REJECT','REJECT') THEN 1 ELSE 0 END)
+         FROM compatibility_examples GROUP BY structure_kind,objective;
+         DELETE FROM trade_skill;
+         INSERT INTO trade_skill(
+           structure,sample_count,wins,win_rate,total_pnl_micros,expectancy_micros
+         )
+         SELECT structure,COUNT(*),SUM(CASE WHEN pnl_micros > 0 THEN 1 ELSE 0 END),
+                AVG(CASE WHEN pnl_micros > 0 THEN 1.0 ELSE 0.0 END),SUM(pnl_micros),AVG(pnl_micros)
+         FROM trade_examples GROUP BY structure;",
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn daily_report(
+    connection: &Connection,
+    trading_date: &str,
+    forecasts_seen: u64,
+    outcomes_seen: u64,
+    trades_seen: u64,
+    compatibility_seen: u64,
+) -> Result<Value> {
+    let forecast_summary = query_json_rows(
+        connection,
+        "SELECT horizon_seconds,regime,COUNT(*),AVG(brier_score),AVG(log_loss),
+                AVG(mean_quantile_loss),AVG(approximate_crps),AVG(p10_p90_covered),AVG(p25_p75_covered)
+         FROM forecast_examples
+         WHERE trading_date=?1 AND outcome_timestamp IS NOT NULL
+         GROUP BY horizon_seconds,regime ORDER BY horizon_seconds,regime",
+        trading_date,
+        |row| {
+            Ok(json!({
+                "horizonSeconds": row.get::<_, i64>(0)?,
+                "regime": row.get::<_, String>(1)?,
+                "samples": row.get::<_, i64>(2)?,
+                "meanBrier": row.get::<_, Option<f64>>(3)?,
+                "meanLogLoss": row.get::<_, Option<f64>>(4)?,
+                "meanQuantileLoss": row.get::<_, Option<f64>>(5)?,
+                "meanCrps": row.get::<_, Option<f64>>(6)?,
+                "p10P90Coverage": row.get::<_, Option<f64>>(7)?,
+                "p25P75Coverage": row.get::<_, Option<f64>>(8)?,
+            }))
+        },
+    )?;
+    let trade_summary = query_json_rows(
+        connection,
+        "SELECT structure,COUNT(*),SUM(CASE WHEN pnl_micros > 0 THEN 1 ELSE 0 END),
+                AVG(CASE WHEN pnl_micros > 0 THEN 1.0 ELSE 0.0 END),SUM(pnl_micros),AVG(pnl_micros)
+         FROM trade_examples WHERE trading_date=?1 GROUP BY structure ORDER BY structure",
+        trading_date,
+        |row| {
+            Ok(json!({
+                "structure": row.get::<_, String>(0)?,
+                "samples": row.get::<_, i64>(1)?,
+                "wins": row.get::<_, i64>(2)?,
+                "winRate": row.get::<_, Option<f64>>(3)?,
+                "totalPnlMicros": row.get::<_, i64>(4)?,
+                "expectancyMicros": row.get::<_, Option<f64>>(5)?,
+            }))
+        },
+    )?;
+    let barrier_summary = query_json_rows(
+        connection,
+        "SELECT b.horizon_seconds,b.side,b.normalized_distance,COUNT(*),
+                AVG(b.probability_touch),AVG(b.touched),AVG(b.brier_score)
+         FROM barrier_examples b
+         JOIN forecast_examples f
+           ON f.forecast_id=b.forecast_id AND f.horizon_seconds=b.horizon_seconds
+         WHERE f.trading_date=?1
+         GROUP BY b.horizon_seconds,b.side,b.normalized_distance
+         ORDER BY b.horizon_seconds,b.side,b.normalized_distance",
+        trading_date,
+        |row| {
+            Ok(json!({
+                "horizonSeconds": row.get::<_, i64>(0)?,
+                "side": row.get::<_, String>(1)?,
+                "normalizedDistance": row.get::<_, f64>(2)?,
+                "samples": row.get::<_, i64>(3)?,
+                "modeledTouchProbability": row.get::<_, f64>(4)?,
+                "realizedTouchRate": row.get::<_, f64>(5)?,
+                "meanBrier": row.get::<_, f64>(6)?,
+            }))
+        },
+    )?;
+    let compatibility_summary = query_json_rows(
+        connection,
+        "SELECT structure_kind,objective,COUNT(*),
+                SUM(CASE WHEN disposition IN ('SHADOW_REJECT','REJECT') THEN 1 ELSE 0 END),
+                SUM(CASE WHEN disposition IN ('SHADOW_REJECT','REJECT')
+                          AND realized_touched IS NOT NULL THEN 1 ELSE 0 END),
+                SUM(COALESCE(remote_barrier_reached,0)),
+                SUM(rejected_positive_modeled_ev)
+         FROM compatibility_examples WHERE trading_date=?1
+         GROUP BY structure_kind,objective ORDER BY structure_kind,objective",
+        trading_date,
+        |row| {
+            let samples = row.get::<_, i64>(2)?;
+            let rejected = row.get::<_, i64>(3)?;
+            let matured_rejected = row.get::<_, i64>(4)?;
+            let reached = row.get::<_, i64>(5)?;
+            let positive_ev = row.get::<_, i64>(6)?;
+            Ok(json!({
+                "structureKind": row.get::<_, String>(0)?,
+                "objective": row.get::<_, String>(1)?,
+                "samples": samples,
+                "rejected": rejected,
+                "pruneRate": if samples > 0 { Some(rejected as f64 / samples as f64) } else { None },
+                "maturedRejected": matured_rejected,
+                "remoteBarrierReached": reached,
+                "remoteBarrierReachedRate": if matured_rejected > 0 { Some(reached as f64 / matured_rejected as f64) } else { None },
+                "rejectedPositiveModeledEv": positive_ev,
+                "rejectedPositiveModeledEvRate": if rejected > 0 { Some(positive_ev as f64 / rejected as f64) } else { None },
+                "estimatedScenarioEvaluationsSaved": rejected,
+            }))
+        },
+    )?;
+    Ok(json!({
+        "schemaVersion": LEARNING_SCHEMA_VERSION,
+        "status": "UNVALIDATED_LEARNING_EVIDENCE",
+        "tradingDate": trading_date,
+        "generatedAt": Utc::now(),
+        "forecastsSeen": forecasts_seen,
+        "outcomesSeen": outcomes_seen,
+        "completedTradesSeen": trades_seen,
+        "compatibilityExamplesSeen": compatibility_seen,
+        "forecastSkill": forecast_summary,
+        "barrierSkill": barrier_summary,
+        "forecastCompatibility": compatibility_summary,
+        "tradeSkill": trade_summary,
+        "promotionAuthority": "NONE"
+    }))
+}
+
+fn query_json_rows<F>(
+    connection: &Connection,
+    sql: &str,
+    parameter: &str,
+    mut mapper: F,
+) -> Result<Vec<Value>>
+where
+    F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<Value>,
+{
+    let mut statement = connection.prepare(sql)?;
+    let values = statement
+        .query_map([parameter], |row| mapper(row))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(values)
+}
+
+fn count_rows(connection: &Connection, table: &str) -> Result<u64> {
+    if !matches!(
+        table,
+        "forecast_examples" | "barrier_examples" | "trade_examples" | "compatibility_examples"
+    ) {
+        bail!("invalid count table")
+    }
+    let count: i64 = connection.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+        row.get(0)
+    })?;
+    u64::try_from(count).context("negative learning row count")
+}
+
+fn zstd_json(value: &Value) -> Result<Vec<u8>> {
+    Ok(zstd::stream::encode_all(
+        serde_json::to_vec(value)?.as_slice(),
+        3,
+    )?)
+}
+
+fn sample_rank(identity: &str) -> i64 {
+    let digest = Sha256::digest(identity.as_bytes());
+    let mut bytes = [0_u8; 8];
+    bytes[1..].copy_from_slice(&digest[..7]);
+    i64::from_be_bytes(bytes)
+}
+
+fn required_string<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .with_context(|| format!("missing string field {field}"))
+}
+
+fn required_i64(value: &Value, field: &str) -> Result<i64> {
+    value
+        .get(field)
+        .and_then(Value::as_i64)
+        .with_context(|| format!("missing integer field {field}"))
+}
+
+fn required_f64(value: &Value, field: &str) -> Result<f64> {
+    value
+        .get(field)
+        .and_then(Value::as_f64)
+        .filter(|number| number.is_finite())
+        .with_context(|| format!("missing finite numeric field {field}"))
+}
+
+fn optional_f64(value: &Value, field: &str) -> Result<Option<f64>> {
+    let result = value.get(field).and_then(Value::as_f64);
+    if result.is_some_and(|number| !number.is_finite()) {
+        bail!("non-finite numeric field {field}")
+    }
+    Ok(result)
+}
+
+fn nested_optional_f64(value: Option<&Value>, field: &str) -> Result<Option<f64>> {
+    value.map_or(Ok(None), |value| optional_f64(value, field))
+}
+
+fn bool_i64(value: &Value, field: &str) -> Result<i64> {
+    Ok(i64::from(
+        value
+            .get(field)
+            .and_then(Value::as_bool)
+            .with_context(|| format!("missing boolean field {field}"))?,
+    ))
+}
+
+fn validate_date(value: &str) -> Result<()> {
+    chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .with_context(|| format!("invalid trading date {value}"))?;
+    Ok(())
+}
+
+fn validate_input(path: &Path) -> Result<()> {
+    let metadata = fs::metadata(path)
+        .with_context(|| format!("required learning input {} is unavailable", path.display()))?;
+    if !metadata.is_file() || metadata.len() > MAX_INPUT_BYTES {
+        bail!("learning input {} is invalid or too large", path.display())
+    }
+    Ok(())
+}
+
+fn prune_daily_reports(directory: &Path) -> Result<()> {
+    let mut reports = fs::read_dir(directory)?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter(|entry| {
+            let path = entry.path();
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+                && path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| validate_date(stem).is_ok())
+        })
+        .collect::<Vec<_>>();
+    reports.sort_by_key(std::fs::DirEntry::file_name);
+    let remove_count = reports.len().saturating_sub(MAX_DAILY_REPORTS);
+    for report in reports.into_iter().take(remove_count) {
+        fs::remove_file(report.path())?;
+    }
+    Ok(())
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    let parent = path.parent().context("output path has no parent")?;
+    fs::create_dir_all(parent)?;
+    let partial = path.with_extension("partial");
+    let mut file = File::create(&partial)?;
+    file.write_all(&serde_json::to_vec_pretty(value)?)?;
+    file.sync_all()?;
+    fs::rename(partial, path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn learning_schema_and_pruning_are_bounded() {
+        let directory = tempdir().unwrap();
+        let connection = Connection::open(directory.path().join("learning.sqlite")).unwrap();
+        initialize_schema(&connection).unwrap();
+        for index in 0..5_010 {
+            connection
+                .execute(
+                    "INSERT INTO forecast_examples(
+                       forecast_id,horizon_seconds,session_id,trading_date,symbol,
+                       decision_timestamp,ensemble_version,config_hash,regime,quality,
+                       probability_up,expected_return,direction_agreement,forecast_dispersion,
+                       sample_rank,forecast_payload_zstd
+                     ) VALUES(?,300,'s','2026-09-18','AMD','2026-09-18T14:30:00Z',
+                              'e','c','TREND_UP','HIGH',0.7,0.01,0.8,0.1,?,X'00')",
+                    params![format!("forecast-{index}"), index],
+                )
+                .unwrap();
+        }
+        prune_learning_store(&connection).unwrap();
+        assert_eq!(count_rows(&connection, "forecast_examples").unwrap(), 5_000);
+    }
+
+    #[test]
+    fn deterministic_sample_rank_is_stable_and_nonnegative() {
+        assert_eq!(sample_rank("forecast/1"), sample_rank("forecast/1"));
+        assert_ne!(sample_rank("forecast/1"), sample_rank("forecast/2"));
+        assert!(sample_rank("forecast/1") >= 0);
+    }
+}

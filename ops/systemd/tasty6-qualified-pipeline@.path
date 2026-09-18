@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for Tasty 6 accepted Build 3 session marker for %i
+
+[Path]
+PathExists=/home/r2d2/Desktop/Tasty 6/data/movers/golden-normalized-session-%i-SPY/qualification-complete.json
+Unit=tasty6-qualified-pipeline@%i.service
+
+[Install]
+WantedBy=default.target

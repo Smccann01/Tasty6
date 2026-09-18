@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "mode": "REPLAY",
+  "permissions": {
+    "mode": "REPLAY",
+    "capabilities": [
+      "READ_MARKET_DATA",
+      "RUN_SIMULATION",
+      "WRITE_JOURNAL"
+    ]
+  },
+  "timestamp_precision": "nanoseconds",
+  "timezone": "UTC",
+  "numeric_policy": "fixed-point-for-money; f64-only-for-model-output-with-tolerance",
+  "settings": {}
+}

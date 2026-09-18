@@ -1,0 +1,15 @@
+{
+  "policy": {
+    "policy_version": "real-feed-fill-v1",
+    "acknowledgement_latency_ms": 20,
+    "minimum_fill_latency_ms": 40,
+    "maximum_quote_age_ms": 2000,
+    "slippage_micros_per_leg": 10000,
+    "commission_micros_per_contract": 650000,
+    "fixed_order_fee_micros": 100000,
+    "liquidity_participation_bps": 2500,
+    "maximum_units_per_quote": 2,
+    "maximum_order_quantity": 10
+  },
+  "orders": []
+}

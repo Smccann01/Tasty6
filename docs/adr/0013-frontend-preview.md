@@ -1,0 +1,6 @@
+# ADR-0013: Frontend preview runtime and authority boundary
+
+- **Status:** ACCEPTED
+- **Decision:** The Tasty 6 browser application uses Node 20, npm, React, TypeScript, Vite, repository-owned CSS, and SVG chart layers. Vitest and Testing Library cover unit/component behavior; Playwright using the installed Chrome covers browser behavior and screenshots. Production code accepts only same-origin authoritative `REPLAY`, `HYBRID_READ_ONLY`, `LIVE_HEALTHY`, `STALE`, or `UNAVAILABLE` projections. It performs one initial REST load and then consumes coalesced same-origin SSE updates, rejects invalid/cross-origin authority, and never falls back to synthetic values. The UI never computes authoritative probabilities, expected value, eligibility, fills, or risk decisions.
+- **Reason:** The operating surface must show recorded or live system output exactly as published. Missing backend phases must be visible as unavailable rather than represented by persuasive sample economics.
+- **Consequence:** Production UI code contains no market fixture adapter, synthetic price motion, broker dependency, credentials, or order endpoint. Tests may use isolated test-only objects, but those objects are not bundled into the application. Missing or inconsistent authoritative fields render as `UNAVAILABLE`, and a failed projection fetch renders an error state.

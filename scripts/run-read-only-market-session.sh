@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+readonly REPOSITORY_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+readonly DURATION_SECONDS="${1:-28800}"
+readonly PRIMARY_SYMBOL="${2:-SPY}"
+readonly TRADING_DATE="$(date +%F)"
+readonly SAFE_SYMBOL="${PRIMARY_SYMBOL//\//_}"
+readonly SESSION_NAME="read-only-$(date -u +%Y%m%dT%H%M%SZ)-${SAFE_SYMBOL}"
+readonly SESSION_ROOT="${REPOSITORY_DIR}/data/live-read-only/${SESSION_NAME}"
+readonly ENGINE_STATE="${SESSION_ROOT}/engine"
+readonly TASTYCAST_STATE="${SESSION_ROOT}/tastycast"
+readonly TRADE_QUALIFICATION_STATE="${SESSION_ROOT}/trade-qualification"
+readonly POSITION_PINS="${SESSION_ROOT}/position-pins.json"
+readonly BIN_DIR="${REPOSITORY_DIR}/target/release"
+readonly OPERATIONS_DIR="${REPOSITORY_DIR}/data/operations"
+readonly RESEARCH_TRADE_LEDGER="${OPERATIONS_DIR}/research-trade-ledger.json"
+readonly OPERATOR_INBOX="${OPERATIONS_DIR}/sim-command-inbox"
+readonly LEARNING_ROOT="${REPOSITORY_DIR}/data/learning"
+readonly RUNTIME_ROOT="${XDG_RUNTIME_DIR:-/run/user/${UID}}/tasty6"
+readonly PROJECTION_ROOT="${RUNTIME_ROOT}/projections"
+readonly PROJECTION_SOCKET="${RUNTIME_ROOT}/projection.sock"
+
+if [[ ! "${DURATION_SECONDS}" =~ ^[0-9]+$ ]] || ((DURATION_SECONDS < 60 || DURATION_SECONDS > 86400)); then
+  printf 'duration must be between 60 and 86400 seconds\n' >&2
+  exit 2
+fi
+if [[ ! "${PRIMARY_SYMBOL}" =~ ^[A-Za-z][A-Za-z0-9./-]{0,15}$ ]]; then
+  printf 'primary symbol is invalid\n' >&2
+  exit 2
+fi
+for executable in tasty6-recorder tasty6-forecast-sidecar tasty6-session-engine tasty6-trade-qualification-sidecar tasty6-journal tasty6-learning-compiler tasty6-compatibility-qualify tasty6-storage-controller; do
+  if [[ ! -x "${BIN_DIR}/${executable}" ]]; then
+    printf 'missing release executable: %s\n' "${BIN_DIR}/${executable}" >&2
+    exit 1
+  fi
+done
+
+mkdir -p -- "${OPERATIONS_DIR}" "${OPERATOR_INBOX}/processed" "${LEARNING_ROOT}/calibration" "${LEARNING_ROOT}/daily"
+chmod 0700 -- "${OPERATOR_INBOX}" "${OPERATOR_INBOX}/processed"
+readonly AVAILABLE_BYTES="$(df --output=avail -B1 "${REPOSITORY_DIR}" | tail -n 1 | tr -d ' ')"
+readonly MINIMUM_FREE_BYTES="$((20 * 1024 * 1024 * 1024))"
+if [[ ! "${AVAILABLE_BYTES}" =~ ^[0-9]+$ ]] || ((AVAILABLE_BYTES < MINIMUM_FREE_BYTES)); then
+  printf 'refusing market session: available bytes %s are below the %s-byte safety floor\n' \
+    "${AVAILABLE_BYTES}" "${MINIMUM_FREE_BYTES}" >&2
+  exit 1
+fi
+exec 9>"${OPERATIONS_DIR}/market-session.lock"
+if ! flock -n 9; then
+  printf 'another Tasty 6 market session owns %s\n' "${OPERATIONS_DIR}/market-session.lock" >&2
+  exit 1
+fi
+
+mkdir -p -- "${SESSION_ROOT}" "${ENGINE_STATE}" "${TASTYCAST_STATE}" "${TRADE_QUALIFICATION_STATE}" "${PROJECTION_ROOT}/views"
+chmod 0700 -- "${RUNTIME_ROOT}" "${PROJECTION_ROOT}" "${PROJECTION_ROOT}/views"
+printf '{"symbols":[]}\n' >"${POSITION_PINS}.partial"
+mv -- "${POSITION_PINS}.partial" "${POSITION_PINS}"
+
+"${BIN_DIR}/tasty6-recorder" \
+  --symbol "${PRIMARY_SYMBOL}" \
+  --max-contracts 12 \
+  --duration-seconds "${DURATION_SECONDS}" \
+  --data-dir "${REPOSITORY_DIR}/data/live-read-only" \
+  --session-name "${SESSION_NAME}" \
+  --dynamic-mover-options true \
+  --chain-refresh-seconds 900 \
+  --position-pins-file "${POSITION_PINS}" \
+  >"${SESSION_ROOT}/recorder.log" 2>&1 &
+readonly RECORDER_PID="$!"
+
+ENGINE_PID=""
+TASTYCAST_PID=""
+TRADE_QUALIFICATION_PID=""
+cleanup() {
+  if [[ -n "${TRADE_QUALIFICATION_PID}" ]] && kill -0 "${TRADE_QUALIFICATION_PID}" 2>/dev/null; then
+    kill -INT "${TRADE_QUALIFICATION_PID}" 2>/dev/null || true
+    wait "${TRADE_QUALIFICATION_PID}" 2>/dev/null || true
+  fi
+  if [[ -n "${ENGINE_PID}" ]] && kill -0 "${ENGINE_PID}" 2>/dev/null; then
+    kill -INT "${ENGINE_PID}" 2>/dev/null || true
+    wait "${ENGINE_PID}" 2>/dev/null || true
+  fi
+  if [[ -n "${TASTYCAST_PID}" ]] && kill -0 "${TASTYCAST_PID}" 2>/dev/null; then
+    kill -INT "${TASTYCAST_PID}" 2>/dev/null || true
+    wait "${TASTYCAST_PID}" 2>/dev/null || true
+  fi
+  if kill -0 "${RECORDER_PID}" 2>/dev/null; then
+    kill "${RECORDER_PID}" 2>/dev/null || true
+    wait "${RECORDER_PID}" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT INT TERM
+
+readonly NORMALIZED_JOURNAL="${SESSION_ROOT}/normalized.t6j"
+for _ in $(seq 1 1200); do
+  if [[ -s "${NORMALIZED_JOURNAL}" ]] && rg -q '^STREAM_LEVEL[[:space:]]' "${SESSION_ROOT}/recorder.log" 2>/dev/null; then
+    break
+  fi
+  if ! kill -0 "${RECORDER_PID}" 2>/dev/null; then
+    wait "${RECORDER_PID}"
+    exit 1
+  fi
+  sleep 0.1
+done
+if [[ ! -s "${NORMALIZED_JOURNAL}" ]]; then
+  printf 'recorder did not publish a normalized journal\n' >&2
+  exit 1
+fi
+
+"${BIN_DIR}/tasty6-forecast-sidecar" \
+  "${NORMALIZED_JOURNAL}" \
+  --state-dir "${TASTYCAST_STATE}" \
+  --symbols-file "${REPOSITORY_DIR}/config/mover-universe.txt" \
+  --focus-file "${TASTYCAST_STATE}/focus.json" \
+  --learning-state-dir "${LEARNING_ROOT}/calibration" \
+  --primary-symbol "${PRIMARY_SYMBOL}" \
+  --decision-interval-seconds 15 \
+  --duration-seconds "$((DURATION_SECONDS + 120))" \
+  >"${SESSION_ROOT}/tastycast.log" 2>&1 &
+TASTYCAST_PID="$!"
+
+COMPATIBILITY_ARGS=()
+if [[ -f "${LEARNING_ROOT}/forecast-compatibility-activation.json" ]]; then
+  COMPATIBILITY_ARGS=(
+    --forecast-compatibility-activation
+    "${LEARNING_ROOT}/forecast-compatibility-activation.json"
+  )
+fi
+
+"${BIN_DIR}/tasty6-session-engine" \
+  "${NORMALIZED_JOURNAL}" \
+  --state-dir "${ENGINE_STATE}" \
+  --projection-root "${PROJECTION_ROOT}" \
+  --projection-socket "${PROJECTION_SOCKET}" \
+  --primary-symbol "${PRIMARY_SYMBOL}" \
+  --position-pins-file "${POSITION_PINS}" \
+  --tastycast-state-dir "${TASTYCAST_STATE}" \
+  --research-trade-ledger-file "${RESEARCH_TRADE_LEDGER}" \
+  --operator-inbox "${OPERATOR_INBOX}" \
+  "${COMPATIBILITY_ARGS[@]}" \
+  --duration-seconds "$((DURATION_SECONDS + 120))" \
+  >"${SESSION_ROOT}/session-engine.log" 2>&1 &
+ENGINE_PID="$!"
+
+"${BIN_DIR}/tasty6-trade-qualification-sidecar" \
+  --projection-root "${PROJECTION_ROOT}" \
+  --state-dir "${TRADE_QUALIFICATION_STATE}" \
+  --duration-seconds "$((DURATION_SECONDS + 120))" \
+  >"${SESSION_ROOT}/trade-qualification.log" 2>&1 &
+TRADE_QUALIFICATION_PID="$!"
+
+wait "${RECORDER_PID}"
+sleep 2
+if kill -0 "${ENGINE_PID}" 2>/dev/null; then
+  kill -INT "${ENGINE_PID}"
+fi
+wait "${ENGINE_PID}"
+ENGINE_PID=""
+if kill -0 "${TRADE_QUALIFICATION_PID}" 2>/dev/null; then
+  kill -INT "${TRADE_QUALIFICATION_PID}"
+fi
+wait "${TRADE_QUALIFICATION_PID}"
+TRADE_QUALIFICATION_PID=""
+if kill -0 "${TASTYCAST_PID}" 2>/dev/null; then
+  kill -INT "${TASTYCAST_PID}"
+fi
+wait "${TASTYCAST_PID}"
+TASTYCAST_PID=""
+trap - EXIT INT TERM
+
+readonly SESSION_UI="${SESSION_ROOT}/ui"
+mkdir -p -- "${SESSION_UI}/views"
+install -m 0444 "${PROJECTION_ROOT}/replay-view.json" "${SESSION_UI}/replay-view.json"
+while read -r published_symbol; do
+  if [[ "${published_symbol}" =~ ^[A-Z][A-Z0-9./-]{0,15}$ ]] \
+    && [[ -f "${PROJECTION_ROOT}/views/${published_symbol}.json" ]]; then
+    install -m 0444 \
+      "${PROJECTION_ROOT}/views/${published_symbol}.json" \
+      "${SESSION_UI}/views/${published_symbol}.json"
+  fi
+done < <(jq -r '.published_symbols[]' "${ENGINE_STATE}/engine-status.json")
+
+"${BIN_DIR}/tasty6-journal" verify "${SESSION_ROOT}/raw.t6j"
+"${BIN_DIR}/tasty6-journal" verify "${SESSION_ROOT}/normalized.t6j"
+"${BIN_DIR}/tasty6-journal" session-report "${SESSION_ROOT}" \
+  --output "${SESSION_ROOT}/session-storage-report.json" \
+  --event-count "$(jq -r '.source_records' "${ENGINE_STATE}/engine-status.json")" \
+  --symbol-count "$(jq -r '.focused_symbols | length' "${ENGINE_STATE}/engine-status.json")" \
+  --option-contract-count "$(jq -r '.optionChain | length' "${PROJECTION_ROOT}/replay-view.json")"
+
+"${BIN_DIR}/tasty6-learning-compiler" "${SESSION_ROOT}" \
+  --learning-root "${LEARNING_ROOT}" \
+  --trading-date "${TRADING_DATE}" \
+  --trade-ledger-file "${RESEARCH_TRADE_LEDGER}"
+
+readonly COMPATIBILITY_SOFT_REPORT="${LEARNING_ROOT}/compatibility-soft-qualification.json"
+readonly COMPATIBILITY_HARD_REPORT="${LEARNING_ROOT}/compatibility-hard-qualification.json"
+readonly COMPATIBILITY_ACTIVATION="${LEARNING_ROOT}/forecast-compatibility-activation.json"
+readonly COMPATIBILITY_HARD_CANDIDATE="${LEARNING_ROOT}/forecast-compatibility-hard-candidate.json"
+"${BIN_DIR}/tasty6-compatibility-qualify" \
+  --database "${LEARNING_ROOT}/learning.sqlite" \
+  --mode soft \
+  --report "${COMPATIBILITY_SOFT_REPORT}" \
+  --activation "${COMPATIBILITY_ACTIVATION}"
+if [[ "$(jq -r '.status' "${COMPATIBILITY_SOFT_REPORT}")" == "PASS" ]]; then
+  "${BIN_DIR}/tasty6-compatibility-qualify" \
+    --database "${LEARNING_ROOT}/learning.sqlite" \
+    --mode hard \
+    --report "${COMPATIBILITY_HARD_REPORT}" \
+    --activation "${COMPATIBILITY_HARD_CANDIDATE}" \
+    --prior-soft-report "${COMPATIBILITY_SOFT_REPORT}"
+  if [[ -f "${COMPATIBILITY_HARD_CANDIDATE}" ]] \
+    && [[ "$(jq -r '.status' "${COMPATIBILITY_HARD_REPORT}")" == "PASS" ]]; then
+    install -m 0444 "${COMPATIBILITY_HARD_CANDIDATE}" "${COMPATIBILITY_ACTIVATION}.partial"
+    mv -- "${COMPATIBILITY_ACTIVATION}.partial" "${COMPATIBILITY_ACTIVATION}"
+  fi
+fi
+
+"${BIN_DIR}/tasty6-storage-controller" \
+  --sessions-root "${REPOSITORY_DIR}/data/live-read-only" \
+  --current-session "${SESSION_NAME}" \
+  --keep-recent 2 \
+  --max-root-bytes "$((12 * 1024 * 1024 * 1024))" \
+  --minimum-free-bytes "${MINIMUM_FREE_BYTES}" \
+  --compact-current-after-learning \
+  --apply \
+  >"${LEARNING_ROOT}/latest-retention-report.json"
+
+printf 'READ_ONLY_MARKET_SESSION=PASS\n'
+printf 'SESSION=%s\n' "${SESSION_NAME}"
+printf 'MARKET_SOURCE=REAL_TASTYTRADE\n'
+printf 'EXECUTION_MODE=SIM\n'
+printf 'BROKER_WRITE_CAPABILITY=NONE\n'
+printf 'ENGINE_STATUS=%s\n' "${ENGINE_STATE}/engine-status.json"
+printf 'TASTYCAST_STATUS=%s\n' "${TASTYCAST_STATE}/status.json"
+printf 'STORAGE_REPORT=%s\n' "${SESSION_ROOT}/session-storage-report.json"
+printf 'LEARNING_BUNDLE=%s\n' "${SESSION_ROOT}/learning-bundle-verified.json"
+printf 'UI_SOURCE=%s\n' "${PROJECTION_ROOT}/replay-view.json"
+printf 'SESSION_UI=%s\n' "${SESSION_UI}/replay-view.json"

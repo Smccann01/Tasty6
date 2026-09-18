@@ -1,0 +1,202 @@
+import type {
+  PredictiveTradeView,
+  ResearchDailySummaryView,
+  ResearchMetricView,
+  ResearchTradeView,
+} from '../domain/view'
+
+const dollarsFromMicros = (value: number) => {
+  const dollars = value / 1_000_000
+  const sign = dollars < 0 ? '−' : dollars > 0 ? '+' : ''
+  return `${sign}$${Math.abs(dollars).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+}
+
+const percent = (value: number | null) => value === null ? '—' : `${(value * 100).toFixed(1)}%`
+const label = (value: string) => value.replaceAll('_', ' ')
+const tradeTime = (value: string | null) => value === null ? '—' : new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+const duration = (seconds: number | null) => {
+  if (seconds === null) return 'Open'
+  if (seconds < 60) return `${seconds}s`
+  const minutes = Math.floor(seconds / 60)
+  return seconds % 60 === 0 ? `${minutes}m` : `${minutes}m ${seconds % 60}s`
+}
+const displayDate = (value: string) => new Date(`${value}T12:00:00`).toLocaleDateString([], {
+  weekday: 'short', month: 'short', day: 'numeric', year: 'numeric',
+})
+
+export function ResearchDashboard({ view }: { view: PredictiveTradeView }) {
+  const report = view.research
+  if (!report) {
+    return (
+      <section className="research-dashboard panel" aria-label="Research evidence">
+        <div className="panel-heading">
+          <div><p className="eyebrow">Build 10 evidence</p><h2>Research</h2></div>
+          <span className="research-authority neutral">NO PROMOTION AUTHORITY</span>
+        </div>
+        <div className="unavailable-state research-empty">
+          <strong>Research evidence unavailable</strong>
+          <span>No completed, reproducible research report was attached to this projection.</span>
+        </div>
+      </section>
+    )
+  }
+
+  const simulation = report.metrics.find((metric) => metric.population === 'SIMULATION_SELECTED')
+  const liveSession = report.status === 'LIVE_SESSION_RESEARCH_UNVALIDATED'
+  const negative = simulation?.expectancy_micros !== null && simulation?.expectancy_micros !== undefined
+    && simulation.expectancy_micros <= 0
+
+  return (
+    <section className="research-dashboard panel" aria-label="Research evidence">
+      <div className="panel-heading research-heading">
+        <div>
+          <p className="eyebrow">{liveSession ? 'Live bounded session evidence' : 'Immutable after-cost evidence'}</p>
+          <h2>Research</h2>
+          <p>{report.experiment_name} · {report.observations.toLocaleString()} observations</p>
+        </div>
+        <div className="research-badges">
+          <span className="research-authority">NO PROMOTION AUTHORITY</span>
+          {liveSession && <span className="research-result">UNVALIDATED · IN PROGRESS</span>}
+          {negative && <span className="research-result negative">NEGATIVE AFTER-COST EXPECTANCY</span>}
+        </div>
+      </div>
+      <div className="research-scroll">
+        <table>
+          <thead><tr><th>Population</th><th>Observed</th><th>Completed</th><th>Wins / losses</th><th>Win rate</th><th>Expectancy</th><th>95% CI</th><th>P05 / ES5</th><th>EV / risk</th><th>Total P&amp;L</th><th>Max drawdown</th><th>Slippage</th><th>Fees</th></tr></thead>
+          <tbody>{report.metrics.map((metric) => <ResearchRow key={metric.population} metric={metric} />)}</tbody>
+        </table>
+      </div>
+      <TradeLedger summaries={report.daily_summaries ?? []} trades={report.trades ?? []} />
+      <p className="research-lineage">
+        code {report.code_version} · fill {report.fill_policy_version} · costs {report.cost_model_version} · source {report.source_sha256} · config {report.config_hash}
+      </p>
+    </section>
+  )
+}
+
+function TradeLedger({ summaries, trades }: { summaries: ResearchDailySummaryView[], trades: ResearchTradeView[] }) {
+  if (trades.length === 0) {
+    return (
+      <section className="research-trade-ledger empty" aria-label="Research trade ledger">
+        <div><p className="eyebrow">Trade audit</p><h3>Individual trades</h3></div>
+        <p>Detailed per-trade evidence will appear as filled SIM positions are published by the current session engine.</p>
+      </section>
+    )
+  }
+  const summariesByDate = new Map(summaries.map((summary) => [summary.trading_date, summary]))
+  const dates = [...new Set(trades.map((trade) => trade.trading_date))].sort().reverse()
+  return (
+    <section className="research-trade-ledger" aria-label="Research trade ledger">
+      <div className="research-ledger-heading">
+        <div><p className="eyebrow">Authoritative SIM trade audit</p><h3>Trades by date</h3></div>
+        <span>{trades.length.toLocaleString()} filled trades</span>
+      </div>
+      {dates.map((date) => (
+        <DailyTrades
+          key={date}
+          date={date}
+          summary={summariesByDate.get(date)}
+          trades={trades.filter((trade) => trade.trading_date === date)}
+        />
+      ))}
+    </section>
+  )
+}
+
+function DailyTrades({ date, summary, trades }: {
+  date: string
+  summary?: ResearchDailySummaryView
+  trades: ResearchTradeView[]
+}) {
+  return (
+    <article className="research-day">
+      <header className="research-day-heading">
+        <div><span className="eyebrow">Trading date</span><h4>{displayDate(date)}</h4></div>
+        {summary && (
+          <div className="research-day-metrics">
+            <DailyMetric label="Filled" value={summary.filled_trades.toLocaleString()} />
+            <DailyMetric label="Completed" value={summary.completed_trades.toLocaleString()} detail={`${summary.open_trades} open`} />
+            <DailyMetric label="Wins / losses" value={`${summary.wins} / ${summary.losses}`} />
+            <DailyMetric label="Win rate" value={percent(summary.win_rate)} />
+            <DailyMetric label="Realized P&L" value={dollarsFromMicros(summary.realized_pnl_micros)} tone={moneyTone(summary.realized_pnl_micros)} />
+            <DailyMetric label="Expectancy" value={summary.expectancy_micros === null ? '—' : dollarsFromMicros(summary.expectancy_micros)} tone={moneyTone(summary.expectancy_micros)} />
+            <DailyMetric label="Max drawdown" value={dollarsFromMicros(-summary.maximum_drawdown_micros)} tone="negative" />
+          </div>
+        )}
+      </header>
+      <div className="research-trades-scroll">
+        <table className="research-trades-table">
+          <thead><tr><th>Opened</th><th>Symbol</th><th>Expression</th><th>Legs</th><th>Exit</th><th>Result</th><th>Realized / MTM</th><th>Return / risk</th><th>POP entry → exit</th><th>Held</th><th>Audit</th></tr></thead>
+          <tbody>{trades.map((trade) => <TradeRow key={trade.trade_id} trade={trade} />)}</tbody>
+        </table>
+      </div>
+    </article>
+  )
+}
+
+function DailyMetric({ label: name, value, detail, tone = '' }: { label: string, value: string, detail?: string, tone?: string }) {
+  return <div className={`research-day-metric ${tone}`}><span>{name}</span><strong>{value}</strong>{detail && <small>{detail}</small>}</div>
+}
+
+function TradeRow({ trade }: { trade: ResearchTradeView }) {
+  const pnlTone = trade.pnl_micros === null ? '' : moneyTone(trade.pnl_micros)
+  return (
+    <tr>
+      <td><strong>{tradeTime(trade.opened_at)}</strong>{trade.closed_at && <small>→ {tradeTime(trade.closed_at)}</small>}</td>
+      <td><strong>{trade.symbol}</strong><small>Qty {trade.quantity}</small></td>
+      <td>{label(trade.structure)}</td>
+      <td className="trade-legs">{trade.legs.map((leg) => <span key={leg.contract_id}>{leg.action} {(leg.strike_micros / 1_000_000).toFixed(1)}{leg.side === 'CALL' ? 'C' : 'P'}</span>)}</td>
+      <td>{trade.exit_trigger === null ? '—' : label(trade.exit_trigger)}</td>
+      <td><span className={`trade-result result-${trade.result.toLowerCase()}`}>{trade.result}</span></td>
+      <td className={pnlTone}>{trade.pnl_micros === null ? '—' : dollarsFromMicros(trade.pnl_micros)}</td>
+      <td>{percent(trade.return_on_defined_risk)}</td>
+      <td>{percent(trade.entry_probability_profit)} → {percent(trade.exit_probability_profit)}</td>
+      <td>{duration(trade.duration_seconds)}</td>
+      <td>
+        <details className="trade-audit">
+          <summary>Details</summary>
+          <div>
+            <span>Entry cash flow <strong>{dollarsFromMicros(trade.entry_cash_flow_micros)}</strong></span>
+            <span>Exit cash flow <strong>{trade.exit_cash_flow_micros === null ? '—' : dollarsFromMicros(trade.exit_cash_flow_micros)}</strong></span>
+            <span>Maximum risk <strong>{dollarsFromMicros(-trade.maximum_loss_micros)}</strong></span>
+            <span>Fees <strong>{trade.fees_micros === null ? '—' : dollarsFromMicros(-trade.fees_micros)}</strong></span>
+            <code>{trade.trade_id}</code>
+            <code>prediction {trade.prediction_id}</code>
+            <code>candidate {trade.candidate_id}</code>
+            <code>policy {trade.policy_version}</code>
+          </div>
+        </details>
+      </td>
+    </tr>
+  )
+}
+
+function moneyTone(value: number | null) {
+  if (value === null) return ''
+  return value > 0 ? 'positive' : value < 0 ? 'negative' : ''
+}
+
+function ResearchRow({ metric }: { metric: ResearchMetricView }) {
+  const expectancyClass = metric.expectancy_micros === null ? '' : metric.expectancy_micros > 0 ? 'positive' : 'negative'
+  return (
+    <tr>
+      <td><strong>{label(metric.population)}</strong></td>
+      <td>{metric.observations.toLocaleString()}</td>
+      <td>{metric.completed_trades.toLocaleString()}</td>
+      <td>{metric.wins.toLocaleString()} / {metric.losses.toLocaleString()}</td>
+      <td>{percent(metric.win_rate)}</td>
+      <td className={expectancyClass}>{metric.expectancy_micros === null ? '—' : dollarsFromMicros(metric.expectancy_micros)}</td>
+      <td>{metric.expectancy_ci95_lower_micros == null || metric.expectancy_ci95_upper_micros == null
+        ? '—'
+        : `${dollarsFromMicros(metric.expectancy_ci95_lower_micros)} / ${dollarsFromMicros(metric.expectancy_ci95_upper_micros)}`}</td>
+      <td>{metric.pnl_p05_micros == null || metric.expected_shortfall_5_micros == null
+        ? '—'
+        : `${dollarsFromMicros(metric.pnl_p05_micros)} / ${dollarsFromMicros(metric.expected_shortfall_5_micros)}`}</td>
+      <td>{metric.return_on_defined_risk == null ? '—' : `${(metric.return_on_defined_risk * 100).toFixed(1)}%`}</td>
+      <td className={metric.total_pnl_micros < 0 ? 'negative' : metric.total_pnl_micros > 0 ? 'positive' : ''}>{dollarsFromMicros(metric.total_pnl_micros)}</td>
+      <td>{dollarsFromMicros(-metric.maximum_drawdown_micros)}</td>
+      <td>{dollarsFromMicros(-metric.total_slippage_micros)}</td>
+      <td>{dollarsFromMicros(-metric.total_fees_micros)}</td>
+    </tr>
+  )
+}

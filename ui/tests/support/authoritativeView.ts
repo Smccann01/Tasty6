@@ -1,0 +1,291 @@
+import type { ContractView, OptionSide, PredictiveTradeView, SpreadView } from '../../src/domain/view'
+
+function contract(side: OptionSide, strike: number, rank: number, comparisonPairId: string): ContractView {
+  const expectedReturn = side === 'CALL' ? 0.2 - rank * 0.02 : -0.04 - rank * 0.01
+  return {
+    candidateId: `test-candidate-${side}-${strike}`,
+    scenarioSetId: 'test-scenario-set-id',
+    authorityLevel: 'SCENARIO_EVALUATED',
+    contractId: `TEST-20261016-${side}-${strike}`,
+    comparisonPairId,
+    side,
+    strike,
+    expiration: '2026-10-16',
+    bid: 1.1,
+    ask: 1.2,
+    breakeven: side === 'CALL' ? strike + 1.2 : strike - 1.2,
+    pProfitAtHorizonAfterCost: 0.55,
+    pProfitAtExpirationAfterCost: 0.5,
+    pTargetBeforeStopAfterCost: 0.4,
+    expectedPnl: expectedReturn * 100,
+    expectedReturn,
+    delta: side === 'CALL' ? 0.5 : -0.5,
+    gamma: 0.03,
+    theta: -0.08,
+    vega: 0.15,
+    impliedVolatility: 0.3,
+    quoteAgeSeconds: 2,
+    greeksAgeSeconds: 3,
+    liquidityScore: 90,
+    candidateScore: 80 - rank,
+    pricingModelVersion: 'test-pricer-v1',
+    costPolicyVersion: 'test-cost-v1',
+    scenarioPolicyVersion: 'test-scenario-v1',
+    pnlForecast: [
+      { minute: 0, p10: 0, p25: 0, p50: 0, p75: 0, p90: 0 },
+      side === 'CALL'
+        ? { minute: 15, p10: -0.4, p25: -0.15, p50: expectedReturn, p75: 0.55, p90: 0.9 }
+        : { minute: 15, p10: -0.45, p25: -0.25, p50: expectedReturn, p75: 0.2, p90: 0.55 },
+    ],
+  }
+}
+
+export const authoritativeTestView: PredictiveTradeView = {
+  provenance: {
+    dataState: 'REPLAY',
+    label: 'Recorded test projection',
+    generatedAt: '2026-09-16T00:47:59Z',
+  },
+  liveControl: {
+    brokerWriteCapability: 'NONE',
+    gatewayState: 'UNAVAILABLE',
+    armRequired: true,
+    armTtlSeconds: 120,
+    armEndpoint: null,
+    gateDecisionId: null,
+    orderFingerprint: null,
+  },
+  operatingContext: {
+    marketHours: 'NORMAL',
+    executionMode: 'SIM',
+    brokerEnvironment: 'PROD',
+    connectionState: 'REPLAY',
+    latencyMs: null,
+    latencySource: null,
+    measuredAt: null,
+  },
+  availability: {
+    marketData: 'AVAILABLE',
+    movers: 'AVAILABLE',
+    prediction: 'AVAILABLE',
+    options: 'AVAILABLE',
+    spreads: 'AWAITING_BUILD_6',
+    positions: 'AWAITING_BUILD_8',
+  },
+  symbol: 'SPY',
+  snapshotId: 'test-snapshot',
+  predictionId: 'test-prediction',
+  decisionTimestamp: '2026-09-16T00:47:59Z',
+  horizonMinutes: 15,
+  underlyingPrice: 185,
+  modelUpProbability: 0.6,
+  confidence: 0.65,
+  calibrationVersion: 'test-calibration',
+  modelVersion: 'test-model',
+  freshnessMs: 25,
+  marketState: 'Closed',
+  actual: [
+    { minute: -5, price: 184.5 },
+    { minute: 0, price: 185 },
+  ],
+  forecast: [
+    { minute: 0, price: 185, p10: 185, p25: 185, p50: 185, p75: 185, p90: 185 },
+    { minute: 15, price: 186, p10: 182, p25: 184, p50: 186, p75: 188, p90: 190 },
+  ],
+  movers: [],
+  contracts: [
+    contract('CALL', 185, 1, 'test-pair-atm'),
+    contract('CALL', 190, 2, 'test-pair-otm'),
+    contract('PUT', 185, 3, 'test-pair-atm'),
+    contract('PUT', 180, 4, 'test-pair-otm'),
+  ],
+  spreads: [],
+  positions: [],
+  forecastAcceptance: {
+    acceptanceId: 'forecast-acceptance/test-prediction/900/test-policy-v1',
+    forecastId: 'test-prediction',
+    horizonSeconds: 900,
+    policyVersion: 'test-policy-v1',
+    disposition: 'ACCEPTED_UNCALIBRATED',
+    archetype: 'MODERATE_BULLISH',
+    overallScore: 0.755,
+    minimumScore: 0.6,
+    components: {
+      directionEdge: 0.8,
+      calibration: 0.5,
+      modelConsensus: 0.8,
+      regimeConfidence: 0.8,
+      dataQuality: 1,
+    },
+    reasonCodes: ['ACCEPTED_FOR_SIM_RESEARCH_UNCALIBRATED'],
+  },
+}
+
+export function marketOnlyTestView(): PredictiveTradeView {
+  const view = structuredClone(authoritativeTestView)
+  view.availability.prediction = 'AWAITING_BUILD_4'
+  view.availability.options = 'AWAITING_BUILD_6'
+  view.predictionId = null
+  view.horizonMinutes = null
+  view.modelUpProbability = null
+  view.confidence = null
+  view.calibrationVersion = null
+  view.modelVersion = null
+  view.forecast = []
+  view.contracts = []
+  view.spreads = []
+  view.forecastAcceptance = undefined
+  return view
+}
+
+function spread(candidateId: string, longStrike: number, shortStrike: number, labels: string[], ev: number): SpreadView {
+  return {
+    evaluationId: `test-evaluation-${candidateId}`,
+    candidateId,
+    forecastAcceptanceId: authoritativeTestView.forecastAcceptance?.acceptanceId,
+    scenarioSetId: 'test-scenario-set-id',
+    authorityLevel: 'CALIBRATED',
+    kind: 'BULL_CALL_DEBIT',
+    expiration: '2026-10-16',
+    priceEffect: 'DEBIT',
+    netPrice: 2.48,
+    width: shortStrike - longStrike,
+    breakeven: longStrike + 2.48,
+    maxLoss: 250,
+    maxProfit: 250,
+    longLeg: { contractId: `TEST-C-${longStrike}`, action: 'BUY', side: 'CALL', strike: longStrike, quantity: 1 },
+    shortLeg: { contractId: `TEST-C-${shortStrike}`, action: 'SELL', side: 'CALL', strike: shortStrike, quantity: 1 },
+    rawProbabilityProfit: 0.682,
+    calibratedProbabilityProfit: 0.669,
+    calibrationSampleSize: 1284,
+    calibrationError: 0.013,
+    probabilityTarget: 0.497,
+    probabilityStop: 0.191,
+    probabilityInvalidation: 0.052,
+    probabilityTimeExit: 0.26,
+    expectedPnl: ev,
+    medianPnl: 31,
+    pnlQuantiles: { p05: -126, p25: -14, p50: 31, p75: 92, p95: 182 },
+    expectedShortfall05: -148,
+    expectedReturnOnRisk: ev / 250,
+    payoffZones: { maxProfit: 0.22, profitBelowMax: 0.449, lossAboveMaxLoss: 0.251, maxLoss: 0.08 },
+    liquidityScore: 88,
+    fillUncertainty: 9,
+    balancedScore: 0.81,
+    rankingLabels: labels,
+    versions: {
+      generator: 'spread-gen-test-v1',
+      costPolicy: 'cost-test-v1',
+      scenarioSet: 'scenario-test-v1',
+      exitPolicy: 'exit-test-v1',
+      calibration: 'calibration-test-v1',
+      rankingPolicy: 'ranking-test-v1',
+    },
+  }
+}
+
+export function authoritativeSpreadTestView(): PredictiveTradeView {
+  const view = structuredClone(authoritativeTestView)
+  view.availability.spreads = 'AVAILABLE'
+  view.spreads = [
+    spread('spread-balanced', 185, 190, ['BEST_BALANCED', 'PARETO_FRONTIER'], 47.3),
+    spread('spread-high-pop', 182.5, 187.5, ['HIGHEST_POP', 'PARETO_FRONTIER'], 29),
+  ]
+  return view
+}
+
+export function authoritativeConnectedSimTestView(): PredictiveTradeView {
+  const view = structuredClone(authoritativeTestView)
+  view.provenance.dataState = 'LIVE_HEALTHY'
+  view.provenance.label = 'Connected production market data · simulation execution'
+  view.operatingContext = {
+    marketHours: 'NORMAL',
+    executionMode: 'SIM',
+    brokerEnvironment: 'PROD',
+    connectionState: 'CONNECTED',
+    latencyMs: 12.4,
+    latencySource: 'BROKER_ROUND_TRIP',
+    measuredAt: '2026-09-16T04:00:00Z',
+  }
+  return view
+}
+
+export function authoritativePositionTestView(): PredictiveTradeView {
+  const view = structuredClone(authoritativeTestView)
+  view.availability.positions = 'AVAILABLE'
+  view.positions = [{
+    positionId: 'sim-position-1',
+    source: 'SIM',
+    symbol: 'SPY',
+    structure: '185/190 CALL DEBIT SPREAD',
+    quantity: 1,
+    openedAt: '2026-09-16T00:35:00Z',
+    entryValue: 248,
+    markValue: 279,
+    unrealizedPnl: 31,
+    maxLoss: 248,
+    targetValue: 74.4,
+    stopValue: -49.6,
+    exitDeadline: '2026-09-16T01:00:00Z',
+    freshnessMs: 18,
+    status: 'OPEN',
+    managerAction: 'HOLD',
+    exitTrigger: null,
+    executionInstruction: 'NONE',
+    returnOnRisk: 0.125,
+    policyVersion: 'exit-test-v1',
+    decisionAt: '2026-09-16T00:47:59Z',
+    reasonCodes: ['EXIT_THRESHOLDS_NOT_REACHED'],
+    predictionId: 'test-prediction',
+    candidateId: 'spread-balanced',
+    legs: [
+      { contractId: 'TEST-C-185', action: 'BUY', side: 'CALL', strike: 185, quantity: 1 },
+      { contractId: 'TEST-C-190', action: 'SELL', side: 'CALL', strike: 190, quantity: 1 },
+    ],
+    markHistory: [
+      { at: '2026-09-16T00:35:00Z', markValue: 248, unrealizedPnl: 0, returnOnRisk: 0, underlyingPrice: 185, probabilityProfit: 0.669 },
+      { at: '2026-09-16T00:41:00Z', markValue: 262.88, unrealizedPnl: 14.88, returnOnRisk: 0.06, underlyingPrice: 185.6, probabilityProfit: 0.695 },
+      { at: '2026-09-16T00:47:59Z', markValue: 279, unrealizedPnl: 31, returnOnRisk: 0.125, underlyingPrice: 186.2, probabilityProfit: 0.724 },
+    ],
+    entryProbabilityProfit: 0.669,
+    currentProbabilityProfit: 0.724,
+    probabilityTargetBeforeStop: 0.538,
+    probabilityStopBeforeTarget: 0.173,
+    probabilityAuthorityLevel: 'SCENARIO_EVALUATED',
+    probabilityUpdatedAt: '2026-09-16T00:47:59Z',
+  }]
+  return view
+}
+
+export function authoritativeHybridPositionTestView(): PredictiveTradeView {
+  const view = authoritativePositionTestView()
+  view.provenance.dataState = 'HYBRID_READ_ONLY'
+  view.provenance.label = 'RECORDED MARKET + RECONCILED LIVE BROKER ACCOUNT · READ ONLY'
+  view.operatingContext.connectionState = 'CONNECTED'
+  view.operatingContext.latencyMs = 18
+  view.operatingContext.latencySource = 'BROKER_ROUND_TRIP'
+  view.operatingContext.measuredAt = '2026-09-16T14:40:00Z'
+  view.positions = [{
+    ...view.positions[0],
+    positionId: 'broker/external-1',
+    source: 'LIVE',
+    structure: 'BROKER Equity Option · POLICY UNASSIGNED',
+    quantity: -1.5,
+    status: 'OPEN_UNMANAGED',
+    managerAction: 'MANAGEMENT_BLOCKED',
+    executionInstruction: 'ASSIGN_LINEAGE_AND_EXIT_POLICY_BEFORE_MANAGEMENT',
+    policyVersion: 'UNASSIGNED_EXTERNAL_POSITION',
+    reasonCodes: ['UNMANAGED_EXTERNAL_POSITION', 'NO_TASTY6_LINEAGE', 'NO_EXIT_POLICY'],
+    predictionId: 'BROKER_EXTERNAL_UNATTRIBUTED',
+    candidateId: 'BROKER_EXTERNAL_UNATTRIBUTED',
+    legs: undefined,
+    markHistory: undefined,
+    entryProbabilityProfit: null,
+    currentProbabilityProfit: null,
+    probabilityTargetBeforeStop: null,
+    probabilityStopBeforeTarget: null,
+    probabilityAuthorityLevel: null,
+    probabilityUpdatedAt: null,
+  }]
+  return view
+}

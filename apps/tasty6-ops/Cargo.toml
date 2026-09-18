@@ -1,0 +1,39 @@
+[package]
+name = "tasty6-ops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+serde_cbor.workspace = true
+chrono.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+rusqlite.workspace = true
+uuid.workspace = true
+zstd.workspace = true
+tasty6-core = { path = "../../core" }
+tasty6-platform = { path = "../../platform" }
+tasty6-market = { path = "../../market" }
+tasty6-movers = { path = "../../movers" }
+tasty6-options = { path = "../../options" }
+tasty6-prediction = { path = "../../prediction" }
+tasty6-positions = { path = "../../positions" }
+tasty6-replay = { path = "../../replay" }
+tasty6-simulation = { path = "../../simulation" }
+tasty6-tastycast = { path = "../../tastycast" }
+journal = { package = "tasty6-journal", path = "../../journal" }
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

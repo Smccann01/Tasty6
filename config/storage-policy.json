@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "owner": "local-research-operator",
+  "partition_keys": ["provider", "session_date", "session_id", "source"],
+  "checksum": "sha256",
+  "compression": {
+    "algorithm": "zstd",
+    "level": 3
+  },
+  "segments": {
+    "maximum_minutes": 30,
+    "maximum_bytes": 1073741824
+  },
+  "checkpoints": {
+    "interval_seconds": 180
+  },
+  "retention_days": {
+    "ordinary_session_hot": 1,
+    "ordinary_session_archive": 0,
+    "daily_learning_reports": 366,
+    "tier_d_projection": 2
+  },
+  "budgets": {
+    "live_session_root_bytes": 12884901888,
+    "minimum_free_bytes_before_session": 21474836480,
+    "learning_database_bytes": 2147483648,
+    "retained_recent_sessions": 2,
+    "forecast_examples": 250000,
+    "forecast_examples_per_horizon_regime": 5000,
+    "trade_examples": 100000,
+    "conformal_observations_per_horizon": 512
+  },
+  "golden_sessions": {
+    "selection_mode": "explicit_only",
+    "maximum_count": 5,
+    "retention_days": null,
+    "required_checks": ["manifest", "sha256", "replay_restore"]
+  },
+  "deletion_mode": "automatic-after-verified-learning-compilation"
+}

@@ -1,0 +1,25 @@
+[package]
+name = "tasty6-replay-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+journal = { package = "tasty6-journal", path = "../../journal" }
+serde_json.workspace = true
+tokio.workspace = true
+tasty6-core = { path = "../../core" }
+tasty6-replay = { path = "../../replay" }
+tasty6-positions = { path = "../../positions" }
+tasty6-options = { path = "../../options" }
+
+[[bin]]
+name = "tasty6-replay"
+path = "src/main.rs"
+
+[lints]
+workspace = true
