@@ -484,11 +484,14 @@ function strikeModelEvidence(value: unknown): value is StrikeModelEvidenceView {
     && record(comparisonGroups)
     && (comparisonGroups.overall === null || strikeModelComparison(comparisonGroups.overall))
     && [comparisonGroups.byDistance, comparisonGroups.byHorizon, comparisonGroups.bySide,
-      comparisonGroups.byRegime, comparisonGroups.bySymbol, comparisonGroups.byTimeOfDayUtc]
+      comparisonGroups.byRegime, comparisonGroups.bySymbol, comparisonGroups.bySessionPhase]
       .every((group) => Array.isArray(group) && group.every(strikeModelComparison))
-    && record(evidence.integratedBrier)
-    && probabilityOrNull(evidence.integratedBrier.analytical)
-    && probabilityOrNull(evidence.integratedBrier.challenger)
+    && record(evidence.gridMacroBrier)
+    && probabilityOrNull(evidence.gridMacroBrier.analytical)
+    && probabilityOrNull(evidence.gridMacroBrier.challenger)
+    && record(evidence.timeIntegratedBrier)
+    && probabilityOrNull(evidence.timeIntegratedBrier.analytical)
+    && probabilityOrNull(evidence.timeIntegratedBrier.challenger)
     && record(evidence.qualification)
     && typeof evidence.qualification.eligibleForCalibrationReview === 'boolean'
     && finite(evidence.qualification.requiredBrierSkillScore)
@@ -503,7 +506,13 @@ function strikeModelEvidence(value: unknown): value is StrikeModelEvidenceView {
     && nonnegativeInteger(evidence.pruning.falseTouchPrunes)
     && probabilityOrNull(evidence.pruning.falseTouchPruneRate)
     && nonnegativeInteger(evidence.pruning.rejectedPositiveModeledEv)
-    && probabilityOrNull(evidence.pruning.falseEconomicPruneRate)
+    && probabilityOrNull(evidence.pruning.rejectedPositiveModeledEvRate)
+    && nonnegativeInteger(evidence.pruning.realizedCounterfactualTrades)
+    && nonnegativeInteger(evidence.pruning.realizedProfitableCounterfactuals)
+    && evidence.pruning.realizedProfitableCounterfactuals <= evidence.pruning.realizedCounterfactualTrades
+    && probabilityOrNull(evidence.pruning.realizedFalseEconomicPruneRate)
+    && finite(evidence.pruning.realizedCounterfactualPnlMicros)
+    && nonEmpty(evidence.pruning.counterfactualAuthority)
     && nonnegativeInteger(evidence.pruning.estimatedScenarioEvaluationsSaved)
     && nonnegativeInteger(evidence.pruning.estimatedComputeSavedMicros)
     && nonEmpty(evidence.pruning.estimateAuthority)
@@ -518,7 +527,8 @@ function strikeModelEvidence(value: unknown): value is StrikeModelEvidenceView {
       && probabilityOrNull(bucket.winRate)
       && finiteOrNull(bucket.expectancyMicros)
       && finite(bucket.totalPnlMicros)
-      && bucket.authority === 'SHADOW_ONLY_NO_EXECUTION_AUTHORITY')
+      && bucket.authority === 'SHADOW_ONLY_NO_EXECUTION_AUTHORITY'
+      && bucket.population === 'CONDITIONAL_ON_SIM_SELECTION')
 }
 
 function strikeModelComparison(value: unknown): value is StrikeModelComparisonView {
@@ -527,6 +537,7 @@ function strikeModelComparison(value: unknown): value is StrikeModelComparisonVi
   return nonEmpty(comparison.segment)
     && nonnegativeInteger(comparison.samples)
     && nonnegativeInteger(comparison.evidenceDays)
+    && ['INSUFFICIENT', 'WARMING', 'REVIEWABLE'].includes(comparison.evidenceStatus)
     && probability(comparison.analyticalBrier)
     && probability(comparison.challengerBrier)
     && finiteOrNull(comparison.brierSkillScore)

@@ -93,12 +93,16 @@ function StrikeModelEvidence({ evidence }: { evidence: StrikeModelEvidenceView }
         </span>
       </header>
       <div className="strike-evidence-kpis">
-        <EvidenceKpi label="Integrated control" value={evidence.integratedBrier.analytical === null ? '—' : evidence.integratedBrier.analytical.toFixed(4)} />
-        <EvidenceKpi label="Integrated hazard" value={evidence.integratedBrier.challenger === null ? '—' : evidence.integratedBrier.challenger.toFixed(4)} />
+        <EvidenceKpi label="Grid macro · control" value={evidence.gridMacroBrier.analytical === null ? '—' : evidence.gridMacroBrier.analytical.toFixed(4)} />
+        <EvidenceKpi label="Grid macro · hazard" value={evidence.gridMacroBrier.challenger === null ? '—' : evidence.gridMacroBrier.challenger.toFixed(4)} />
+        <EvidenceKpi label="Time integrated · control" value={evidence.timeIntegratedBrier.analytical === null ? '—' : evidence.timeIntegratedBrier.analytical.toFixed(4)} />
+        <EvidenceKpi label="Time integrated · hazard" value={evidence.timeIntegratedBrier.challenger === null ? '—' : evidence.timeIntegratedBrier.challenger.toFixed(4)} />
         <EvidenceKpi label="Brier skill" value={improvement === null ? '—' : `${(improvement * 100).toFixed(1)}%`} tone={improvement !== null && improvement > 0 ? 'positive' : improvement !== null && improvement < 0 ? 'negative' : ''} />
         <EvidenceKpi label="95% Δ Brier" value={overall?.brierDeltaCi95Lower == null || overall.brierDeltaCi95Upper == null ? '—' : `${overall.brierDeltaCi95Lower.toFixed(4)} → ${overall.brierDeltaCi95Upper.toFixed(4)}`} />
         <EvidenceKpi label="False touch prune" value={percent(evidence.pruning.falseTouchPruneRate)} detail={`${evidence.pruning.falseTouchPrunes} / ${evidence.pruning.maturedRejectedCandidates}`} />
-        <EvidenceKpi label="False economic prune" value={percent(evidence.pruning.falseEconomicPruneRate)} detail={`${evidence.pruning.rejectedPositiveModeledEv} rejected +EV`} />
+        <EvidenceKpi label="Rejected +modeled EV" value={percent(evidence.pruning.rejectedPositiveModeledEvRate)} detail={`${evidence.pruning.rejectedPositiveModeledEv} compatibility conflicts`} />
+        <EvidenceKpi label="Realized false economic prune" value={percent(evidence.pruning.realizedFalseEconomicPruneRate)} detail={`${evidence.pruning.realizedProfitableCounterfactuals} / ${evidence.pruning.realizedCounterfactualTrades} bounded shadow trades`} tone={(evidence.pruning.realizedFalseEconomicPruneRate ?? 0) > 0 ? 'negative' : ''} />
+        <EvidenceKpi label="Counterfactual P&L" value={dollarsFromMicros(evidence.pruning.realizedCounterfactualPnlMicros)} detail="research-only rejected sample" tone={moneyTone(evidence.pruning.realizedCounterfactualPnlMicros)} />
         <EvidenceKpi label="Evaluations saved" value={evidence.pruning.estimatedScenarioEvaluationsSaved.toLocaleString()} detail={`~${(evidence.pruning.estimatedComputeSavedMicros / 1000).toFixed(1)}ms`} />
       </div>
       <ComparisonTable title="By regime" comparisons={evidence.comparison.byRegime} />
@@ -120,10 +124,11 @@ function ComparisonTable({ title, comparisons }: { title: string, comparisons: S
       <h4>{title}</h4>
       <div className="research-scroll">
         <table>
-          <thead><tr><th>Segment</th><th>N / days</th><th>Analytical</th><th>Hazard</th><th>Skill</th><th>Δ 95% CI</th><th>Touch MAE control / hazard</th></tr></thead>
+          <thead><tr><th>Segment</th><th>Evidence</th><th>N / days</th><th>Analytical</th><th>Hazard</th><th>Skill</th><th>Δ 95% CI</th><th>Touch MAE control / hazard</th></tr></thead>
           <tbody>{comparisons.map((item) => (
             <tr key={item.segment}>
               <td><strong>{label(item.segment)}</strong></td>
+              <td><span className={`segment-evidence-status ${item.evidenceStatus.toLowerCase()}`}>{item.evidenceStatus}</span></td>
               <td>{item.samples.toLocaleString()} / {item.evidenceDays}</td>
               <td>{item.analyticalBrier.toFixed(4)}</td>
               <td>{item.challengerBrier.toFixed(4)}</td>
@@ -143,7 +148,7 @@ function HierarchyEvidence({ evidence }: { evidence: StrikeModelEvidenceView }) 
   if (populated.length === 0) return null
   return (
     <div className="strike-comparison-table">
-      <h4>Shadow hierarchy score → realized trade result</h4>
+      <h4>Shadow hierarchy score → realized trade result · conditional on SIM selection</h4>
       <div className="research-scroll"><table><thead><tr><th>Score bucket</th><th>Trades</th><th>Win rate</th><th>Expectancy</th><th>Total P&amp;L</th></tr></thead>
         <tbody>{populated.map((bucket) => <tr key={bucket.minimumScore}>
           <td>{bucket.minimumScore.toFixed(1)}–{bucket.maximumScore.toFixed(1)}</td><td>{bucket.samples}</td><td>{percent(bucket.winRate)}</td>

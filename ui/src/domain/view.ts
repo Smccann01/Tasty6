@@ -589,6 +589,7 @@ export interface StrikeModelComparisonView {
   segment: string
   samples: number
   evidenceDays: number
+  evidenceStatus: 'INSUFFICIENT' | 'WARMING' | 'REVIEWABLE'
   analyticalBrier: number
   challengerBrier: number
   brierSkillScore: number | null
@@ -608,6 +609,7 @@ export interface HierarchyScoreBucketView {
   expectancyMicros: number | null
   totalPnlMicros: number
   authority: 'SHADOW_ONLY_NO_EXECUTION_AUTHORITY'
+  population: 'CONDITIONAL_ON_SIM_SELECTION'
 }
 
 export interface StrikeModelEvidenceView {
@@ -626,9 +628,13 @@ export interface StrikeModelEvidenceView {
     bySide: StrikeModelComparisonView[]
     byRegime: StrikeModelComparisonView[]
     bySymbol: StrikeModelComparisonView[]
-    byTimeOfDayUtc: StrikeModelComparisonView[]
+    bySessionPhase: StrikeModelComparisonView[]
   }
-  integratedBrier: {
+  gridMacroBrier: {
+    analytical: number | null
+    challenger: number | null
+  }
+  timeIntegratedBrier: {
     analytical: number | null
     challenger: number | null
   }
@@ -647,7 +653,12 @@ export interface StrikeModelEvidenceView {
     falseTouchPrunes: number
     falseTouchPruneRate: number | null
     rejectedPositiveModeledEv: number
-    falseEconomicPruneRate: number | null
+    rejectedPositiveModeledEvRate: number | null
+    realizedCounterfactualTrades: number
+    realizedProfitableCounterfactuals: number
+    realizedFalseEconomicPruneRate: number | null
+    realizedCounterfactualPnlMicros: number
+    counterfactualAuthority: string
     estimatedScenarioEvaluationsSaved: number
     estimatedComputeSavedMicros: number
     estimateAuthority: string

@@ -39,6 +39,7 @@ function researchTrade(id: string, tradingDate: string, symbol: string, pnlMicro
 function strikeModelEvidence(): StrikeModelEvidenceView {
   const comparison = {
     segment: 'ALL', samples: 240, evidenceDays: 10, analyticalBrier: 0.18,
+    evidenceStatus: 'REVIEWABLE' as const,
     challengerBrier: 0.15, brierSkillScore: 1 - 0.15 / 0.18, brierDelta: -0.03,
     brierDeltaCi95Lower: -0.05, brierDeltaCi95Upper: -0.01,
     analyticalTouchTimeMaeSeconds: 112, challengerTouchTimeMaeSeconds: 91,
@@ -47,11 +48,12 @@ function strikeModelEvidence(): StrikeModelEvidenceView {
     schemaVersion: 1, status: 'V3_1_SHADOW_EVIDENCE', authority: 'NO_PROMOTION_AUTHORITY',
     generatedAt: '2026-09-18T22:00:00Z', throughTradingDate: '2026-09-18', evidenceDays: 10,
     minimumReviewDays: 10, challengerSamples: 240,
-    comparison: { overall: comparison, byDistance: [{ ...comparison, segment: '1.0σ' }], byHorizon: [], bySide: [], byRegime: [{ ...comparison, segment: 'TREND_UP' }], bySymbol: [], byTimeOfDayUtc: [] },
-    integratedBrier: { analytical: 0.18, challenger: 0.15 },
+    comparison: { overall: comparison, byDistance: [{ ...comparison, segment: '1.0σ' }], byHorizon: [], bySide: [], byRegime: [{ ...comparison, segment: 'TREND_UP' }], bySymbol: [], bySessionPhase: [] },
+    gridMacroBrier: { analytical: 0.18, challenger: 0.15 },
+    timeIntegratedBrier: { analytical: 0.19, challenger: 0.16 },
     qualification: { eligibleForCalibrationReview: true, requiredBrierSkillScore: 0.03, dayBlockBootstrapReplicates: 2000, confidenceRule: 'UPPER_95_PERCENT_DELTA_BELOW_ZERO', touchTimeMaeTolerance: 0.05, note: 'Evidence only.' },
-    pruning: { compatibilitySamples: 500, rejectedCandidates: 200, maturedRejectedCandidates: 180, falseTouchPrunes: 2, falseTouchPruneRate: 2 / 180, rejectedPositiveModeledEv: 1, falseEconomicPruneRate: 0.005, estimatedScenarioEvaluationsSaved: 200, estimatedComputeSavedMicros: 450_000, estimateAuthority: 'COUNTERFACTUAL_FROM_OBSERVED_PER_CANDIDATE_COST' },
-    hierarchyScoreBuckets: [{ minimumScore: 0.7, maximumScore: 0.8, samples: 12, wins: 8, winRate: 8 / 12, expectancyMicros: 12_500_000, totalPnlMicros: 150_000_000, authority: 'SHADOW_ONLY_NO_EXECUTION_AUTHORITY' }],
+    pruning: { compatibilitySamples: 500, rejectedCandidates: 200, maturedRejectedCandidates: 180, falseTouchPrunes: 2, falseTouchPruneRate: 2 / 180, rejectedPositiveModeledEv: 1, rejectedPositiveModeledEvRate: 0.005, realizedCounterfactualTrades: 40, realizedProfitableCounterfactuals: 3, realizedFalseEconomicPruneRate: 0.075, realizedCounterfactualPnlMicros: -12_000_000, counterfactualAuthority: 'BOUNDED_STABLE_ID_SAMPLE_RESEARCH_ONLY', estimatedScenarioEvaluationsSaved: 200, estimatedComputeSavedMicros: 450_000, estimateAuthority: 'COUNTERFACTUAL_FROM_OBSERVED_PER_CANDIDATE_COST' },
+    hierarchyScoreBuckets: [{ minimumScore: 0.7, maximumScore: 0.8, samples: 12, wins: 8, winRate: 8 / 12, expectancyMicros: 12_500_000, totalPnlMicros: 150_000_000, authority: 'SHADOW_ONLY_NO_EXECUTION_AUTHORITY', population: 'CONDITIONAL_ON_SIM_SELECTION' }],
   }
 }
 

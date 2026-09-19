@@ -62,6 +62,11 @@ const RESEARCH_TRADE_ARCHIVE_SCHEMA_VERSION: u16 = 1;
 const RESEARCH_TRADE_ARCHIVE_LIMIT: usize = 50_000;
 const MAX_RESEARCH_TRADE_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_STRIKE_EVIDENCE_REPORT_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_COUNTERFACTUAL_CANDIDATES_PER_FORECAST: usize = 2;
+const MAX_COUNTERFACTUAL_OPEN_OR_PENDING: usize = 8;
+const MAX_COUNTERFACTUAL_SEEN: usize = 5_000;
+const COUNTERFACTUAL_POLICY_VERSION: &str = "TASTY6_COMPATIBILITY_COUNTERFACTUAL_V1";
+const COUNTERFACTUAL_AUTHORITY: &str = "RESEARCH_ONLY_NO_EXECUTION_AUTHORITY";
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum ModelArgument {
@@ -263,8 +268,23 @@ struct LiveOptionProjection {
     spreads: tasty6_options::SpreadUiProjection,
     strategy_opportunities: Vec<tasty6_options::StrategyOpportunityUiView>,
     simulation_spread_evaluations: Vec<SpreadEvaluation>,
+    counterfactual_spread_evaluations: Vec<CounterfactualCandidate>,
     forecast_compatibility: Option<ForecastCompatibilitySummary>,
     timings: OptionPassTimings,
+}
+
+#[derive(Clone, Debug)]
+struct CounterfactualCandidate {
+    compatibility_id: String,
+    candidate: SpreadCandidate,
+}
+
+struct SimulationEvidence {
+    symbol: String,
+    probability_up: Option<f64>,
+    evaluations: Vec<SpreadEvaluation>,
+    counterfactuals: Vec<CounterfactualCandidate>,
+    forecast_accepted: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -472,6 +492,89 @@ struct ResearchDailySummary {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct CounterfactualOrderEvidence {
+    compatibility_id: String,
+    candidate: SpreadCandidate,
+    events: Vec<SimExecutionEvent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct CounterfactualPositionEvidence {
+    compatibility_id: String,
+    position: ManagedPosition,
+    last_manager_second: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CounterfactualTradeOutcome {
+    schema_version: u16,
+    counterfactual_id: String,
+    compatibility_id: String,
+    candidate_id: String,
+    prediction_id: String,
+    symbol: String,
+    structure: String,
+    opened_at: DateTime<Utc>,
+    closed_at: DateTime<Utc>,
+    realized_pnl_micros: i64,
+    return_on_risk: f64,
+    result: String,
+    exit_trigger: Option<ExitTrigger>,
+    maximum_loss_micros: i64,
+    policy_version: String,
+    sampling_policy: String,
+    authority: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct CounterfactualRuntime {
+    exchange: SimExchange,
+    manager: PositionManager,
+    orders: BTreeMap<SimulationOrderId, CounterfactualOrderEvidence>,
+    positions: BTreeMap<String, CounterfactualPositionEvidence>,
+    opened_orders: BTreeSet<SimulationOrderId>,
+    seen_compatibility_ids: BTreeSet<String>,
+    pending_outcomes: Vec<CounterfactualTradeOutcome>,
+    submitted: u64,
+    filled: u64,
+    completed: u64,
+}
+
+fn simulation_fill_policy(policy_version: &str) -> SimFillPolicy {
+    SimFillPolicy {
+        policy_version: policy_version.to_owned(),
+        acknowledgement_latency_ms: 10,
+        minimum_fill_latency_ms: 25,
+        maximum_quote_age_ms: 2_000,
+        slippage_micros_per_leg: 5_000,
+        commission_micros_per_contract: 650_000,
+        fixed_order_fee_micros: 100_000,
+        liquidity_participation_bps: 1_000,
+        maximum_units_per_quote: 2,
+        maximum_order_quantity: 2,
+    }
+}
+
+fn default_counterfactual_runtime() -> CounterfactualRuntime {
+    CounterfactualRuntime {
+        exchange: SimExchange::new(simulation_fill_policy(
+            "counterfactual_conservative_natural_side_v1",
+        ))
+        .expect("built-in counterfactual fill policy is valid"),
+        manager: PositionManager::default(),
+        orders: BTreeMap::new(),
+        positions: BTreeMap::new(),
+        opened_orders: BTreeSet::new(),
+        seen_compatibility_ids: BTreeSet::new(),
+        pending_outcomes: Vec::new(),
+        submitted: 0,
+        filled: 0,
+        completed: 0,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct LiveSimulationRuntime {
     #[serde(default)]
     execution_policy: SimExecutionPolicy,
@@ -499,6 +602,8 @@ struct LiveSimulationRuntime {
     total_fees_micros: i64,
     pending_execution_events: Vec<SimExecutionEvent>,
     pending_position_updates: Vec<PositionUpdate>,
+    #[serde(default = "default_counterfactual_runtime")]
+    counterfactual: CounterfactualRuntime,
 }
 
 impl LiveSimulationRuntime {
@@ -508,18 +613,9 @@ impl LiveSimulationRuntime {
             new_entries_paused: false,
             funnel_counts: BTreeMap::new(),
             forced_position_ids: BTreeSet::new(),
-            exchange: SimExchange::new(SimFillPolicy {
-                policy_version: "conservative_natural_side_live_sim_v1".to_owned(),
-                acknowledgement_latency_ms: 10,
-                minimum_fill_latency_ms: 25,
-                maximum_quote_age_ms: 2_000,
-                slippage_micros_per_leg: 5_000,
-                commission_micros_per_contract: 650_000,
-                fixed_order_fee_micros: 100_000,
-                liquidity_participation_bps: 1_000,
-                maximum_units_per_quote: 2,
-                maximum_order_quantity: 2,
-            })?,
+            exchange: SimExchange::new(simulation_fill_policy(
+                "conservative_natural_side_live_sim_v1",
+            ))?,
             manager: PositionManager::default(),
             quotes: BTreeMap::new(),
             underlying_prices: BTreeMap::new(),
@@ -536,6 +632,7 @@ impl LiveSimulationRuntime {
             total_fees_micros: 0,
             pending_execution_events: Vec::new(),
             pending_position_updates: Vec::new(),
+            counterfactual: default_counterfactual_runtime(),
         })
     }
 
@@ -548,12 +645,19 @@ impl LiveSimulationRuntime {
         }
         self.last_market_at = Some(event.decision_timestamp);
         if event.event_type == "OPTION_SUBSCRIPTION_CHANGED" {
-            let protected = self
+            let mut protected = self
                 .positions
                 .values()
                 .filter(|state| state.position.status != PositionStatus::Closed)
                 .flat_map(|state| state.position.legs.iter().map(|leg| leg.symbol.as_str()))
                 .collect::<BTreeSet<_>>();
+            protected.extend(
+                self.counterfactual
+                    .positions
+                    .values()
+                    .filter(|state| state.position.status != PositionStatus::Closed)
+                    .flat_map(|state| state.position.legs.iter().map(|leg| leg.symbol.as_str())),
+            );
             if let Some(removed) = event.payload.get("remove").and_then(Value::as_array) {
                 for symbol in removed.iter().filter_map(Value::as_str) {
                     if !protected.contains(symbol) {
@@ -569,14 +673,24 @@ impl LiveSimulationRuntime {
             self.underlying_prices
                 .insert(symbol.to_ascii_uppercase(), dollars_to_micros(price)?);
         }
-        let events = if let Some(quote) = sim_market_quote(event)? {
+        let (events, counterfactual_events) = if let Some(quote) = sim_market_quote(event)? {
             self.quotes.insert(quote.symbol.clone(), quote.clone());
-            self.exchange.on_quote(quote)?
+            (
+                self.exchange.on_quote(quote.clone())?,
+                self.counterfactual.exchange.on_quote(quote)?,
+            )
         } else {
-            self.exchange.advance_time(event.decision_timestamp)?
+            (
+                self.exchange.advance_time(event.decision_timestamp)?,
+                self.counterfactual
+                    .exchange
+                    .advance_time(event.decision_timestamp)?,
+            )
         };
         self.consume_execution_events(events)?;
+        self.consume_counterfactual_events(counterfactual_events)?;
         self.mark_open_positions(event.decision_timestamp)?;
+        self.mark_counterfactual_positions(event.decision_timestamp)?;
         Ok(())
     }
 
@@ -774,6 +888,235 @@ impl LiveSimulationRuntime {
     fn increment_funnel(&mut self, stage: &str, amount: u64) {
         let count = self.funnel_counts.entry(stage.to_owned()).or_default();
         *count = count.saturating_add(amount);
+    }
+
+    fn consider_counterfactuals(&mut self, candidates: &[CounterfactualCandidate]) -> Result<()> {
+        let Some(at) = self.last_market_at else {
+            return Ok(());
+        };
+        for item in candidates {
+            let pending_orders = self
+                .counterfactual
+                .orders
+                .keys()
+                .filter(|order_id| !self.counterfactual.opened_orders.contains(order_id))
+                .count();
+            if self.counterfactual.seen_compatibility_ids.len() >= MAX_COUNTERFACTUAL_SEEN
+                || pending_orders + self.counterfactual.positions.len()
+                    >= MAX_COUNTERFACTUAL_OPEN_OR_PENDING
+                || !self
+                    .counterfactual
+                    .seen_compatibility_ids
+                    .insert(item.compatibility_id.clone())
+            {
+                continue;
+            }
+            let candidate = &item.candidate;
+            let limit = match candidate.price_effect {
+                PriceEffect::Debit => candidate.entry_price_micros.saturating_add(10_000),
+                PriceEffect::Credit => candidate.entry_price_micros.saturating_sub(10_000),
+            };
+            if limit <= 0 {
+                continue;
+            }
+            let request = spread_order_request(
+                candidate,
+                MoverObservationId::derived(&format!(
+                    "compatibility-counterfactual/{}/{}",
+                    item.compatibility_id, at
+                )),
+                at,
+                1,
+                limit,
+                5_000,
+                "counterfactual_conservative_natural_side_v1",
+            );
+            let order_id = request.order_id;
+            let events = self.counterfactual.exchange.submit(request)?;
+            self.counterfactual.orders.insert(
+                order_id,
+                CounterfactualOrderEvidence {
+                    compatibility_id: item.compatibility_id.clone(),
+                    candidate: candidate.clone(),
+                    events: Vec::new(),
+                },
+            );
+            self.counterfactual.submitted = self.counterfactual.submitted.saturating_add(1);
+            self.consume_counterfactual_events(events)?;
+        }
+        Ok(())
+    }
+
+    fn consume_counterfactual_events(&mut self, events: Vec<SimExecutionEvent>) -> Result<()> {
+        let order_ids = events
+            .iter()
+            .map(|event| event.order_id)
+            .collect::<BTreeSet<_>>();
+        for event in events {
+            if let Some(order) = self.counterfactual.orders.get_mut(&event.order_id) {
+                order.events.push(event);
+            }
+        }
+        for order_id in order_ids {
+            let Some(order) = self.counterfactual.orders.get(&order_id) else {
+                continue;
+            };
+            let execution = reconstruct_execution(&order.events)?;
+            if matches!(
+                execution.state,
+                OrderState::Rejected | OrderState::Cancelled | OrderState::Expired
+            ) {
+                self.counterfactual.orders.remove(&order_id);
+                continue;
+            }
+            if execution.state != OrderState::Filled
+                || !self.counterfactual.opened_orders.insert(order_id)
+            {
+                continue;
+            }
+            let opened_at = order
+                .events
+                .last()
+                .map_or_else(Utc::now, |event| event.occurred_at);
+            let policy = PositionPolicy {
+                policy_version: COUNTERFACTUAL_POLICY_VERSION.to_owned(),
+                profit_target_return_on_risk: Some(0.30),
+                stop_loss_return_on_risk: Some(-0.20),
+                invalidation: None,
+                time_exit_at: Some(opened_at + ChronoDuration::minutes(15)),
+                expiration_exit_at: None,
+                maximum_mark_age_ms: 2_000,
+            };
+            let position = simulated_position_from_fill(
+                &execution,
+                &order.candidate,
+                opened_at,
+                &policy.policy_version,
+            )?;
+            self.counterfactual.manager.open(position.clone(), policy)?;
+            self.counterfactual.positions.insert(
+                position.position_id.clone(),
+                CounterfactualPositionEvidence {
+                    compatibility_id: order.compatibility_id.clone(),
+                    position,
+                    last_manager_second: None,
+                },
+            );
+            self.counterfactual.filled = self.counterfactual.filled.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn mark_counterfactual_positions(&mut self, at: DateTime<Utc>) -> Result<()> {
+        let open_ids = self
+            .counterfactual
+            .positions
+            .iter()
+            .filter(|(_, state)| state.position.status != PositionStatus::Closed)
+            .map(|(position_id, _)| position_id.clone())
+            .collect::<Vec<_>>();
+        for position_id in open_ids {
+            let Some(state) = self.counterfactual.positions.get(&position_id) else {
+                continue;
+            };
+            if state.last_manager_second == Some(at.timestamp()) {
+                continue;
+            }
+            let Some((close_cash_flow_micros, source_timestamp)) =
+                position_close_cash_flow(&state.position, &self.quotes)
+            else {
+                continue;
+            };
+            let underlying_price_micros = self
+                .underlying_prices
+                .get(&state.position.symbol)
+                .copied()
+                .unwrap_or_default();
+            if underlying_price_micros <= 0 {
+                continue;
+            }
+            let age_ms = (at - source_timestamp).num_milliseconds();
+            let health = if (0..=2_000).contains(&age_ms) {
+                MarkHealth::Healthy
+            } else {
+                MarkHealth::Stale
+            };
+            let update = self.counterfactual.manager.apply_mark(PositionMark {
+                position_id: position_id.clone(),
+                snapshot_id: SnapshotId::derived(&format!(
+                    "counterfactual-position-mark/{position_id}/{at}"
+                )),
+                marked_at: at,
+                source_timestamp,
+                close_cash_flow_micros,
+                exit_fees_micros: state.position.exit_fees_micros,
+                underlying_price_micros,
+                health,
+                signal_valid: None,
+                portfolio_risk_exit: false,
+            })?;
+            let state = self
+                .counterfactual
+                .positions
+                .get_mut(&position_id)
+                .context("counterfactual position disappeared during mark")?;
+            state.position = update.position.clone();
+            state.last_manager_second = Some(at.timestamp());
+            if state.position.status == PositionStatus::Closed {
+                let pnl = update.decision.after_cost_pnl_micros;
+                self.counterfactual
+                    .pending_outcomes
+                    .push(CounterfactualTradeOutcome {
+                        schema_version: 1,
+                        counterfactual_id: format!(
+                            "COUNTERFACTUAL/{}/{}",
+                            state.compatibility_id, position_id
+                        ),
+                        compatibility_id: state.compatibility_id.clone(),
+                        candidate_id: state.position.candidate_id.to_string(),
+                        prediction_id: state.position.prediction_id.to_string(),
+                        symbol: state.position.symbol.clone(),
+                        structure: state.position.structure.clone(),
+                        opened_at: state.position.opened_at,
+                        closed_at: update.decision.decided_at,
+                        realized_pnl_micros: pnl,
+                        return_on_risk: update.decision.return_on_risk,
+                        result: match pnl.cmp(&0) {
+                            std::cmp::Ordering::Greater => "WIN",
+                            std::cmp::Ordering::Less => "LOSS",
+                            std::cmp::Ordering::Equal => "BREAKEVEN",
+                        }
+                        .to_owned(),
+                        exit_trigger: update.decision.trigger,
+                        maximum_loss_micros: state.position.maximum_loss_micros,
+                        policy_version: COUNTERFACTUAL_POLICY_VERSION.to_owned(),
+                        sampling_policy: "BOUNDED_STABLE_ID_SAMPLE_MAX_2_PER_FORECAST".to_owned(),
+                        authority: COUNTERFACTUAL_AUTHORITY.to_owned(),
+                    });
+                self.counterfactual.completed = self.counterfactual.completed.saturating_add(1);
+            }
+        }
+        let closed = self
+            .counterfactual
+            .positions
+            .iter()
+            .filter(|(_, state)| state.position.status == PositionStatus::Closed)
+            .map(|(position_id, state)| (position_id.clone(), state.position.candidate_id))
+            .collect::<Vec<_>>();
+        for (position_id, candidate_id) in closed {
+            self.counterfactual.positions.remove(&position_id);
+            if let Some(order_id) = self
+                .counterfactual
+                .orders
+                .iter()
+                .find(|(_, order)| order.candidate.candidate_id == candidate_id)
+                .map(|(order_id, _)| *order_id)
+            {
+                self.counterfactual.orders.remove(&order_id);
+                self.counterfactual.opened_orders.remove(&order_id);
+            }
+        }
+        Ok(())
     }
 
     fn record_selection_rejection(&mut self, reason: &str) {
@@ -1042,12 +1385,25 @@ impl LiveSimulationRuntime {
             .collect()
     }
 
+    fn counterfactual_open_symbols(&self) -> BTreeSet<String> {
+        self.counterfactual
+            .positions
+            .values()
+            .filter(|state| state.position.status != PositionStatus::Closed)
+            .map(|state| state.position.symbol.clone())
+            .collect()
+    }
+
     fn drain_execution_events(&mut self) -> Vec<SimExecutionEvent> {
         std::mem::take(&mut self.pending_execution_events)
     }
 
     fn drain_position_updates(&mut self) -> Vec<PositionUpdate> {
         std::mem::take(&mut self.pending_position_updates)
+    }
+
+    fn drain_counterfactual_outcomes(&mut self) -> Vec<CounterfactualTradeOutcome> {
+        std::mem::take(&mut self.counterfactual.pending_outcomes)
     }
 
     fn ui_positions(&self) -> Vec<UiPosition> {
@@ -1552,6 +1908,7 @@ impl LiveOptionSurfaces {
                     .iter()
                     .filter(|item| {
                         item.gate_eligible
+                            && !matches!(item.structure_kind.as_str(), "LONG_CALL" | "LONG_PUT")
                             && matches!(
                                 item.disposition,
                                 CompatibilityDisposition::ShadowReject
@@ -1560,6 +1917,28 @@ impl LiveOptionSurfaces {
                     })
                     .map(|item| item.candidate_id.clone())
                     .collect::<BTreeSet<_>>()
+            })
+            .unwrap_or_default();
+        let counterfactual_ids = forecast_compatibility
+            .as_ref()
+            .map(|summary| {
+                summary
+                    .evidence
+                    .iter()
+                    .filter(|item| {
+                        item.gate_eligible
+                            && !matches!(item.structure_kind.as_str(), "LONG_CALL" | "LONG_PUT")
+                            && matches!(
+                                item.disposition,
+                                CompatibilityDisposition::ShadowReject
+                                    | CompatibilityDisposition::Reject
+                            )
+                    })
+                    .map(|item| (item.candidate_id.clone(), item.compatibility_id.clone()))
+                    .collect::<BTreeMap<_, _>>()
+                    .into_iter()
+                    .take(MAX_COUNTERFACTUAL_CANDIDATES_PER_FORECAST)
+                    .collect::<BTreeMap<_, _>>()
             })
             .unwrap_or_default();
         let candidates_to_evaluate = if compatibility_policy.mode == CompatibilityGateMode::Hard {
@@ -1576,7 +1955,38 @@ impl LiveOptionSurfaces {
         let spread_evaluations =
             evaluate_spreads(&candidates_to_evaluate, &scenario_set, &exit_policy, None)
                 .context("fresh option surface failed spread evaluation")?;
+        let separately_evaluated_counterfactuals =
+            if compatibility_policy.mode == CompatibilityGateMode::Hard {
+                let candidates = generated
+                    .candidates
+                    .iter()
+                    .filter(|candidate| {
+                        counterfactual_ids.contains_key(&candidate.candidate_id.to_string())
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                evaluate_spreads(&candidates, &scenario_set, &exit_policy, None)
+                    .context("counterfactual compatibility sample failed spread evaluation")?
+            } else {
+                Vec::new()
+            };
         let spread_evaluation = evaluation_started.elapsed();
+        let counterfactual_source = if compatibility_policy.mode == CompatibilityGateMode::Hard {
+            &separately_evaluated_counterfactuals
+        } else {
+            &spread_evaluations
+        };
+        let counterfactual_spread_evaluations = counterfactual_source
+            .iter()
+            .filter_map(|evaluation| {
+                counterfactual_ids
+                    .get(&evaluation.candidate.candidate_id.to_string())
+                    .map(|compatibility_id| CounterfactualCandidate {
+                        compatibility_id: compatibility_id.clone(),
+                        candidate: evaluation.candidate.clone(),
+                    })
+            })
+            .collect();
         let simulation_spread_evaluations =
             if compatibility_policy.mode == CompatibilityGateMode::Soft {
                 spread_evaluations
@@ -1658,6 +2068,7 @@ impl LiveOptionSurfaces {
             spreads,
             strategy_opportunities,
             simulation_spread_evaluations,
+            counterfactual_spread_evaluations,
             forecast_compatibility,
             timings: OptionPassTimings {
                 surface_prepare,
@@ -1807,6 +2218,7 @@ struct SessionEngine {
     prediction_journal: JournalWriter,
     simulation_journal: JournalWriter,
     position_journal: JournalWriter,
+    counterfactual_journal: JournalWriter,
     compatibility_journal: JournalWriter,
     operator_journal: JournalWriter,
     operator_inbox: Option<PathBuf>,
@@ -1818,6 +2230,7 @@ struct SessionEngine {
     predictions: u64,
     simulation_events: u64,
     position_updates: u64,
+    counterfactual_outcomes: u64,
     compatibility_observations: u64,
     last_snapshot_at: Option<DateTime<Utc>>,
     last_session_id: Option<SessionId>,
@@ -1966,6 +2379,9 @@ impl SessionEngine {
             position_journal: JournalWriter::open_append_only(
                 journal_dir.join("position-updates.t6j"),
             )?,
+            counterfactual_journal: JournalWriter::open_append_only(
+                journal_dir.join("compatibility-counterfactuals.t6j"),
+            )?,
             compatibility_journal: JournalWriter::open_append_only(
                 journal_dir.join("forecast-compatibility.t6j"),
             )?,
@@ -1981,6 +2397,7 @@ impl SessionEngine {
             predictions: 0,
             simulation_events: 0,
             position_updates: 0,
+            counterfactual_outcomes: 0,
             compatibility_observations: 0,
             last_snapshot_at: None,
             last_session_id: None,
@@ -2672,6 +3089,7 @@ impl SessionEngine {
             "fill_policy": self.policy_bundle.fill_version,
             "position_policy": self.policy_bundle.position_version,
             "sim_execution_policy": self.policy_bundle.sim_execution.policy_version,
+            "counterfactual_policy": COUNTERFACTUAL_POLICY_VERSION,
         }))?;
         for execution in self.simulation.drain_execution_events() {
             let envelope = self.derived_event(
@@ -2696,6 +3114,18 @@ impl SessionEngine {
             self.position_journal
                 .append(&JournalRecord::from_event(&envelope)?)?;
             self.position_updates = self.position_updates.saturating_add(1);
+        }
+        for outcome in self.simulation.drain_counterfactual_outcomes() {
+            let envelope = self.derived_event(
+                session_id,
+                "COUNTERFACTUAL_COMPATIBILITY_TRADE_OUTCOME",
+                outcome.closed_at,
+                config_hash.clone(),
+                &outcome,
+            )?;
+            self.counterfactual_journal
+                .append(&JournalRecord::from_event(&envelope)?)?;
+            self.counterfactual_outcomes = self.counterfactual_outcomes.saturating_add(1);
         }
         Ok(())
     }
@@ -2804,7 +3234,7 @@ impl SessionEngine {
                 self.running,
                 symbol_connected,
             );
-            if let Some((evaluations, timings)) = attach_live_option_contracts(
+            if let Some((evaluations, counterfactuals, timings)) = attach_live_option_contracts(
                 &mut projection,
                 &self.option_surfaces,
                 self.compatibility_policy,
@@ -2823,24 +3253,29 @@ impl SessionEngine {
                 self.performance
                     .record("strategy_projection", timings.strategy_projection);
                 self.persist_compatibility_projection(&projection, timings)?;
-                simulation_evidence.push((
-                    symbol.clone(),
-                    projection.model_up_probability,
+                simulation_evidence.push(SimulationEvidence {
+                    symbol: symbol.clone(),
+                    probability_up: projection.model_up_probability,
                     evaluations,
-                    forecast_is_accepted(&projection),
-                ));
+                    counterfactuals,
+                    forecast_accepted: forecast_is_accepted(&projection),
+                });
             }
             published.insert(symbol.clone(), projection);
         }
         if simulation_active {
             let selection_started = Instant::now();
-            for (symbol, probability_up, evaluations, forecast_accepted) in &simulation_evidence {
+            for evidence in &simulation_evidence {
                 self.simulation.consider(
-                    symbol,
-                    *probability_up,
-                    evaluations,
-                    *forecast_accepted,
+                    &evidence.symbol,
+                    evidence.probability_up,
+                    &evidence.evaluations,
+                    evidence.forecast_accepted,
                 )?;
+                if evidence.forecast_accepted {
+                    self.simulation
+                        .consider_counterfactuals(&evidence.counterfactuals)?;
+                }
             }
             self.performance
                 .record("candidate_selection", selection_started.elapsed());
@@ -2848,11 +3283,12 @@ impl SessionEngine {
         if let Some(session_id) = self.last_session_id {
             self.persist_simulation_evidence(session_id)?;
         }
-        let position_pins = self.simulation.open_symbols();
+        let mut position_pins = self.simulation.open_symbols();
+        position_pins.extend(self.simulation.counterfactual_open_symbols());
         if let Some(path) = self.position_pins_file.as_deref() {
             self.projection_writer.write_json(
                 path,
-                &json!({"symbols": position_pins, "authority": "SESSION_ENGINE_OPEN_SIM_POSITIONS"}),
+                &json!({"symbols": position_pins, "authority": "SESSION_ENGINE_OPEN_MANAGED_POSITIONS"}),
             )?;
         }
         let research_trades = self.merged_research_trades()?;
@@ -3086,7 +3522,7 @@ impl SessionEngine {
         now: DateTime<Utc>,
         freshness_ms: u64,
         performance_mode: PerformanceMode,
-        evidence: &[(String, Option<f64>, Vec<SpreadEvaluation>, bool)],
+        evidence: &[SimulationEvidence],
     ) -> Value {
         let open = self
             .simulation
@@ -3097,7 +3533,7 @@ impl SessionEngine {
         let eligible_for = |minimum_pop: f64, minimum_ror: f64| {
             evidence
                 .iter()
-                .flat_map(|(_, _, evaluations, _)| evaluations)
+                .flat_map(|item| &item.evaluations)
                 .filter(|evaluation| {
                     evaluation.probability_profit >= minimum_pop
                         && evaluation.expected_return_on_risk >= minimum_ror
@@ -3206,6 +3642,16 @@ impl SessionEngine {
                 {"policy": "POP60_ROR5", "minimumPop": 0.60, "minimumReturnOnRisk": 0.05, "eligibleNow": eligible_for(0.60, 0.05)},
                 {"policy": "POP65_ROR8", "minimumPop": 0.65, "minimumReturnOnRisk": 0.08, "eligibleNow": eligible_for(0.65, 0.08)},
             ],
+            "compatibilityCounterfactualPopulation": {
+                "authority": COUNTERFACTUAL_AUTHORITY,
+                "policyVersion": COUNTERFACTUAL_POLICY_VERSION,
+                "samplingPolicy": "BOUNDED_STABLE_ID_SAMPLE_MAX_2_PER_FORECAST",
+                "submitted": self.simulation.counterfactual.submitted,
+                "filled": self.simulation.counterfactual.filled,
+                "completed": self.simulation.counterfactual.completed,
+                "open": self.simulation.counterfactual.positions.len(),
+                "pending": self.simulation.counterfactual.orders.keys().filter(|order_id| !self.simulation.counterfactual.opened_orders.contains(order_id)).count(),
+            },
             "managementShadow": management_shadow,
             "pendingOrders": pending_orders,
             "operator": {
@@ -3894,7 +4340,11 @@ fn attach_live_option_contracts(
     surfaces: &LiveOptionSurfaces,
     compatibility_policy: ForecastCompatibilityPolicy,
     compatibility_activation: Option<&ForecastCompatibilityActivation>,
-) -> Option<(Vec<SpreadEvaluation>, OptionPassTimings)> {
+) -> Option<(
+    Vec<SpreadEvaluation>,
+    Vec<CounterfactualCandidate>,
+    OptionPassTimings,
+)> {
     let Ok(option_projection) =
         surfaces.project(projection, compatibility_policy, compatibility_activation)
     else {
@@ -3930,6 +4380,7 @@ fn attach_live_option_contracts(
     }
     Some((
         option_projection.simulation_spread_evaluations,
+        option_projection.counterfactual_spread_evaluations,
         option_projection.timings,
     ))
 }
@@ -4899,6 +5350,59 @@ mod tests {
             return_on_risk
                 > SimExecutionPolicy::default().minimum_liquidation_buffer_return_on_risk
         );
+    }
+
+    #[test]
+    fn compatibility_counterfactual_isolatedly_fills_and_records_realized_outcome() {
+        let opened_at = Utc.with_ymd_and_hms(2026, 9, 18, 15, 0, 0).unwrap();
+        let mut runtime = LiveSimulationRuntime::new(SimExecutionPolicy::default()).unwrap();
+        let candidate = spread_candidate_for_entry_gate();
+        runtime.last_market_at = Some(opened_at);
+        runtime
+            .underlying_prices
+            .insert("AMD".to_owned(), 187_000_000);
+        for quote in [
+            sim_quote_for_entry_gate(&candidate.long_leg.symbol, 1_990_000, 2_000_000, opened_at),
+            sim_quote_for_entry_gate(&candidate.short_leg.symbol, 1_000_000, 1_010_000, opened_at),
+        ] {
+            runtime.quotes.insert(quote.symbol.clone(), quote.clone());
+            let events = runtime.counterfactual.exchange.on_quote(quote).unwrap();
+            runtime.consume_counterfactual_events(events).unwrap();
+        }
+        runtime
+            .consider_counterfactuals(&[CounterfactualCandidate {
+                compatibility_id: "compatibility-test".to_owned(),
+                candidate: candidate.clone(),
+            }])
+            .unwrap();
+
+        let fill_at = opened_at + ChronoDuration::seconds(1);
+        for quote in [
+            sim_quote_for_entry_gate(&candidate.long_leg.symbol, 1_990_000, 2_000_000, fill_at),
+            sim_quote_for_entry_gate(&candidate.short_leg.symbol, 1_000_000, 1_010_000, fill_at),
+        ] {
+            runtime.quotes.insert(quote.symbol.clone(), quote.clone());
+            let events = runtime.counterfactual.exchange.on_quote(quote).unwrap();
+            runtime.consume_counterfactual_events(events).unwrap();
+        }
+        assert_eq!(runtime.counterfactual.positions.len(), 1);
+        assert!(runtime.positions.is_empty());
+        assert_eq!(runtime.selected_orders, 0);
+
+        let close_at = fill_at + ChronoDuration::seconds(1);
+        for quote in [
+            sim_quote_for_entry_gate(&candidate.long_leg.symbol, 3_000_000, 3_010_000, close_at),
+            sim_quote_for_entry_gate(&candidate.short_leg.symbol, 1_000_000, 1_010_000, close_at),
+        ] {
+            runtime.quotes.insert(quote.symbol.clone(), quote);
+        }
+        runtime.mark_counterfactual_positions(close_at).unwrap();
+        let outcomes = runtime.drain_counterfactual_outcomes();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].compatibility_id, "compatibility-test");
+        assert_eq!(outcomes[0].authority, COUNTERFACTUAL_AUTHORITY);
+        assert_eq!(outcomes[0].result, "WIN");
+        assert!(runtime.positions.is_empty());
     }
 
     #[test]

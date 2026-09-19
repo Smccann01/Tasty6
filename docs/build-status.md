@@ -2,6 +2,24 @@
 
 Acceptance gates are recorded here. A later failure or contract change reopens affected gates.
 
+## 2026-09-18 TastyCast V3.1.1 evidence hardening
+
+- Compatibility-rejected spreads now enter an isolated, bounded counterfactual simulator. It uses
+  the conservative SIM fill/cost model and fixed target/stop/time policy, but has its own exchange,
+  manager, capacity, lineage, and journal. It cannot consume portfolio risk, daily order limits,
+  actual SIM slots, operator controls, or broker authority.
+- Learning schema V4 retains completed counterfactual outcomes in a 100,000-row bounded population.
+  The Research view now separates `rejectedPositiveModeledEvRate` from the realized profitable
+  counterfactual rate and P&L; modeled opportunity conflict is no longer labeled realized failure.
+- Strike-model segmentation is market-session-relative and DST-aware (`OPEN_0_15` through
+  `POWER_HOUR`) rather than a coarse six-hour UTC bucket. Every segment is labeled `INSUFFICIENT`,
+  `WARMING`, or `REVIEWABLE` from its unique evidence-day count.
+- The evidence report now publishes both grid-macro Brier and time-integrated Brier. Hierarchy-score
+  outcomes explicitly state `CONDITIONAL_ON_SIM_SELECTION` so the UI does not imply an unbiased
+  all-opportunity population.
+- Strict workspace Clippy, the full Rust workspace test suite, all 65 UI tests, UI lint/production
+  build, and the optimized release workspace build pass.
+
 ## 2026-09-18 TastyCast V3.1 evidence qualification dashboard
 
 - Learning schema V3 retains the analytical and learned-hazard probability, median touch-time

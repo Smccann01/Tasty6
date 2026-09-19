@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Timelike, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use clap::Parser;
 use journal::JournalReader;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -16,7 +16,7 @@ use tasty6_tastycast::{
     BarrierHazardInterval, BarrierHazardModelArtifact, BarrierSide, ReturnQuantiles,
 };
 
-const LEARNING_SCHEMA_VERSION: u16 = 3;
+const LEARNING_SCHEMA_VERSION: u16 = 4;
 const MAX_FORECAST_EXAMPLES: i64 = 250_000;
 const MAX_FORECAST_EXAMPLES_PER_BUCKET: i64 = 5_000;
 const MAX_BARRIER_EXAMPLES: i64 = 100_000;
@@ -24,6 +24,7 @@ const MAX_BARRIER_EXAMPLES_PER_BUCKET: i64 = 2_000;
 const MAX_TRADE_EXAMPLES: i64 = 100_000;
 const MAX_COMPATIBILITY_EXAMPLES: i64 = 250_000;
 const MAX_COMPATIBILITY_EXAMPLES_PER_STRUCTURE: i64 = 20_000;
+const MAX_COUNTERFACTUAL_TRADE_EXAMPLES: i64 = 100_000;
 const MAX_INPUT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_LEARNING_DATABASE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_DAILY_REPORTS: usize = 366;
@@ -66,6 +67,8 @@ struct LearningBundleMarker {
     retained_trade_examples: u64,
     compatibility_examples_seen: u64,
     retained_compatibility_examples: u64,
+    counterfactual_trades_seen: u64,
+    retained_counterfactual_trades: u64,
     forecast_journal_sha256: String,
     outcome_journal_sha256: String,
     storage_report_sha256: String,
@@ -96,6 +99,7 @@ struct StrikeModelComparison {
     segment: String,
     samples: u64,
     evidence_days: u64,
+    evidence_status: &'static str,
     analytical_brier: f64,
     challenger_brier: f64,
     brier_skill_score: Option<f64>,
@@ -145,6 +149,7 @@ fn main() -> Result<()> {
     let trades = u64::try_from(trade_ids.len())?;
     let compatibility =
         import_compatibility_journals(&transaction, &session_root, &arguments.trading_date)?;
+    let counterfactual_trades = import_counterfactual_journals(&transaction, &session_root)?;
     prune_learning_store(&transaction)?;
     rebuild_skill_maps(&transaction)?;
     transaction.commit()?;
@@ -161,6 +166,7 @@ fn main() -> Result<()> {
     let retained_barriers = count_rows(&connection, "barrier_examples")?;
     let retained_trades = count_rows(&connection, "trade_examples")?;
     let retained_compatibility = count_rows(&connection, "compatibility_examples")?;
+    let retained_counterfactuals = count_rows(&connection, "counterfactual_trade_examples")?;
     let report = daily_report(
         &connection,
         &arguments.trading_date,
@@ -202,6 +208,8 @@ fn main() -> Result<()> {
         retained_trade_examples: retained_trades,
         compatibility_examples_seen: compatibility,
         retained_compatibility_examples: retained_compatibility,
+        counterfactual_trades_seen: counterfactual_trades,
+        retained_counterfactual_trades: retained_counterfactuals,
         forecast_journal_sha256: sha256_file(&forecast_journal)?,
         outcome_journal_sha256: sha256_file(&outcome_journal)?,
         storage_report_sha256: sha256_file(&storage_report)?,
@@ -211,7 +219,7 @@ fn main() -> Result<()> {
     atomic_json(&session_root.join("learning-bundle-verified.json"), &marker)?;
     atomic_json(&arguments.learning_root.join("latest-bundle.json"), &marker)?;
     println!(
-        "LEARNING_BUNDLE_VERIFIED forecasts={forecasts} outcomes={outcomes} trades={trades} compatibility={compatibility} retained_forecasts={retained_forecasts} retained_barriers={retained_barriers} retained_trades={retained_trades} retained_compatibility={retained_compatibility}"
+        "LEARNING_BUNDLE_VERIFIED forecasts={forecasts} outcomes={outcomes} trades={trades} compatibility={compatibility} counterfactual_trades={counterfactual_trades} retained_forecasts={retained_forecasts} retained_barriers={retained_barriers} retained_trades={retained_trades} retained_compatibility={retained_compatibility} retained_counterfactuals={retained_counterfactuals}"
     );
     Ok(())
 }
@@ -227,7 +235,7 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
            key TEXT PRIMARY KEY,
            value TEXT NOT NULL
          );
-         INSERT INTO metadata(key, value) VALUES('schema_version', '3')
+         INSERT INTO metadata(key, value) VALUES('schema_version', '4')
            ON CONFLICT(key) DO NOTHING;
          CREATE TABLE IF NOT EXISTS forecast_examples (
            forecast_id TEXT NOT NULL,
@@ -371,6 +379,24 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
          );
          CREATE INDEX IF NOT EXISTS compatibility_examples_date_idx
            ON compatibility_examples(trading_date, structure_kind, disposition);
+         CREATE TABLE IF NOT EXISTS counterfactual_trade_examples (
+           counterfactual_id TEXT PRIMARY KEY,
+           compatibility_id TEXT NOT NULL,
+           trading_date TEXT NOT NULL,
+           symbol TEXT NOT NULL,
+           structure TEXT NOT NULL,
+           prediction_id TEXT NOT NULL,
+           candidate_id TEXT NOT NULL,
+           result TEXT NOT NULL,
+           pnl_micros INTEGER NOT NULL,
+           return_on_defined_risk REAL NOT NULL,
+           exit_trigger TEXT,
+           maximum_loss_micros INTEGER NOT NULL,
+           sample_rank INTEGER NOT NULL,
+           evidence_payload_zstd BLOB NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS counterfactual_trade_compatibility_idx
+           ON counterfactual_trade_examples(compatibility_id, trading_date);
          CREATE TABLE IF NOT EXISTS compatibility_skill (
            structure_kind TEXT NOT NULL,
            objective TEXT NOT NULL,
@@ -412,6 +438,13 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
              UPDATE metadata SET value='3' WHERE key='schema_version';",
         )?;
         "3".clone_into(&mut schema);
+    }
+    if schema == "3" {
+        connection.execute(
+            "UPDATE metadata SET value='4' WHERE key='schema_version'",
+            [],
+        )?;
+        "4".clone_into(&mut schema);
     }
     if schema != LEARNING_SCHEMA_VERSION.to_string() {
         bail!("learning database schema {schema} is unsupported")
@@ -1016,6 +1049,69 @@ fn import_compatibility_journals(
     Ok(imported)
 }
 
+fn import_counterfactual_journals(connection: &Connection, session_root: &Path) -> Result<u64> {
+    let runs_root = session_root.join("engine/runs");
+    if !runs_root.is_dir() {
+        return Ok(0);
+    }
+    let mut journals = fs::read_dir(runs_root)?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path().join("compatibility-counterfactuals.t6j"))
+        .filter(|path| path.is_file())
+        .collect::<Vec<_>>();
+    journals.sort();
+    let mut imported = 0_u64;
+    for journal in journals {
+        validate_input(&journal)?;
+        let mut reader = JournalReader::open(&journal)?;
+        while let Some(record) = reader.read_next()? {
+            let event = record.to_event()?;
+            if event.event_type != "COUNTERFACTUAL_COMPATIBILITY_TRADE_OUTCOME" {
+                continue;
+            }
+            let payload = &event.payload;
+            if required_string(payload, "authority")? != "RESEARCH_ONLY_NO_EXECUTION_AUTHORITY" {
+                bail!("counterfactual outcome attempted to claim execution authority")
+            }
+            let counterfactual_id = required_string(payload, "counterfactualId")?;
+            let opened_at = required_string(payload, "openedAt")?;
+            connection.execute(
+                "INSERT INTO counterfactual_trade_examples(
+                   counterfactual_id,compatibility_id,trading_date,symbol,structure,
+                   prediction_id,candidate_id,result,pnl_micros,return_on_defined_risk,
+                   exit_trigger,maximum_loss_micros,sample_rank,evidence_payload_zstd
+                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 ON CONFLICT(counterfactual_id) DO UPDATE SET
+                   result=excluded.result,pnl_micros=excluded.pnl_micros,
+                   return_on_defined_risk=excluded.return_on_defined_risk,
+                   exit_trigger=excluded.exit_trigger,
+                   evidence_payload_zstd=excluded.evidence_payload_zstd",
+                params![
+                    counterfactual_id,
+                    required_string(payload, "compatibilityId")?,
+                    opened_at
+                        .get(..10)
+                        .context("counterfactual openedAt has no date")?,
+                    required_string(payload, "symbol")?,
+                    required_string(payload, "structure")?,
+                    required_string(payload, "predictionId")?,
+                    required_string(payload, "candidateId")?,
+                    required_string(payload, "result")?,
+                    required_i64(payload, "realizedPnlMicros")?,
+                    required_f64(payload, "returnOnRisk")?,
+                    payload.get("exitTrigger").and_then(Value::as_str),
+                    required_i64(payload, "maximumLossMicros")?,
+                    sample_rank(counterfactual_id),
+                    zstd_json(payload)?,
+                ],
+            )?;
+            imported = imported.saturating_add(1);
+        }
+    }
+    Ok(imported)
+}
+
 fn realized_barrier_touch(
     connection: &Connection,
     forecast_id: &str,
@@ -1055,6 +1151,13 @@ fn realized_barrier_touch(
 }
 
 fn prune_learning_store(connection: &Connection) -> Result<()> {
+    connection.execute(
+        "DELETE FROM counterfactual_trade_examples WHERE rowid IN (
+           SELECT rowid FROM counterfactual_trade_examples
+           ORDER BY sample_rank DESC LIMIT MAX(0, (SELECT COUNT(*) FROM counterfactual_trade_examples) - ?)
+         )",
+        [MAX_COUNTERFACTUAL_TRADE_EXAMPLES],
+    )?;
     connection.execute(
         "DELETE FROM compatibility_examples WHERE rowid IN (
            SELECT rowid FROM (
@@ -1376,7 +1479,7 @@ fn strike_model_evidence_report(connection: &Connection) -> Result<Value> {
                 trading_date: row.get(0)?,
                 symbol: row.get(1)?,
                 regime: row.get(2)?,
-                time_bucket: utc_time_bucket(&timestamp),
+                time_bucket: market_session_phase(&timestamp),
                 horizon_seconds: u32::try_from(row.get::<_, i64>(4)?).unwrap_or_default(),
                 side: row.get(5)?,
                 distance_label: format!("{:.1}σ", row.get::<_, f64>(6)?),
@@ -1402,7 +1505,8 @@ fn strike_model_evidence_report(connection: &Connection) -> Result<Value> {
     let by_regime = segmented_comparisons(&rows, |row| row.regime.clone());
     let by_symbol = segmented_comparisons(&rows, |row| row.symbol.clone());
     let by_time = segmented_comparisons(&rows, |row| row.time_bucket.clone());
-    let (analytical_integrated_brier, challenger_integrated_brier) = integrated_brier_scores(&rows);
+    let (analytical_grid_brier, challenger_grid_brier) = grid_macro_brier_scores(&rows);
+    let (analytical_time_brier, challenger_time_brier) = time_integrated_brier_scores(&rows);
 
     let (compatibility_samples, rejected, matured, false_prunes, positive_ev, saved, compute_micros):
         (i64, i64, i64, i64, i64, i64, i64) = connection.query_row(
@@ -1428,6 +1532,21 @@ fn strike_model_evidence_report(connection: &Connection) -> Result<Value> {
         },
     )?;
     let hierarchy = hierarchy_score_buckets(connection)?;
+    let (counterfactual_completed, counterfactual_wins, counterfactual_total_pnl): (i64, i64, i64) =
+        connection.query_row(
+            "SELECT COUNT(*),
+                SUM(CASE WHEN pnl_micros > 0 THEN 1 ELSE 0 END),
+                SUM(pnl_micros)
+         FROM counterfactual_trade_examples",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get::<_, Option<i64>>(1)?.unwrap_or_default(),
+                    row.get::<_, Option<i64>>(2)?.unwrap_or_default(),
+                ))
+            },
+        )?;
     let challenger_improves = overall.as_ref().is_some_and(|metric| {
         metric.brier_skill_score.is_some_and(|skill| skill >= 0.03)
             && metric
@@ -1457,11 +1576,15 @@ fn strike_model_evidence_report(connection: &Connection) -> Result<Value> {
             "bySide": by_side,
             "byRegime": by_regime,
             "bySymbol": by_symbol,
-            "byTimeOfDayUtc": by_time,
+            "bySessionPhase": by_time,
         },
-        "integratedBrier": {
-            "analytical": analytical_integrated_brier,
-            "challenger": challenger_integrated_brier,
+        "gridMacroBrier": {
+            "analytical": analytical_grid_brier,
+            "challenger": challenger_grid_brier,
+        },
+        "timeIntegratedBrier": {
+            "analytical": analytical_time_brier,
+            "challenger": challenger_time_brier,
         },
         "qualification": {
             "eligibleForCalibrationReview": evidence_days >= 10 && challenger_improves,
@@ -1478,7 +1601,12 @@ fn strike_model_evidence_report(connection: &Connection) -> Result<Value> {
             "falseTouchPrunes": false_prunes,
             "falseTouchPruneRate": ratio_i64(false_prunes, matured),
             "rejectedPositiveModeledEv": positive_ev,
-            "falseEconomicPruneRate": ratio_i64(positive_ev, rejected),
+            "rejectedPositiveModeledEvRate": ratio_i64(positive_ev, rejected),
+            "realizedCounterfactualTrades": counterfactual_completed,
+            "realizedProfitableCounterfactuals": counterfactual_wins,
+            "realizedFalseEconomicPruneRate": ratio_i64(counterfactual_wins, counterfactual_completed),
+            "realizedCounterfactualPnlMicros": counterfactual_total_pnl,
+            "counterfactualAuthority": "BOUNDED_STABLE_ID_SAMPLE_RESEARCH_ONLY",
             "estimatedScenarioEvaluationsSaved": saved,
             "estimatedComputeSavedMicros": compute_micros,
             "estimateAuthority": "COUNTERFACTUAL_FROM_OBSERVED_PER_CANDIDATE_COST"
@@ -1488,7 +1616,7 @@ fn strike_model_evidence_report(connection: &Connection) -> Result<Value> {
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn integrated_brier_scores(rows: &[StrikeEvidenceRow]) -> (Option<f64>, Option<f64>) {
+fn grid_macro_brier_scores(rows: &[StrikeEvidenceRow]) -> (Option<f64>, Option<f64>) {
     let mut groups = BTreeMap::<String, (f64, f64, u64)>::new();
     for row in rows {
         let outcome = if row.touched { 1.0 } else { 0.0 };
@@ -1524,17 +1652,72 @@ fn integrated_brier_scores(rows: &[StrikeEvidenceRow]) -> (Option<f64>, Option<f
     )
 }
 
-fn utc_time_bucket(timestamp: &str) -> String {
-    let hour = DateTime::parse_from_rfc3339(timestamp)
-        .map(|value| value.hour())
-        .unwrap_or_default();
-    match hour {
-        0..=5 => "UTC_00_05",
-        6..=11 => "UTC_06_11",
-        12..=17 => "UTC_12_17",
-        _ => "UTC_18_23",
+#[allow(clippy::cast_precision_loss)]
+fn time_integrated_brier_scores(rows: &[StrikeEvidenceRow]) -> (Option<f64>, Option<f64>) {
+    let mut horizons = BTreeMap::<u32, (f64, f64, u64)>::new();
+    for row in rows {
+        let outcome = if row.touched { 1.0 } else { 0.0 };
+        let aggregate = horizons.entry(row.horizon_seconds).or_default();
+        aggregate.0 += (row.analytical_probability - outcome).powi(2);
+        aggregate.1 += (row.challenger_probability - outcome).powi(2);
+        aggregate.2 = aggregate.2.saturating_add(1);
+    }
+    let maximum_horizon = horizons.keys().next_back().copied().unwrap_or_default();
+    if maximum_horizon == 0 {
+        return (None, None);
+    }
+    let mut prior_horizon = 0_u32;
+    let mut analytical_area = 0.0;
+    let mut challenger_area = 0.0;
+    for (horizon, (analytical, challenger, samples)) in horizons {
+        let interval = f64::from(horizon.saturating_sub(prior_horizon));
+        let samples = samples.max(1) as f64;
+        analytical_area += analytical / samples * interval;
+        challenger_area += challenger / samples * interval;
+        prior_horizon = horizon;
+    }
+    let scale = f64::from(maximum_horizon);
+    (Some(analytical_area / scale), Some(challenger_area / scale))
+}
+
+fn market_session_phase(timestamp: &str) -> String {
+    let Ok(value) = DateTime::parse_from_rfc3339(timestamp) else {
+        return "UNKNOWN_SESSION_PHASE".to_owned();
+    };
+    let value = value.with_timezone(&Utc);
+    let date = value.date_naive();
+    let utc_minutes = i32::try_from(value.hour() * 60 + value.minute()).unwrap_or_default();
+    let eastern_minutes =
+        (utc_minutes + eastern_utc_offset_hours(date).saturating_mul(60)).rem_euclid(1_440);
+    match eastern_minutes {
+        ..570 => "PREMARKET",
+        570..585 => "OPEN_0_15",
+        585..600 => "OPEN_15_30",
+        600..630 => "OPEN_30_60",
+        630..690 => "MORNING_60_120",
+        690..810 => "MIDDAY",
+        810..900 => "AFTERNOON",
+        900..960 => "POWER_HOUR",
+        _ => "AFTER_HOURS",
     }
     .to_owned()
+}
+
+fn eastern_utc_offset_hours(date: NaiveDate) -> i32 {
+    let second_sunday_march = nth_sunday(date.year(), 3, 2);
+    let first_sunday_november = nth_sunday(date.year(), 11, 1);
+    if date >= second_sunday_march && date < first_sunday_november {
+        -4
+    } else {
+        -5
+    }
+}
+
+fn nth_sunday(year: i32, month: u32, occurrence: u32) -> NaiveDate {
+    let first = NaiveDate::from_ymd_opt(year, month, 1).expect("valid calendar month");
+    let days_until_sunday = (7 - first.weekday().num_days_from_sunday()) % 7;
+    let day = 1 + days_until_sunday + 7 * occurrence.saturating_sub(1);
+    NaiveDate::from_ymd_opt(year, month, day).expect("valid US DST transition")
 }
 
 fn segmented_comparisons(
@@ -1582,16 +1765,18 @@ fn comparison_for(segment: &str, rows: &[StrikeEvidenceRow]) -> StrikeModelCompa
     let analytical_brier = analytical_loss / samples.max(1) as f64;
     let challenger_brier = challenger_loss / samples.max(1) as f64;
     let (ci_lower, ci_upper) = day_block_bootstrap_delta(rows, 2_000);
+    let evidence_days = u64::try_from(
+        rows.iter()
+            .map(|row| row.trading_date.as_str())
+            .collect::<BTreeSet<_>>()
+            .len(),
+    )
+    .unwrap_or(u64::MAX);
     StrikeModelComparison {
         segment: segment.to_owned(),
         samples,
-        evidence_days: u64::try_from(
-            rows.iter()
-                .map(|row| row.trading_date.as_str())
-                .collect::<BTreeSet<_>>()
-                .len(),
-        )
-        .unwrap_or(u64::MAX),
+        evidence_days,
+        evidence_status: segment_evidence_status(evidence_days),
         analytical_brier,
         challenger_brier,
         brier_skill_score: (analytical_brier > f64::EPSILON)
@@ -1603,6 +1788,14 @@ fn comparison_for(segment: &str, rows: &[StrikeEvidenceRow]) -> StrikeModelCompa
             .then(|| analytical_touch_error / analytical_touch_samples as f64),
         challenger_touch_time_mae_seconds: (challenger_touch_samples > 0)
             .then(|| challenger_touch_error / challenger_touch_samples as f64),
+    }
+}
+
+fn segment_evidence_status(evidence_days: u64) -> &'static str {
+    match evidence_days {
+        0..=4 => "INSUFFICIENT",
+        5..=9 => "WARMING",
+        _ => "REVIEWABLE",
     }
 }
 
@@ -1693,6 +1886,7 @@ fn hierarchy_score_buckets(connection: &Connection) -> Result<Vec<Value>> {
             "expectancyMicros": (samples > 0).then(|| total_pnl as f64 / samples as f64),
             "totalPnlMicros": total_pnl,
             "authority": "SHADOW_ONLY_NO_EXECUTION_AUTHORITY",
+            "population": "CONDITIONAL_ON_SIM_SELECTION",
         }));
     }
     Ok(output)
@@ -1837,7 +2031,11 @@ where
 fn count_rows(connection: &Connection, table: &str) -> Result<u64> {
     if !matches!(
         table,
-        "forecast_examples" | "barrier_examples" | "trade_examples" | "compatibility_examples"
+        "forecast_examples"
+            | "barrier_examples"
+            | "trade_examples"
+            | "compatibility_examples"
+            | "counterfactual_trade_examples"
     ) {
         bail!("invalid count table")
     }
@@ -1970,6 +2168,8 @@ fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use journal::{JournalRecord, JournalWriter};
+    use tasty6_core::{ConfigHash, DerivedOrigin, EventEnvelope, EventId, Origin, SessionId};
     use tempfile::tempdir;
 
     #[test]
@@ -2028,6 +2228,7 @@ mod tests {
             .collect::<Vec<_>>();
         let comparison = comparison_for("ALL", &rows);
         assert_eq!(comparison.evidence_days, 2);
+        assert_eq!(comparison.evidence_status, "INSUFFICIENT");
         assert!(comparison.challenger_brier < comparison.analytical_brier);
         assert!(
             comparison
@@ -2043,6 +2244,47 @@ mod tests {
             comparison.challenger_touch_time_mae_seconds
                 < comparison.analytical_touch_time_mae_seconds
         );
+    }
+
+    #[test]
+    fn market_session_phase_is_dst_aware_and_market_relative() {
+        assert_eq!(market_session_phase("2026-09-18T13:35:00Z"), "OPEN_0_15");
+        assert_eq!(market_session_phase("2026-01-16T14:35:00Z"), "OPEN_0_15");
+        assert_eq!(market_session_phase("2026-09-18T16:30:00Z"), "MIDDAY");
+        assert_eq!(
+            market_session_phase("not-a-timestamp"),
+            "UNKNOWN_SESSION_PHASE"
+        );
+    }
+
+    #[test]
+    fn grid_macro_and_time_integrated_brier_keep_distinct_weighting() {
+        let rows = [(60_u32, 0.0_f64, 1.0_f64), (300_u32, 1.0_f64, 0.0_f64)]
+            .into_iter()
+            .map(
+                |(horizon_seconds, analytical_probability, challenger_probability)| {
+                    StrikeEvidenceRow {
+                        trading_date: "2026-09-18".to_owned(),
+                        symbol: "AMD".to_owned(),
+                        regime: "TREND_UP".to_owned(),
+                        time_bucket: "OPEN_0_15".to_owned(),
+                        horizon_seconds,
+                        side: "UPSIDE".to_owned(),
+                        distance_label: "1.0σ".to_owned(),
+                        analytical_probability,
+                        challenger_probability,
+                        touched: false,
+                        first_touch_seconds: None,
+                        analytical_touch_time_p50_seconds: None,
+                        challenger_touch_time_p50_seconds: None,
+                    }
+                },
+            )
+            .collect::<Vec<_>>();
+        let grid = grid_macro_brier_scores(&rows);
+        let integrated = time_integrated_brier_scores(&rows);
+        assert_eq!(grid, (Some(0.5), Some(0.5)));
+        assert_eq!(integrated, (Some(0.8), Some(0.2)));
     }
 
     #[test]
@@ -2101,5 +2343,62 @@ mod tests {
         assert_eq!(artifact.bins.len(), 1);
         assert_eq!(artifact.bins[0].intervals[0].end_seconds, 30);
         assert_eq!(artifact.bins[0].intervals[2].events, 1);
+    }
+
+    #[test]
+    fn research_only_counterfactual_outcomes_enter_the_bounded_learning_store() {
+        let directory = tempdir().unwrap();
+        let session_root = directory.path().join("session");
+        let journal_path = session_root.join("engine/runs/run-1/compatibility-counterfactuals.t6j");
+        fs::create_dir_all(journal_path.parent().unwrap()).unwrap();
+        let at = Utc::now();
+        let event_id = EventId::derived("counterfactual-import-test");
+        let event = EventEnvelope {
+            event_id,
+            event_type: "COUNTERFACTUAL_COMPATIBILITY_TRADE_OUTCOME".to_owned(),
+            schema_version: 1,
+            session_id: SessionId::derived("counterfactual-import-test"),
+            causation_id: None,
+            correlation_id: event_id,
+            origin: Origin::Derived(DerivedOrigin {
+                producer_component: "test".to_owned(),
+                producer_sequence: 1,
+            }),
+            decision_timestamp: at,
+            config_hash: ConfigHash("a".repeat(64)),
+            code_version: "test".to_owned(),
+            payload: json!({
+                "counterfactualId":"counterfactual-1",
+                "compatibilityId":"compatibility-1",
+                "candidateId":"candidate-1",
+                "predictionId":"prediction-1",
+                "symbol":"AMD",
+                "structure":"BULLCALLDEBIT",
+                "openedAt":"2026-09-18T14:30:00Z",
+                "closedAt":"2026-09-18T14:35:00Z",
+                "realizedPnlMicros":12_000_000,
+                "returnOnRisk":0.12,
+                "result":"WIN",
+                "exitTrigger":"PROFIT_TARGET",
+                "maximumLossMicros":100_000_000,
+                "authority":"RESEARCH_ONLY_NO_EXECUTION_AUTHORITY"
+            }),
+        };
+        let mut writer = JournalWriter::open(&journal_path).unwrap();
+        writer
+            .append(&JournalRecord::from_event(&event).unwrap())
+            .unwrap();
+        drop(writer);
+        let connection = Connection::open(directory.path().join("learning.sqlite")).unwrap();
+        initialize_schema(&connection).unwrap();
+
+        assert_eq!(
+            import_counterfactual_journals(&connection, &session_root).unwrap(),
+            1
+        );
+        assert_eq!(
+            count_rows(&connection, "counterfactual_trade_examples").unwrap(),
+            1
+        );
     }
 }

@@ -802,6 +802,9 @@ td button { border: 0; padding: 3px 6px; color: #e5edf3; background: transparent
 .strike-evidence-kpi strong { display: block; margin: 4px 0; color: var(--text-strong); font-size: 12px; }
 .strike-evidence-kpi.positive strong { color: var(--positive); }
 .strike-evidence-kpi.negative strong { color: var(--negative); }
+.segment-evidence-status { display: inline-flex; border: 1px solid var(--line-soft); border-radius: 999px; padding: 3px 6px; color: var(--muted); font-size: 7px; font-weight: 900; letter-spacing: .06em; }
+.segment-evidence-status.warming { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 48%, var(--line-soft)); }
+.segment-evidence-status.reviewable { color: var(--positive); border-color: color-mix(in srgb, var(--positive) 48%, var(--line-soft)); }
 .strike-comparison-table { margin-top: 14px; }
 .strike-comparison-table h4 { margin: 0 0 7px; color: var(--text-strong); font-size: 10px; text-transform: uppercase; letter-spacing: .07em; }
 .strike-comparison-table table { min-width: 820px; }
