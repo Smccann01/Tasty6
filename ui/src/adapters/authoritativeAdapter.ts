@@ -14,6 +14,8 @@ import type {
   ResearchMetricView,
   ResearchReportView,
   ResearchTradeView,
+  StrikeModelComparisonView,
+  StrikeModelEvidenceView,
   SpreadLegView,
   SpreadView,
   StrategyOpportunityView,
@@ -457,11 +459,82 @@ function researchReport(value: unknown): value is ResearchReportView {
     && nonEmpty(report.fill_policy_version)
     && nonnegativeInteger(report.observations)
     && researchLedger(report)
+    && (report.strike_model_evidence === undefined
+      || report.strike_model_evidence === null
+      || strikeModelEvidence(report.strike_model_evidence))
     && Array.isArray(report.metrics)
     && report.metrics.length > 0
     && report.metrics.every(researchMetric)
     && report.metrics.reduce((sum, metric) => sum + metric.observations, 0) === report.observations
     && unique(report.metrics.map((metric) => metric.population))
+}
+
+function strikeModelEvidence(value: unknown): value is StrikeModelEvidenceView {
+  if (!record(value)) return false
+  const evidence = value as unknown as StrikeModelEvidenceView
+  const comparisonGroups = evidence.comparison
+  return evidence.schemaVersion === 1
+    && evidence.status === 'V3_1_SHADOW_EVIDENCE'
+    && evidence.authority === 'NO_PROMOTION_AUTHORITY'
+    && validTimestamp(evidence.generatedAt)
+    && (evidence.throughTradingDate === null || /^\d{4}-\d{2}-\d{2}$/.test(evidence.throughTradingDate))
+    && nonnegativeInteger(evidence.evidenceDays)
+    && nonnegativeInteger(evidence.minimumReviewDays)
+    && nonnegativeInteger(evidence.challengerSamples)
+    && record(comparisonGroups)
+    && (comparisonGroups.overall === null || strikeModelComparison(comparisonGroups.overall))
+    && [comparisonGroups.byDistance, comparisonGroups.byHorizon, comparisonGroups.bySide,
+      comparisonGroups.byRegime, comparisonGroups.bySymbol, comparisonGroups.byTimeOfDayUtc]
+      .every((group) => Array.isArray(group) && group.every(strikeModelComparison))
+    && record(evidence.integratedBrier)
+    && probabilityOrNull(evidence.integratedBrier.analytical)
+    && probabilityOrNull(evidence.integratedBrier.challenger)
+    && record(evidence.qualification)
+    && typeof evidence.qualification.eligibleForCalibrationReview === 'boolean'
+    && finite(evidence.qualification.requiredBrierSkillScore)
+    && nonnegativeInteger(evidence.qualification.dayBlockBootstrapReplicates)
+    && nonEmpty(evidence.qualification.confidenceRule)
+    && finite(evidence.qualification.touchTimeMaeTolerance)
+    && nonEmpty(evidence.qualification.note)
+    && record(evidence.pruning)
+    && nonnegativeInteger(evidence.pruning.compatibilitySamples)
+    && nonnegativeInteger(evidence.pruning.rejectedCandidates)
+    && nonnegativeInteger(evidence.pruning.maturedRejectedCandidates)
+    && nonnegativeInteger(evidence.pruning.falseTouchPrunes)
+    && probabilityOrNull(evidence.pruning.falseTouchPruneRate)
+    && nonnegativeInteger(evidence.pruning.rejectedPositiveModeledEv)
+    && probabilityOrNull(evidence.pruning.falseEconomicPruneRate)
+    && nonnegativeInteger(evidence.pruning.estimatedScenarioEvaluationsSaved)
+    && nonnegativeInteger(evidence.pruning.estimatedComputeSavedMicros)
+    && nonEmpty(evidence.pruning.estimateAuthority)
+    && Array.isArray(evidence.hierarchyScoreBuckets)
+    && evidence.hierarchyScoreBuckets.every((bucket) => record(bucket)
+      && probability(bucket.minimumScore)
+      && probability(bucket.maximumScore)
+      && bucket.maximumScore >= bucket.minimumScore
+      && nonnegativeInteger(bucket.samples)
+      && nonnegativeInteger(bucket.wins)
+      && bucket.wins <= bucket.samples
+      && probabilityOrNull(bucket.winRate)
+      && finiteOrNull(bucket.expectancyMicros)
+      && finite(bucket.totalPnlMicros)
+      && bucket.authority === 'SHADOW_ONLY_NO_EXECUTION_AUTHORITY')
+}
+
+function strikeModelComparison(value: unknown): value is StrikeModelComparisonView {
+  if (!record(value)) return false
+  const comparison = value as unknown as StrikeModelComparisonView
+  return nonEmpty(comparison.segment)
+    && nonnegativeInteger(comparison.samples)
+    && nonnegativeInteger(comparison.evidenceDays)
+    && probability(comparison.analyticalBrier)
+    && probability(comparison.challengerBrier)
+    && finiteOrNull(comparison.brierSkillScore)
+    && finite(comparison.brierDelta)
+    && finiteOrNull(comparison.brierDeltaCi95Lower)
+    && finiteOrNull(comparison.brierDeltaCi95Upper)
+    && finiteOrNull(comparison.analyticalTouchTimeMaeSeconds)
+    && finiteOrNull(comparison.challengerTouchTimeMaeSeconds)
 }
 
 function researchLedger(report: ResearchReportView) {

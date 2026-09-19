@@ -61,6 +61,7 @@ const MAX_WARM_CHECKPOINT_BYTES: usize = 256 * 1024 * 1024;
 const RESEARCH_TRADE_ARCHIVE_SCHEMA_VERSION: u16 = 1;
 const RESEARCH_TRADE_ARCHIVE_LIMIT: usize = 50_000;
 const MAX_RESEARCH_TRADE_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_STRIKE_EVIDENCE_REPORT_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum ModelArgument {
@@ -130,6 +131,10 @@ struct Arguments {
     /// Optional shared, bounded archive of completed SIM trades used for cross-session research.
     #[arg(long)]
     research_trade_ledger_file: Option<PathBuf>,
+    /// Optional immutable V3.1 analytical-versus-challenger evidence report. It is displayed as
+    /// research evidence only and cannot grant execution or promotion authority.
+    #[arg(long)]
+    strike_model_evidence_file: Option<PathBuf>,
     /// Optional qualified compatibility activation. Missing or invalid artifacts fail closed to
     /// shadow-only observation.
     #[arg(long)]
@@ -1207,6 +1212,7 @@ impl LiveSimulationRuntime {
         code_version: &str,
         run_id: &str,
         trades: &[ResearchTradeProjection],
+        strike_model_evidence: Option<&Value>,
     ) -> Result<Value> {
         let daily_summaries = Self::daily_research_summaries(trades);
         let filled_trades = u64::try_from(trades.len()).unwrap_or(u64::MAX);
@@ -1275,6 +1281,7 @@ impl LiveSimulationRuntime {
             "filled_trades": filled_trades,
             "daily_summaries": daily_summaries,
             "trades": trades,
+            "strike_model_evidence": strike_model_evidence,
             "metrics": [{
                 "population": "SIMULATION_SELECTED",
                 "observations": research_observations,
@@ -1790,6 +1797,7 @@ struct SessionEngine {
     position_pins_file: Option<PathBuf>,
     tastycast_state_dir: Option<PathBuf>,
     research_trade_ledger_file: Option<PathBuf>,
+    strike_model_evidence: Option<Value>,
     archived_research_trades: BTreeMap<String, ResearchTradeProjection>,
     compatibility_policy: ForecastCompatibilityPolicy,
     compatibility_activation: Option<ForecastCompatibilityActivation>,
@@ -1913,6 +1921,11 @@ impl SessionEngine {
             .map(load_research_trade_archive)
             .transpose()?
             .unwrap_or_default();
+        let strike_model_evidence = arguments
+            .strike_model_evidence_file
+            .as_deref()
+            .map(load_strike_model_evidence)
+            .transpose()?;
         Ok(Self {
             code_version,
             runtime_config_hash,
@@ -1937,6 +1950,7 @@ impl SessionEngine {
             position_pins_file: arguments.position_pins_file.clone(),
             tastycast_state_dir: arguments.tastycast_state_dir.clone(),
             research_trade_ledger_file: arguments.research_trade_ledger_file.clone(),
+            strike_model_evidence,
             archived_research_trades,
             compatibility_policy,
             compatibility_activation,
@@ -2543,7 +2557,11 @@ impl SessionEngine {
         Ok(())
     }
 
-    fn persist_compatibility_projection(&mut self, projection: &ReplayUiProjection) -> Result<()> {
+    fn persist_compatibility_projection(
+        &mut self,
+        projection: &ReplayUiProjection,
+        timings: OptionPassTimings,
+    ) -> Result<()> {
         if self.recovering_from_source_history {
             return Ok(());
         }
@@ -2582,6 +2600,7 @@ impl SessionEngine {
                     "expectedReturnOnRisk": opportunity.get("expectedReturnOnRisk"),
                     "maxLoss": opportunity.get("maxLoss"),
                     "tradeQualification": opportunity.get("tradeQualification"),
+                    "shadowHierarchicalScore": opportunity.get("shadowHierarchicalScore"),
                 })
             })
             .collect::<Vec<_>>();
@@ -2592,6 +2611,10 @@ impl SessionEngine {
             "horizonSeconds": projection.horizon_minutes.unwrap_or(5).saturating_mul(60),
             "summary": summary,
             "evaluations": evaluations,
+            "performance": {
+                "spreadEvaluationMicros": u64::try_from(timings.spread_evaluation.as_micros()).unwrap_or(u64::MAX),
+                "evaluatedCandidates": projection.spreads.len(),
+            },
         });
         let envelope = self.derived_event(
             session_id,
@@ -2799,7 +2822,7 @@ impl SessionEngine {
                     .record("spread_evaluation", timings.spread_evaluation);
                 self.performance
                     .record("strategy_projection", timings.strategy_projection);
-                self.persist_compatibility_projection(&projection)?;
+                self.persist_compatibility_projection(&projection, timings)?;
                 simulation_evidence.push((
                     symbol.clone(),
                     projection.model_up_probability,
@@ -2842,6 +2865,7 @@ impl SessionEngine {
             &self.code_version,
             &self.run_id,
             &research_trades,
+            self.strike_model_evidence.as_ref(),
         )?;
         let portfolio_positions = self.simulation.ui_positions();
         let control_plane = self.control_plane_projection(
@@ -4768,6 +4792,22 @@ fn load_research_trade_archive(path: &Path) -> Result<BTreeMap<String, ResearchT
     Ok(trades)
 }
 
+fn load_strike_model_evidence(path: &Path) -> Result<Value> {
+    let metadata = fs::metadata(path)
+        .with_context(|| format!("strike-model evidence {} is unavailable", path.display()))?;
+    if !metadata.is_file() || metadata.len() > MAX_STRIKE_EVIDENCE_REPORT_BYTES {
+        bail!("strike-model evidence must be a bounded regular file")
+    }
+    let value: Value = serde_json::from_slice(&fs::read(path)?)?;
+    if value.get("schemaVersion").and_then(Value::as_u64) != Some(1)
+        || value.get("status").and_then(Value::as_str) != Some("V3_1_SHADOW_EVIDENCE")
+        || value.get("authority").and_then(Value::as_str) != Some("NO_PROMOTION_AUTHORITY")
+    {
+        bail!("strike-model evidence failed its read-only runtime contract")
+    }
+    Ok(value)
+}
+
 fn executable_code_version() -> Result<String> {
     let executable = env::current_exe().context("could not locate session-engine binary")?;
     Ok(format!(
@@ -5023,6 +5063,7 @@ mod tests {
             position_pins_file: None,
             tastycast_state_dir: None,
             research_trade_ledger_file: None,
+            strike_model_evidence_file: None,
             forecast_compatibility_activation: None,
             operator_inbox: None,
             duration_seconds: 0,
@@ -5093,6 +5134,7 @@ mod tests {
             position_pins_file: None,
             tastycast_state_dir: None,
             research_trade_ledger_file: None,
+            strike_model_evidence_file: None,
             forecast_compatibility_activation: None,
             operator_inbox: Some(inbox),
             duration_seconds: 0,
@@ -5318,7 +5360,7 @@ mod tests {
         runtime.selected_orders = 1;
 
         let projection = runtime
-            .research_projection("test-code", "test-run", &trades)
+            .research_projection("test-code", "test-run", &trades, None)
             .unwrap();
         let metric = &projection["metrics"][0];
 

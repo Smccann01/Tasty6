@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Timelike, Utc};
 use clap::Parser;
 use journal::JournalReader;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -16,7 +16,7 @@ use tasty6_tastycast::{
     BarrierHazardInterval, BarrierHazardModelArtifact, BarrierSide, ReturnQuantiles,
 };
 
-const LEARNING_SCHEMA_VERSION: u16 = 2;
+const LEARNING_SCHEMA_VERSION: u16 = 3;
 const MAX_FORECAST_EXAMPLES: i64 = 250_000;
 const MAX_FORECAST_EXAMPLES_PER_BUCKET: i64 = 5_000;
 const MAX_BARRIER_EXAMPLES: i64 = 100_000;
@@ -73,6 +73,40 @@ struct LearningBundleMarker {
     compiler_version: &'static str,
 }
 
+#[derive(Clone, Debug)]
+struct StrikeEvidenceRow {
+    trading_date: String,
+    symbol: String,
+    regime: String,
+    time_bucket: String,
+    horizon_seconds: u32,
+    side: String,
+    distance_label: String,
+    analytical_probability: f64,
+    challenger_probability: f64,
+    touched: bool,
+    first_touch_seconds: Option<f64>,
+    analytical_touch_time_p50_seconds: Option<f64>,
+    challenger_touch_time_p50_seconds: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StrikeModelComparison {
+    segment: String,
+    samples: u64,
+    evidence_days: u64,
+    analytical_brier: f64,
+    challenger_brier: f64,
+    brier_skill_score: Option<f64>,
+    brier_delta: f64,
+    brier_delta_ci95_lower: Option<f64>,
+    brier_delta_ci95_upper: Option<f64>,
+    analytical_touch_time_mae_seconds: Option<f64>,
+    challenger_touch_time_mae_seconds: Option<f64>,
+}
+
+#[allow(clippy::too_many_lines)]
 fn main() -> Result<()> {
     let arguments = Arguments::parse();
     validate_date(&arguments.trading_date)?;
@@ -117,6 +151,11 @@ fn main() -> Result<()> {
     connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA incremental_vacuum;")?;
     rebuild_conformal_state(&connection, &arguments.learning_root)?;
     rebuild_barrier_hazard_model(&connection, &arguments.learning_root, &database)?;
+    let strike_evidence = strike_model_evidence_report(&connection)?;
+    atomic_json(
+        &arguments.learning_root.join("strike-model-evidence.json"),
+        &strike_evidence,
+    )?;
 
     let retained_forecasts = count_rows(&connection, "forecast_examples")?;
     let retained_barriers = count_rows(&connection, "barrier_examples")?;
@@ -188,7 +227,7 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
            key TEXT PRIMARY KEY,
            value TEXT NOT NULL
          );
-         INSERT INTO metadata(key, value) VALUES('schema_version', '2')
+         INSERT INTO metadata(key, value) VALUES('schema_version', '3')
            ON CONFLICT(key) DO NOTHING;
          CREATE TABLE IF NOT EXISTS forecast_examples (
            forecast_id TEXT NOT NULL,
@@ -278,6 +317,10 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
            touched INTEGER NOT NULL,
            first_touch_seconds REAL,
            modeled_touch_time_p50_seconds REAL,
+           challenger_probability_touch REAL,
+           challenger_touch_time_p50_seconds REAL,
+           challenger_authority TEXT,
+           challenger_model_version TEXT,
            brier_score REAL NOT NULL,
            trading_date TEXT NOT NULL DEFAULT '',
            feature_cutoff_timestamp TEXT NOT NULL DEFAULT '',
@@ -321,6 +364,8 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
            realized_touched INTEGER,
            remote_barrier_reached INTEGER,
            rejected_positive_modeled_ev INTEGER NOT NULL,
+           hierarchy_score REAL,
+           estimated_compute_saved_micros INTEGER NOT NULL DEFAULT 0,
            sample_rank INTEGER NOT NULL,
            evidence_payload_zstd BLOB NOT NULL
          );
@@ -355,6 +400,18 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
              UPDATE metadata SET value='2' WHERE key='schema_version';",
         )?;
         "2".clone_into(&mut schema);
+    }
+    if schema == "2" {
+        connection.execute_batch(
+            "ALTER TABLE barrier_examples ADD COLUMN challenger_probability_touch REAL;
+             ALTER TABLE barrier_examples ADD COLUMN challenger_touch_time_p50_seconds REAL;
+             ALTER TABLE barrier_examples ADD COLUMN challenger_authority TEXT;
+             ALTER TABLE barrier_examples ADD COLUMN challenger_model_version TEXT;
+             ALTER TABLE compatibility_examples ADD COLUMN hierarchy_score REAL;
+             ALTER TABLE compatibility_examples ADD COLUMN estimated_compute_saved_micros INTEGER NOT NULL DEFAULT 0;
+             UPDATE metadata SET value='3' WHERE key='schema_version';",
+        )?;
+        "3".clone_into(&mut schema);
     }
     if schema != LEARNING_SCHEMA_VERSION.to_string() {
         bail!("learning database schema {schema} is unsupported")
@@ -538,6 +595,7 @@ fn import_outcomes(connection: &Connection, path: &Path) -> Result<(u64, u64)> {
     Ok((count, unmatched))
 }
 
+#[allow(clippy::too_many_lines)]
 fn import_barrier_outcomes(
     connection: &Connection,
     forecast_id: &str,
@@ -587,6 +645,17 @@ fn import_barrier_outcomes(
             })
             .context("barrier forecast has no matching horizon probability")?;
         let probability_touch = required_f64(probability, "probabilityTouch")?;
+        let challenger = modeled.get("challenger").filter(|value| !value.is_null());
+        let challenger_probability_touch = challenger
+            .and_then(|value| value.get("probabilities"))
+            .and_then(Value::as_array)
+            .and_then(|probabilities| {
+                probabilities.iter().find(|candidate| {
+                    candidate.get("horizonSeconds").and_then(Value::as_i64) == Some(horizon_seconds)
+                })
+            })
+            .and_then(|value| value.get("probabilityTouch"))
+            .and_then(Value::as_f64);
         let touched = actual
             .get("touched")
             .and_then(Value::as_bool)
@@ -597,9 +666,11 @@ fn import_barrier_outcomes(
             "INSERT INTO barrier_examples(
                forecast_id,horizon_seconds,side,normalized_distance,barrier_price,
                probability_touch,probability_terminal_cross,touched,first_touch_seconds,
-               modeled_touch_time_p50_seconds,brier_score,trading_date,feature_cutoff_timestamp,censor_seconds,event_observed,
+               modeled_touch_time_p50_seconds,challenger_probability_touch,
+               challenger_touch_time_p50_seconds,challenger_authority,challenger_model_version,
+               brier_score,trading_date,feature_cutoff_timestamp,censor_seconds,event_observed,
                sample_rank
-             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
              ON CONFLICT(forecast_id,horizon_seconds,side,normalized_distance) DO UPDATE SET
                barrier_price=excluded.barrier_price,
                probability_touch=excluded.probability_touch,
@@ -607,6 +678,10 @@ fn import_barrier_outcomes(
                touched=excluded.touched,
                first_touch_seconds=excluded.first_touch_seconds,
                modeled_touch_time_p50_seconds=excluded.modeled_touch_time_p50_seconds,
+               challenger_probability_touch=excluded.challenger_probability_touch,
+               challenger_touch_time_p50_seconds=excluded.challenger_touch_time_p50_seconds,
+               challenger_authority=excluded.challenger_authority,
+               challenger_model_version=excluded.challenger_model_version,
                brier_score=excluded.brier_score,
                trading_date=excluded.trading_date,
                feature_cutoff_timestamp=excluded.feature_cutoff_timestamp,
@@ -623,6 +698,16 @@ fn import_barrier_outcomes(
                 i64::from(touched),
                 optional_f64(actual, "firstTouchSeconds")?,
                 optional_f64(modeled, "touchTimeP50Seconds")?,
+                challenger_probability_touch,
+                challenger
+                    .and_then(|value| value.get("touchTimeP50Seconds"))
+                    .and_then(Value::as_f64),
+                challenger
+                    .and_then(|value| value.get("authority"))
+                    .and_then(Value::as_str),
+                challenger
+                    .and_then(|value| value.get("modelVersion"))
+                    .and_then(Value::as_str),
                 (probability_touch - observed).powi(2),
                 trading_date,
                 feature_cutoff_timestamp,
@@ -804,15 +889,37 @@ fn import_compatibility_journals(
             let horizon_seconds = required_i64(payload, "horizonSeconds")?;
             let source_price = required_f64(payload, "sourcePrice")?;
             let symbol = required_string(payload, "symbol")?;
+            let evaluated_candidates = payload
+                .get("performance")
+                .and_then(|value| value.get("evaluatedCandidates"))
+                .and_then(Value::as_u64)
+                .unwrap_or_default();
+            let evaluation_micros = payload
+                .get("performance")
+                .and_then(|value| value.get("spreadEvaluationMicros"))
+                .and_then(Value::as_u64)
+                .unwrap_or_default();
+            let estimated_micros_per_candidate = if evaluated_candidates == 0 {
+                0
+            } else {
+                evaluation_micros / evaluated_candidates
+            };
             for item in evidence {
                 let compatibility_id = required_string(item, "compatibilityId")?;
                 let forecast_id = required_string(item, "forecastId")?;
                 let candidate_id = required_string(item, "candidateId")?;
+                let structure_kind = required_string(item, "structureKind")?;
                 let disposition = required_string(item, "disposition")?;
                 let rejected = matches!(disposition, "SHADOW_REJECT" | "REJECT");
+                let spread_rejection =
+                    rejected && !matches!(structure_kind, "LONG_CALL" | "LONG_PUT");
                 let evaluation = evaluations.get(candidate_id).copied();
                 let modeled_expected_pnl = evaluation
                     .and_then(|row| row.get("expectedPnl"))
+                    .and_then(Value::as_f64);
+                let hierarchy_score = evaluation
+                    .and_then(|row| row.get("shadowHierarchicalScore"))
+                    .and_then(|value| value.get("totalScore"))
                     .and_then(Value::as_f64);
                 let barrier = item.get("primaryBarrier").filter(|value| !value.is_null());
                 let barrier_side = barrier
@@ -832,9 +939,10 @@ fn import_compatibility_journals(
                     )?,
                     _ => None,
                 };
-                let remote_barrier_reached = realized_touched.map(|touched| rejected && touched);
+                let remote_barrier_reached =
+                    realized_touched.map(|touched| spread_rejection && touched);
                 let rejected_positive_modeled_ev =
-                    rejected && modeled_expected_pnl.is_some_and(|value| value > 0.0);
+                    spread_rejection && modeled_expected_pnl.is_some_and(|value| value > 0.0);
                 let retained_evidence = json!({
                     "forecastCompatibility": item,
                     "tradeQualification": evaluation
@@ -847,14 +955,16 @@ fn import_compatibility_journals(
                        barrier_side,barrier_price,normalized_distance,raw_probability_touch,
                        probability_touch,confidence_lower,confidence_upper,modeled_expected_pnl,
                        realized_touched,remote_barrier_reached,rejected_positive_modeled_ev,
-                       sample_rank,evidence_payload_zstd
-                     ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                       hierarchy_score,estimated_compute_saved_micros,sample_rank,evidence_payload_zstd
+                     ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                      ON CONFLICT(compatibility_id) DO UPDATE SET
                        disposition=excluded.disposition,gate_mode=excluded.gate_mode,
                        modeled_expected_pnl=excluded.modeled_expected_pnl,
                        realized_touched=excluded.realized_touched,
                        remote_barrier_reached=excluded.remote_barrier_reached,
                        rejected_positive_modeled_ev=excluded.rejected_positive_modeled_ev,
+                       hierarchy_score=excluded.hierarchy_score,
+                       estimated_compute_saved_micros=excluded.estimated_compute_saved_micros,
                        evidence_payload_zstd=excluded.evidence_payload_zstd",
                     params![
                         compatibility_id,
@@ -863,7 +973,7 @@ fn import_compatibility_journals(
                         trading_date,
                         symbol,
                         candidate_id,
-                        required_string(item, "structureKind")?,
+                        structure_kind,
                         required_string(item, "objective")?,
                         disposition,
                         required_string(item, "gateMode")?,
@@ -889,6 +999,12 @@ fn import_compatibility_journals(
                         realized_touched.map(i64::from),
                         remote_barrier_reached.map(i64::from),
                         i64::from(rejected_positive_modeled_ev),
+                        hierarchy_score,
+                        if spread_rejection {
+                            i64::try_from(estimated_micros_per_candidate).unwrap_or(i64::MAX)
+                        } else {
+                            0
+                        },
                         sample_rank(compatibility_id),
                         zstd_json(&retained_evidence)?,
                     ],
@@ -1241,6 +1357,348 @@ fn rebuild_skill_maps(connection: &Connection) -> Result<()> {
 }
 
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn strike_model_evidence_report(connection: &Connection) -> Result<Value> {
+    let mut statement = connection.prepare(
+        "SELECT b.trading_date,f.symbol,f.regime,f.decision_timestamp,
+                b.horizon_seconds,b.side,b.normalized_distance,b.probability_touch,
+                b.challenger_probability_touch,b.touched,b.first_touch_seconds,
+                b.modeled_touch_time_p50_seconds,b.challenger_touch_time_p50_seconds
+         FROM barrier_examples b
+         JOIN forecast_examples f
+           ON f.forecast_id=b.forecast_id AND f.horizon_seconds=b.horizon_seconds
+         WHERE b.challenger_probability_touch IS NOT NULL
+         ORDER BY b.trading_date,f.symbol,b.horizon_seconds,b.side,b.normalized_distance",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            let timestamp = row.get::<_, String>(3)?;
+            Ok(StrikeEvidenceRow {
+                trading_date: row.get(0)?,
+                symbol: row.get(1)?,
+                regime: row.get(2)?,
+                time_bucket: utc_time_bucket(&timestamp),
+                horizon_seconds: u32::try_from(row.get::<_, i64>(4)?).unwrap_or_default(),
+                side: row.get(5)?,
+                distance_label: format!("{:.1}σ", row.get::<_, f64>(6)?),
+                analytical_probability: row.get(7)?,
+                challenger_probability: row.get(8)?,
+                touched: row.get::<_, i64>(9)? != 0,
+                first_touch_seconds: row.get(10)?,
+                analytical_touch_time_p50_seconds: row.get(11)?,
+                challenger_touch_time_p50_seconds: row.get(12)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let overall = (!rows.is_empty()).then(|| comparison_for("ALL", &rows));
+    let evidence_days = u64::try_from(
+        rows.iter()
+            .map(|row| row.trading_date.as_str())
+            .collect::<BTreeSet<_>>()
+            .len(),
+    )?;
+    let by_distance = segmented_comparisons(&rows, |row| row.distance_label.clone());
+    let by_horizon = segmented_comparisons(&rows, |row| format!("{}s", row.horizon_seconds));
+    let by_side = segmented_comparisons(&rows, |row| row.side.clone());
+    let by_regime = segmented_comparisons(&rows, |row| row.regime.clone());
+    let by_symbol = segmented_comparisons(&rows, |row| row.symbol.clone());
+    let by_time = segmented_comparisons(&rows, |row| row.time_bucket.clone());
+    let (analytical_integrated_brier, challenger_integrated_brier) = integrated_brier_scores(&rows);
+
+    let (compatibility_samples, rejected, matured, false_prunes, positive_ev, saved, compute_micros):
+        (i64, i64, i64, i64, i64, i64, i64) = connection.query_row(
+        "SELECT COUNT(*),
+                SUM(CASE WHEN disposition IN ('SHADOW_REJECT','REJECT') AND structure_kind NOT IN ('LONG_CALL','LONG_PUT') THEN 1 ELSE 0 END),
+                SUM(CASE WHEN disposition IN ('SHADOW_REJECT','REJECT') AND structure_kind NOT IN ('LONG_CALL','LONG_PUT') AND realized_touched IS NOT NULL THEN 1 ELSE 0 END),
+                SUM(COALESCE(remote_barrier_reached,0)),
+                SUM(rejected_positive_modeled_ev),
+                SUM(CASE WHEN estimated_compute_saved_micros > 0 THEN 1 ELSE 0 END),
+                SUM(estimated_compute_saved_micros)
+         FROM compatibility_examples",
+        [],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get::<_, Option<i64>>(1)?.unwrap_or_default(),
+                row.get::<_, Option<i64>>(2)?.unwrap_or_default(),
+                row.get::<_, Option<i64>>(3)?.unwrap_or_default(),
+                row.get::<_, Option<i64>>(4)?.unwrap_or_default(),
+                row.get::<_, Option<i64>>(5)?.unwrap_or_default(),
+                row.get::<_, Option<i64>>(6)?.unwrap_or_default(),
+            ))
+        },
+    )?;
+    let hierarchy = hierarchy_score_buckets(connection)?;
+    let challenger_improves = overall.as_ref().is_some_and(|metric| {
+        metric.brier_skill_score.is_some_and(|skill| skill >= 0.03)
+            && metric
+                .brier_delta_ci95_upper
+                .is_some_and(|upper| upper < 0.0)
+            && match (
+                metric.analytical_touch_time_mae_seconds,
+                metric.challenger_touch_time_mae_seconds,
+            ) {
+                (Some(control), Some(challenger)) => challenger <= control * 1.05,
+                _ => true,
+            }
+    });
+    Ok(json!({
+        "schemaVersion": 1,
+        "status": "V3_1_SHADOW_EVIDENCE",
+        "authority": "NO_PROMOTION_AUTHORITY",
+        "generatedAt": Utc::now(),
+        "throughTradingDate": rows.last().map(|row| row.trading_date.as_str()),
+        "evidenceDays": evidence_days,
+        "minimumReviewDays": 10,
+        "challengerSamples": rows.len(),
+        "comparison": {
+            "overall": overall,
+            "byDistance": by_distance,
+            "byHorizon": by_horizon,
+            "bySide": by_side,
+            "byRegime": by_regime,
+            "bySymbol": by_symbol,
+            "byTimeOfDayUtc": by_time,
+        },
+        "integratedBrier": {
+            "analytical": analytical_integrated_brier,
+            "challenger": challenger_integrated_brier,
+        },
+        "qualification": {
+            "eligibleForCalibrationReview": evidence_days >= 10 && challenger_improves,
+            "requiredBrierSkillScore": 0.03,
+            "dayBlockBootstrapReplicates": 2_000,
+            "confidenceRule": "UPPER_95_PERCENT_DELTA_BELOW_ZERO",
+            "touchTimeMaeTolerance": 0.05,
+            "note": "Review eligibility is evidence only and cannot create a gate activation."
+        },
+        "pruning": {
+            "compatibilitySamples": compatibility_samples,
+            "rejectedCandidates": rejected,
+            "maturedRejectedCandidates": matured,
+            "falseTouchPrunes": false_prunes,
+            "falseTouchPruneRate": ratio_i64(false_prunes, matured),
+            "rejectedPositiveModeledEv": positive_ev,
+            "falseEconomicPruneRate": ratio_i64(positive_ev, rejected),
+            "estimatedScenarioEvaluationsSaved": saved,
+            "estimatedComputeSavedMicros": compute_micros,
+            "estimateAuthority": "COUNTERFACTUAL_FROM_OBSERVED_PER_CANDIDATE_COST"
+        },
+        "hierarchyScoreBuckets": hierarchy,
+    }))
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn integrated_brier_scores(rows: &[StrikeEvidenceRow]) -> (Option<f64>, Option<f64>) {
+    let mut groups = BTreeMap::<String, (f64, f64, u64)>::new();
+    for row in rows {
+        let outcome = if row.touched { 1.0 } else { 0.0 };
+        let aggregate = groups
+            .entry(format!(
+                "{}/{}/{}",
+                row.horizon_seconds, row.side, row.distance_label
+            ))
+            .or_default();
+        aggregate.0 += (row.analytical_probability - outcome).powi(2);
+        aggregate.1 += (row.challenger_probability - outcome).powi(2);
+        aggregate.2 = aggregate.2.saturating_add(1);
+    }
+    if groups.is_empty() {
+        return (None, None);
+    }
+    let count = groups.len() as f64;
+    (
+        Some(
+            groups
+                .values()
+                .map(|(analytical, _, samples)| analytical / (*samples).max(1) as f64)
+                .sum::<f64>()
+                / count,
+        ),
+        Some(
+            groups
+                .values()
+                .map(|(_, challenger, samples)| challenger / (*samples).max(1) as f64)
+                .sum::<f64>()
+                / count,
+        ),
+    )
+}
+
+fn utc_time_bucket(timestamp: &str) -> String {
+    let hour = DateTime::parse_from_rfc3339(timestamp)
+        .map(|value| value.hour())
+        .unwrap_or_default();
+    match hour {
+        0..=5 => "UTC_00_05",
+        6..=11 => "UTC_06_11",
+        12..=17 => "UTC_12_17",
+        _ => "UTC_18_23",
+    }
+    .to_owned()
+}
+
+fn segmented_comparisons(
+    rows: &[StrikeEvidenceRow],
+    key: impl Fn(&StrikeEvidenceRow) -> String,
+) -> Vec<StrikeModelComparison> {
+    let mut groups = BTreeMap::<String, Vec<StrikeEvidenceRow>>::new();
+    for row in rows {
+        groups.entry(key(row)).or_default().push(row.clone());
+    }
+    groups
+        .into_iter()
+        .map(|(segment, rows)| comparison_for(&segment, &rows))
+        .collect()
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn comparison_for(segment: &str, rows: &[StrikeEvidenceRow]) -> StrikeModelComparison {
+    let samples = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+    let mut analytical_loss = 0.0;
+    let mut challenger_loss = 0.0;
+    let mut analytical_touch_error = 0.0;
+    let mut challenger_touch_error = 0.0;
+    let mut analytical_touch_samples = 0_u64;
+    let mut challenger_touch_samples = 0_u64;
+    for row in rows {
+        let outcome = if row.touched { 1.0 } else { 0.0 };
+        analytical_loss += (row.analytical_probability - outcome).powi(2);
+        challenger_loss += (row.challenger_probability - outcome).powi(2);
+        if let Some((actual, predicted)) = row
+            .first_touch_seconds
+            .zip(row.analytical_touch_time_p50_seconds)
+        {
+            analytical_touch_error += (actual - predicted).abs();
+            analytical_touch_samples = analytical_touch_samples.saturating_add(1);
+        }
+        if let Some((actual, predicted)) = row
+            .first_touch_seconds
+            .zip(row.challenger_touch_time_p50_seconds)
+        {
+            challenger_touch_error += (actual - predicted).abs();
+            challenger_touch_samples = challenger_touch_samples.saturating_add(1);
+        }
+    }
+    let analytical_brier = analytical_loss / samples.max(1) as f64;
+    let challenger_brier = challenger_loss / samples.max(1) as f64;
+    let (ci_lower, ci_upper) = day_block_bootstrap_delta(rows, 2_000);
+    StrikeModelComparison {
+        segment: segment.to_owned(),
+        samples,
+        evidence_days: u64::try_from(
+            rows.iter()
+                .map(|row| row.trading_date.as_str())
+                .collect::<BTreeSet<_>>()
+                .len(),
+        )
+        .unwrap_or(u64::MAX),
+        analytical_brier,
+        challenger_brier,
+        brier_skill_score: (analytical_brier > f64::EPSILON)
+            .then(|| 1.0 - challenger_brier / analytical_brier),
+        brier_delta: challenger_brier - analytical_brier,
+        brier_delta_ci95_lower: ci_lower,
+        brier_delta_ci95_upper: ci_upper,
+        analytical_touch_time_mae_seconds: (analytical_touch_samples > 0)
+            .then(|| analytical_touch_error / analytical_touch_samples as f64),
+        challenger_touch_time_mae_seconds: (challenger_touch_samples > 0)
+            .then(|| challenger_touch_error / challenger_touch_samples as f64),
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn day_block_bootstrap_delta(
+    rows: &[StrikeEvidenceRow],
+    replicates: usize,
+) -> (Option<f64>, Option<f64>) {
+    let mut days = BTreeMap::<&str, (f64, u64)>::new();
+    for row in rows {
+        let outcome = if row.touched { 1.0 } else { 0.0 };
+        let delta = (row.challenger_probability - outcome).powi(2)
+            - (row.analytical_probability - outcome).powi(2);
+        let aggregate = days.entry(&row.trading_date).or_default();
+        aggregate.0 += delta;
+        aggregate.1 = aggregate.1.saturating_add(1);
+    }
+    let blocks = days.into_values().collect::<Vec<_>>();
+    if blocks.len() < 2 || replicates == 0 {
+        return (None, None);
+    }
+    let mut state = 0x6a09_e667_f3bc_c909_u64;
+    let mut deltas = Vec::with_capacity(replicates);
+    for _ in 0..replicates {
+        let mut delta_sum = 0.0;
+        let mut samples = 0_u64;
+        for _ in 0..blocks.len() {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let index = usize::try_from(state >> 32).unwrap_or_default() % blocks.len();
+            delta_sum += blocks[index].0;
+            samples = samples.saturating_add(blocks[index].1);
+        }
+        deltas.push(delta_sum / samples.max(1) as f64);
+    }
+    deltas.sort_by(f64::total_cmp);
+    (quantile_f64(&deltas, 0.025), quantile_f64(&deltas, 0.975))
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn quantile_f64(values: &[f64], quantile: f64) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let index = ((values.len() - 1) as f64 * quantile)
+        .round()
+        .clamp(0.0, (values.len() - 1) as f64) as usize;
+    values.get(index).copied()
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn ratio_i64(numerator: i64, denominator: i64) -> Option<f64> {
+    (denominator > 0).then(|| numerator as f64 / denominator as f64)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn hierarchy_score_buckets(connection: &Connection) -> Result<Vec<Value>> {
+    let mut statement = connection.prepare(
+        "SELECT c.hierarchy_score,t.pnl_micros
+         FROM (
+           SELECT candidate_id,MAX(hierarchy_score) AS hierarchy_score
+           FROM compatibility_examples WHERE hierarchy_score IS NOT NULL GROUP BY candidate_id
+         ) c
+         JOIN trade_examples t ON t.candidate_id=c.candidate_id
+         ORDER BY c.hierarchy_score",
+    )?;
+    let rows = statement
+        .query_map([], |row| Ok((row.get::<_, f64>(0)?, row.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let bounds = [0.0_f64, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.000_001];
+    let mut output = Vec::new();
+    for pair in bounds.windows(2) {
+        let matching = rows
+            .iter()
+            .filter(|(score, _)| *score >= pair[0] && *score < pair[1])
+            .collect::<Vec<_>>();
+        let samples = i64::try_from(matching.len())?;
+        let wins = i64::try_from(matching.iter().filter(|(_, pnl)| *pnl > 0).count())?;
+        let total_pnl = matching.iter().map(|(_, pnl)| *pnl).sum::<i64>();
+        output.push(json!({
+            "minimumScore": pair[0],
+            "maximumScore": pair[1].min(1.0),
+            "samples": samples,
+            "wins": wins,
+            "winRate": ratio_i64(wins, samples),
+            "expectancyMicros": (samples > 0).then(|| total_pnl as f64 / samples as f64),
+            "totalPnlMicros": total_pnl,
+            "authority": "SHADOW_ONLY_NO_EXECUTION_AUTHORITY",
+        }));
+    }
+    Ok(output)
+}
+
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn daily_report(
     connection: &Connection,
     trading_date: &str,
@@ -1542,6 +2000,49 @@ mod tests {
         assert_eq!(sample_rank("forecast/1"), sample_rank("forecast/1"));
         assert_ne!(sample_rank("forecast/1"), sample_rank("forecast/2"));
         assert!(sample_rank("forecast/1") >= 0);
+    }
+
+    #[test]
+    fn day_block_evidence_reports_challenger_skill_without_row_independence() {
+        let rows = ["2026-09-16", "2026-09-17"]
+            .into_iter()
+            .flat_map(|date| {
+                [true, false]
+                    .into_iter()
+                    .map(move |touched| StrikeEvidenceRow {
+                        trading_date: date.to_owned(),
+                        symbol: "AMD".to_owned(),
+                        regime: "TREND_UP".to_owned(),
+                        time_bucket: "UTC_12_17".to_owned(),
+                        horizon_seconds: 300,
+                        side: "UPSIDE".to_owned(),
+                        distance_label: "1.0σ".to_owned(),
+                        analytical_probability: if touched { 0.60 } else { 0.40 },
+                        challenger_probability: if touched { 0.80 } else { 0.20 },
+                        touched,
+                        first_touch_seconds: touched.then_some(100.0),
+                        analytical_touch_time_p50_seconds: touched.then_some(140.0),
+                        challenger_touch_time_p50_seconds: touched.then_some(110.0),
+                    })
+            })
+            .collect::<Vec<_>>();
+        let comparison = comparison_for("ALL", &rows);
+        assert_eq!(comparison.evidence_days, 2);
+        assert!(comparison.challenger_brier < comparison.analytical_brier);
+        assert!(
+            comparison
+                .brier_skill_score
+                .is_some_and(|value| value > 0.0)
+        );
+        assert!(
+            comparison
+                .brier_delta_ci95_upper
+                .is_some_and(|value| value < 0.0)
+        );
+        assert!(
+            comparison.challenger_touch_time_mae_seconds
+                < comparison.analytical_touch_time_mae_seconds
+        );
     }
 
     #[test]

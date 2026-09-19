@@ -2,6 +2,29 @@
 
 Acceptance gates are recorded here. A later failure or contract change reopens affected gates.
 
+## 2026-09-18 TastyCast V3.1 evidence qualification dashboard
+
+- Learning schema V3 retains the analytical and learned-hazard probability, median touch-time
+  estimate, model version, and authority for every matured barrier. Compatibility evidence also
+  retains the shadow hierarchy score and a counterfactual compute-saving estimate derived from the
+  measured per-candidate spread-evaluation cost.
+- The daily compiler publishes `strike-model-evidence.json`. It compares the analytical control and
+  prior-day challenger overall and by barrier distance, horizon, side, regime, symbol, and UTC
+  time-of-day bucket. Metrics include Brier score, Brier Skill Score, discrete integrated Brier,
+  touch-time MAE, false touch/economic prune rates, estimated evaluations/CPU time saved, and
+  hierarchy-score buckets versus realized trade expectancy.
+- Brier-delta confidence intervals use a deterministic 2,000-replicate trading-day block bootstrap;
+  correlated barrier rows from one session are never treated as independent observations. Review
+  eligibility requires at least ten completed evidence days, at least 3% Brier skill, an upper 95%
+  delta bound below zero, and challenger touch-time MAE no more than 5% worse than control.
+- The compatibility qualifier was tightened independently: SOFT requires at least 3% calibrated
+  Brier skill and HARD requires 5%, with a negative upper day-block confidence bound. A point
+  estimate that merely equals the analytical control can no longer qualify.
+- The session engine loads only a bounded report carrying `NO_PROMOTION_AUTHORITY`, publishes it
+  inside the read-only research contract, and the Research workspace renders the head-to-head
+  dashboard and hierarchy/outcome evidence. This report cannot create activation artifacts or
+  alter candidate selection, position management, or broker authority.
+
 ## 2026-09-18 learned first-passage shadow release
 
 - Expanded the analytical strike-crossing control from the four terminal forecast horizons to a

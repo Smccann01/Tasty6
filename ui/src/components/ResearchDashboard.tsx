@@ -3,6 +3,8 @@ import type {
   ResearchDailySummaryView,
   ResearchMetricView,
   ResearchTradeView,
+  StrikeModelComparisonView,
+  StrikeModelEvidenceView,
 } from '../domain/view'
 
 const dollarsFromMicros = (value: number) => {
@@ -66,6 +68,7 @@ export function ResearchDashboard({ view }: { view: PredictiveTradeView }) {
           <tbody>{report.metrics.map((metric) => <ResearchRow key={metric.population} metric={metric} />)}</tbody>
         </table>
       </div>
+      {report.strike_model_evidence && <StrikeModelEvidence evidence={report.strike_model_evidence} />}
       <TradeLedger summaries={report.daily_summaries ?? []} trades={report.trades ?? []} />
       <p className="research-lineage">
         code {report.code_version} · fill {report.fill_policy_version} · costs {report.cost_model_version} · source {report.source_sha256} · config {report.config_hash}
@@ -73,6 +76,86 @@ export function ResearchDashboard({ view }: { view: PredictiveTradeView }) {
     </section>
   )
 }
+
+function StrikeModelEvidence({ evidence }: { evidence: StrikeModelEvidenceView }) {
+  const overall = evidence.comparison.overall
+  const improvement = overall?.brierSkillScore ?? null
+  return (
+    <section className="strike-evidence" aria-label="TastyCast strike model evidence">
+      <header className="strike-evidence-heading">
+        <div>
+          <p className="eyebrow">TastyCast V3.1 shadow campaign</p>
+          <h3>Strike model · analytical control vs learned hazard</h3>
+          <p>{evidence.evidenceDays} / {evidence.minimumReviewDays} minimum sessions · {evidence.challengerSamples.toLocaleString()} matured barrier outcomes</p>
+        </div>
+        <span className={`research-result ${evidence.qualification.eligibleForCalibrationReview ? '' : 'neutral'}`}>
+          {evidence.qualification.eligibleForCalibrationReview ? 'CALIBRATION REVIEW ELIGIBLE' : 'EVIDENCE ACCUMULATING'}
+        </span>
+      </header>
+      <div className="strike-evidence-kpis">
+        <EvidenceKpi label="Integrated control" value={evidence.integratedBrier.analytical === null ? '—' : evidence.integratedBrier.analytical.toFixed(4)} />
+        <EvidenceKpi label="Integrated hazard" value={evidence.integratedBrier.challenger === null ? '—' : evidence.integratedBrier.challenger.toFixed(4)} />
+        <EvidenceKpi label="Brier skill" value={improvement === null ? '—' : `${(improvement * 100).toFixed(1)}%`} tone={improvement !== null && improvement > 0 ? 'positive' : improvement !== null && improvement < 0 ? 'negative' : ''} />
+        <EvidenceKpi label="95% Δ Brier" value={overall?.brierDeltaCi95Lower == null || overall.brierDeltaCi95Upper == null ? '—' : `${overall.brierDeltaCi95Lower.toFixed(4)} → ${overall.brierDeltaCi95Upper.toFixed(4)}`} />
+        <EvidenceKpi label="False touch prune" value={percent(evidence.pruning.falseTouchPruneRate)} detail={`${evidence.pruning.falseTouchPrunes} / ${evidence.pruning.maturedRejectedCandidates}`} />
+        <EvidenceKpi label="False economic prune" value={percent(evidence.pruning.falseEconomicPruneRate)} detail={`${evidence.pruning.rejectedPositiveModeledEv} rejected +EV`} />
+        <EvidenceKpi label="Evaluations saved" value={evidence.pruning.estimatedScenarioEvaluationsSaved.toLocaleString()} detail={`~${(evidence.pruning.estimatedComputeSavedMicros / 1000).toFixed(1)}ms`} />
+      </div>
+      <ComparisonTable title="By regime" comparisons={evidence.comparison.byRegime} />
+      <ComparisonTable title="By barrier distance" comparisons={evidence.comparison.byDistance} />
+      <HierarchyEvidence evidence={evidence} />
+      <p className="strike-evidence-note">Day-block bootstrap · prior-day challenger only · no pruning, ranking, SIM, position, or broker authority.</p>
+    </section>
+  )
+}
+
+function EvidenceKpi({ label: name, value, detail, tone = '' }: { label: string, value: string, detail?: string, tone?: string }) {
+  return <div className={`strike-evidence-kpi ${tone}`}><span>{name}</span><strong>{value}</strong>{detail && <small>{detail}</small>}</div>
+}
+
+function ComparisonTable({ title, comparisons }: { title: string, comparisons: StrikeModelComparisonView[] }) {
+  if (comparisons.length === 0) return null
+  return (
+    <div className="strike-comparison-table">
+      <h4>{title}</h4>
+      <div className="research-scroll">
+        <table>
+          <thead><tr><th>Segment</th><th>N / days</th><th>Analytical</th><th>Hazard</th><th>Skill</th><th>Δ 95% CI</th><th>Touch MAE control / hazard</th></tr></thead>
+          <tbody>{comparisons.map((item) => (
+            <tr key={item.segment}>
+              <td><strong>{label(item.segment)}</strong></td>
+              <td>{item.samples.toLocaleString()} / {item.evidenceDays}</td>
+              <td>{item.analyticalBrier.toFixed(4)}</td>
+              <td>{item.challengerBrier.toFixed(4)}</td>
+              <td className={(item.brierSkillScore ?? 0) > 0 ? 'positive' : (item.brierSkillScore ?? 0) < 0 ? 'negative' : ''}>{item.brierSkillScore === null ? '—' : `${(item.brierSkillScore * 100).toFixed(1)}%`}</td>
+              <td>{item.brierDeltaCi95Lower === null || item.brierDeltaCi95Upper === null ? '—' : `${item.brierDeltaCi95Lower.toFixed(4)} / ${item.brierDeltaCi95Upper.toFixed(4)}`}</td>
+              <td>{secondsPair(item.analyticalTouchTimeMaeSeconds, item.challengerTouchTimeMaeSeconds)}</td>
+            </tr>
+          ))}</tbody>
+        </table>
+      </div>
+    </div>
+  )
+}
+
+function HierarchyEvidence({ evidence }: { evidence: StrikeModelEvidenceView }) {
+  const populated = evidence.hierarchyScoreBuckets.filter((bucket) => bucket.samples > 0)
+  if (populated.length === 0) return null
+  return (
+    <div className="strike-comparison-table">
+      <h4>Shadow hierarchy score → realized trade result</h4>
+      <div className="research-scroll"><table><thead><tr><th>Score bucket</th><th>Trades</th><th>Win rate</th><th>Expectancy</th><th>Total P&amp;L</th></tr></thead>
+        <tbody>{populated.map((bucket) => <tr key={bucket.minimumScore}>
+          <td>{bucket.minimumScore.toFixed(1)}–{bucket.maximumScore.toFixed(1)}</td><td>{bucket.samples}</td><td>{percent(bucket.winRate)}</td>
+          <td>{bucket.expectancyMicros === null ? '—' : dollarsFromMicros(bucket.expectancyMicros)}</td><td>{dollarsFromMicros(bucket.totalPnlMicros)}</td>
+        </tr>)}</tbody></table></div>
+    </div>
+  )
+}
+
+const secondsPair = (control: number | null, challenger: number | null) => control === null || challenger === null
+  ? '—'
+  : `${Math.round(control)}s / ${Math.round(challenger)}s`
 
 function TradeLedger({ summaries, trades }: { summaries: ResearchDailySummaryView[], trades: ResearchTradeView[] }) {
   if (trades.length === 0) {

@@ -585,6 +585,76 @@ export interface ResearchDailySummaryView {
   total_fees_micros: number
 }
 
+export interface StrikeModelComparisonView {
+  segment: string
+  samples: number
+  evidenceDays: number
+  analyticalBrier: number
+  challengerBrier: number
+  brierSkillScore: number | null
+  brierDelta: number
+  brierDeltaCi95Lower: number | null
+  brierDeltaCi95Upper: number | null
+  analyticalTouchTimeMaeSeconds: number | null
+  challengerTouchTimeMaeSeconds: number | null
+}
+
+export interface HierarchyScoreBucketView {
+  minimumScore: number
+  maximumScore: number
+  samples: number
+  wins: number
+  winRate: number | null
+  expectancyMicros: number | null
+  totalPnlMicros: number
+  authority: 'SHADOW_ONLY_NO_EXECUTION_AUTHORITY'
+}
+
+export interface StrikeModelEvidenceView {
+  schemaVersion: 1
+  status: 'V3_1_SHADOW_EVIDENCE'
+  authority: 'NO_PROMOTION_AUTHORITY'
+  generatedAt: string
+  throughTradingDate: string | null
+  evidenceDays: number
+  minimumReviewDays: number
+  challengerSamples: number
+  comparison: {
+    overall: StrikeModelComparisonView | null
+    byDistance: StrikeModelComparisonView[]
+    byHorizon: StrikeModelComparisonView[]
+    bySide: StrikeModelComparisonView[]
+    byRegime: StrikeModelComparisonView[]
+    bySymbol: StrikeModelComparisonView[]
+    byTimeOfDayUtc: StrikeModelComparisonView[]
+  }
+  integratedBrier: {
+    analytical: number | null
+    challenger: number | null
+  }
+  qualification: {
+    eligibleForCalibrationReview: boolean
+    requiredBrierSkillScore: number
+    dayBlockBootstrapReplicates: number
+    confidenceRule: string
+    touchTimeMaeTolerance: number
+    note: string
+  }
+  pruning: {
+    compatibilitySamples: number
+    rejectedCandidates: number
+    maturedRejectedCandidates: number
+    falseTouchPrunes: number
+    falseTouchPruneRate: number | null
+    rejectedPositiveModeledEv: number
+    falseEconomicPruneRate: number | null
+    estimatedScenarioEvaluationsSaved: number
+    estimatedComputeSavedMicros: number
+    estimateAuthority: string
+  }
+  hierarchyScoreBuckets: HierarchyScoreBucketView[]
+}
+
 export interface ResearchReportView {
   schema_version: number
   status: string
@@ -598,6 +668,7 @@ export interface ResearchReportView {
   filled_trades?: number
   daily_summaries?: ResearchDailySummaryView[]
   trades?: ResearchTradeView[]
+  strike_model_evidence?: StrikeModelEvidenceView | null
   metrics: ResearchMetricView[]
 }
 

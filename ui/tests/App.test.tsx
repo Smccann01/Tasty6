@@ -2,7 +2,7 @@ import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { App } from '../src/app/App'
-import type { ResearchTradeView, StrategyOpportunityView } from '../src/domain/view'
+import type { ResearchTradeView, StrategyOpportunityView, StrikeModelEvidenceView } from '../src/domain/view'
 import { authoritativeConnectedSimTestView, authoritativeHybridPositionTestView, authoritativePositionTestView, authoritativeSpreadTestView, authoritativeTestView, marketOnlyTestView } from './support/authoritativeView'
 
 function researchTrade(id: string, tradingDate: string, symbol: string, pnlMicros: number): ResearchTradeView {
@@ -33,6 +33,25 @@ function researchTrade(id: string, tradingDate: string, symbol: string, pnlMicro
       { contract_id: `${id}-long`, action: 'BUY', side: 'CALL', strike_micros: 100_000_000, quantity: 1 },
       { contract_id: `${id}-short`, action: 'SELL', side: 'CALL', strike_micros: 105_000_000, quantity: 1 },
     ],
+  }
+}
+
+function strikeModelEvidence(): StrikeModelEvidenceView {
+  const comparison = {
+    segment: 'ALL', samples: 240, evidenceDays: 10, analyticalBrier: 0.18,
+    challengerBrier: 0.15, brierSkillScore: 1 - 0.15 / 0.18, brierDelta: -0.03,
+    brierDeltaCi95Lower: -0.05, brierDeltaCi95Upper: -0.01,
+    analyticalTouchTimeMaeSeconds: 112, challengerTouchTimeMaeSeconds: 91,
+  }
+  return {
+    schemaVersion: 1, status: 'V3_1_SHADOW_EVIDENCE', authority: 'NO_PROMOTION_AUTHORITY',
+    generatedAt: '2026-09-18T22:00:00Z', throughTradingDate: '2026-09-18', evidenceDays: 10,
+    minimumReviewDays: 10, challengerSamples: 240,
+    comparison: { overall: comparison, byDistance: [{ ...comparison, segment: '1.0σ' }], byHorizon: [], bySide: [], byRegime: [{ ...comparison, segment: 'TREND_UP' }], bySymbol: [], byTimeOfDayUtc: [] },
+    integratedBrier: { analytical: 0.18, challenger: 0.15 },
+    qualification: { eligibleForCalibrationReview: true, requiredBrierSkillScore: 0.03, dayBlockBootstrapReplicates: 2000, confidenceRule: 'UPPER_95_PERCENT_DELTA_BELOW_ZERO', touchTimeMaeTolerance: 0.05, note: 'Evidence only.' },
+    pruning: { compatibilitySamples: 500, rejectedCandidates: 200, maturedRejectedCandidates: 180, falseTouchPrunes: 2, falseTouchPruneRate: 2 / 180, rejectedPositiveModeledEv: 1, falseEconomicPruneRate: 0.005, estimatedScenarioEvaluationsSaved: 200, estimatedComputeSavedMicros: 450_000, estimateAuthority: 'COUNTERFACTUAL_FROM_OBSERVED_PER_CANDIDATE_COST' },
+    hierarchyScoreBuckets: [{ minimumScore: 0.7, maximumScore: 0.8, samples: 12, wins: 8, winRate: 8 / 12, expectancyMicros: 12_500_000, totalPnlMicros: 150_000_000, authority: 'SHADOW_ONLY_NO_EXECUTION_AUTHORITY' }],
   }
 }
 
@@ -314,6 +333,7 @@ describe('authoritative market application', () => {
         { trading_date: '2026-09-15', filled_trades: 1, completed_trades: 1, open_trades: 0, wins: 0, losses: 1, win_rate: 0, realized_pnl_micros: -25_000_000, expectancy_micros: -25_000_000, maximum_drawdown_micros: 25_000_000, total_fees_micros: 2_000_000 },
       ],
       trades: [win, loss],
+      strike_model_evidence: strikeModelEvidence(),
       metrics: [{
         population: 'SIMULATION_SELECTED', observations: 2, completed_trades: 2,
         wins: 1, losses: 1, win_rate: 0.5, average_win_micros: 40_000_000,
@@ -345,6 +365,10 @@ describe('authoritative market application', () => {
     expect(screen.getByText(/Sep 15, 2026/)).toBeInTheDocument()
     expect(screen.getByText('AMD')).toBeInTheDocument()
     expect(screen.getByText('NVDA')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Strike model · analytical control vs learned hazard' })).toBeInTheDocument()
+    expect(screen.getByText('CALIBRATION REVIEW ELIGIBLE')).toBeInTheDocument()
+    expect(screen.getAllByText('16.7%').length).toBeGreaterThanOrEqual(1)
+    expect(screen.getByText('1.1%')).toBeInTheDocument()
     expect(screen.getByText('100.0%')).toBeInTheDocument()
     expect(screen.getByText('0.0%')).toBeInTheDocument()
     expect(screen.getAllByText('+$40.00').length).toBeGreaterThanOrEqual(1)

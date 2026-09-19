@@ -142,7 +142,7 @@ names.
 | Raw replay | Implemented | Repeatability marker PASS | Available by CLI, not running continuously |
 | Normalized replay | Implemented | Equivalent/repeatable marker PASS | Available by CLI, not running continuously |
 | Journal, manifests, archives, bounded readers, session storage report | Implemented and tested | Large-file bounded-memory measurements and migration report retained | End-of-session learning compilation and verified transient deletion are automatic |
-| Bounded cross-session learning store | Implemented: compressed forecast/outcome joins, explicit censored barrier-survival examples, completed-trade examples, terminal/barrier/trade skill maps, shared conformal state, a discrete-time hazard challenger artifact, and daily reports | The schema records trading date, feature cutoff, censor time, event observation, first-touch time, and modeled median touch time; all populations remain hard-bounded | Loaded by the next scheduled sidecar only when its training cutoff predates the forecast; evidence remains shadow-only and grants no promotion authority |
+| Bounded cross-session learning store | Implemented: compressed forecast/outcome joins, explicit censored barrier-survival examples, completed-trade examples, terminal/barrier/trade skill maps, shared conformal state, a discrete-time hazard challenger artifact, and daily/V3.1 evidence reports | Schema V3 records trading date, feature cutoff, censor time, event observation, analytical/challenger probability and touch-time evidence, compatibility compute estimates, and hierarchy scores; all populations remain hard-bounded | Loaded by the next scheduled sidecar only when its training cutoff predates the forecast; evidence remains shadow-only and grants no promotion authority |
 | Mover ranking and daily 10-up/10-down roster | Implemented and replay-exercised | Raw/normalized mover equivalence PASS | Stopped between sessions; complete-session rotation qualification remains open |
 | Dynamic focused-option subscription state machine | Implemented and connected in-process to `DailyMoverTracker` | Unit/protocol tests, closed-market connectivity smoke, and current regular-hours admissions/hydration exercised | Enabled by default; end-of-session rotation/reconnect/replay qualification is still open |
 | Prediction dispositions and baseline forecasts | Implemented and replay-exercised | Stream completeness demonstrated on retained runs | Published predictions are explicitly unvalidated |
@@ -853,7 +853,7 @@ exit policy.
 
 The sidecar observes the actual intrahorizon stream for every published standardized barrier and
 emits immutable `touched` plus `firstTouchSeconds` labels when each horizon matures. The bounded
-learning compiler normalizes these into schema-V2 `barrier_examples`, explicitly records the
+learning compiler normalizes these into schema-V3 `barrier_examples`, explicitly records the
 feature cutoff, censor time, event-observed flag, first-touch time, and modeled median touch time, caps every
 `horizon × side × distance` bucket at 2,000 observations and the total at 100,000, and rebuilds
 modeled-versus-realized touch rates and Brier skill. It also trains a bounded nonparametric
@@ -863,13 +863,25 @@ attach only to a forecast on a later trading date. The analytical values remain 
 challenger cumulative-touch and conditional-touch-time values are separate shadow evidence and
 receive no execution or pruning authority. Raw daily market journals remain transient.
 
+Schema V3 also retains the challenger probability, challenger median touch time, challenger model
+version, and authority beside the analytical control for every matured barrier. After each completed
+session, the compiler rebuilds a bounded `strike-model-evidence.json` report. It compares control and
+challenger overall and by distance, horizon, side, regime, symbol, and UTC time-of-day bucket;
+reports Brier Skill Score and touch-time MAE; and estimates false touch/economic pruning and avoided
+scenario work. Confidence intervals use a deterministic 2,000-replicate trading-day block bootstrap,
+so correlated barriers from one session are not treated as independent evidence. Ten evidence days,
+at least 3% skill, a negative upper 95% Brier-delta bound, and non-degraded touch-time error make the
+challenger eligible only for calibration review. The report carries `NO_PROMOTION_AUTHORITY` and
+cannot create an activation artifact.
+
 Compatibility calibration uses sample-count-weighted PAVA rather than sequential clipping. It
 alternates the two required monotone projections—probability decreases with distance and increases
 with horizon—and evaluates the fitted surface on the chronologically later holdout dates. Reports
 include analytical and calibrated Brier score, discrete integrated Brier score, touch-time MAE,
 false-prune evidence, rejected positive-EV rate, and estimated evaluations saved. An activation
-cannot pass without a chronological holdout or when calibrated Brier fails to beat the analytical
-control.
+cannot pass without a chronological holdout. SOFT requires at least 3% Brier skill and HARD 5%; in
+both cases the trading-day-block-bootstrap upper 95% Brier-delta bound must be below zero. Merely
+matching the analytical point estimate cannot qualify.
 
 Current one-second normalized observations can miss an intrasecond excursion. Therefore V3.0
 labels are observation-stream touches, not tick-perfect exchange high/low truth. Trade/high-frequency
@@ -1030,7 +1042,8 @@ five SHADOW days, 1,000 observations, 100 matured proposed rejects, 200 samples 
 both sides of the five-minute surface, remote-barrier rate ≤ 2%, and rejected-positive-modeled-EV
 rate ≤ 2%. HARD requires at least twenty SOFT days, 5,000 observations, 500 matured rejects, 500
 samples per bin, a verified passing SOFT report, remote-barrier rate ≤ 1%, and rejected-positive-EV
-rate ≤ 0.5%. Calibrated bins use Wilson uncertainty intervals, are projected monotonically by
+rate ≤ 0.5%. SOFT/HARD additionally require 3%/5% Brier skill against the analytical control and a
+negative upper 95% trading-day-block-bootstrap delta bound. Calibrated bins use Wilson uncertainty intervals, are projected monotonically by
 distance and horizon, forbid extrapolation, and expire after fourteen days.
 
 The daily runner compiles evidence and attempts promotion only after a session. A blocked report
@@ -1335,6 +1348,13 @@ the Research tab renders the session aggregate first and an expandable date-by-d
 below it. Headline completed-trade metrics use this same durable merged population rather than
 process-local counters, so restarts cannot make the aggregate disagree with the trade list. The
 browser formats and groups accepted evidence but never reconstructs trade economics.
+
+The same Research tab renders the bounded V3.1 strike-model campaign report when available. Its
+head-to-head table shows analytical versus learned-hazard Brier score, skill, day-block confidence
+interval, and touch-time error, plus pruning/compute counterfactuals and shadow hierarchy-score
+buckets against realized expectancy. The adapter requires the report's exact schema, bounded
+numeric fields, and `NO_PROMOTION_AUTHORITY`; malformed evidence fails the complete projection
+contract rather than being partially displayed.
 
 Session retention uses the timestamp embedded in the validated `read-only-<UTC>-<SYMBOL>` name,
 not mutable filesystem mtime. After journal verification and a successful learning compilation,

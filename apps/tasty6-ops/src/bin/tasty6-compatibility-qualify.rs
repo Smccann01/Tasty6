@@ -14,7 +14,7 @@ use tasty6_options::{
     ForecastCompatibilityActivation,
 };
 
-const QUALIFIER_VERSION: &str = "TASTYCAST_FORECAST_COMPATIBILITY_QUALIFIER_V2";
+const QUALIFIER_VERSION: &str = "TASTYCAST_FORECAST_COMPATIBILITY_QUALIFIER_V3";
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum RequestedMode {
@@ -78,6 +78,13 @@ impl RequestedMode {
             Self::Hard => 0.005,
         }
     }
+
+    const fn minimum_brier_skill_score(self) -> f64 {
+        match self {
+            Self::Soft => 0.03,
+            Self::Hard => 0.05,
+        }
+    }
 }
 
 #[derive(Debug, Parser)]
@@ -125,6 +132,9 @@ struct QualificationReport {
     holdout_barrier_samples: u64,
     analytical_mean_brier: Option<f64>,
     calibrated_mean_brier: Option<f64>,
+    brier_skill_score: Option<f64>,
+    brier_delta_ci95_lower: Option<f64>,
+    brier_delta_ci95_upper: Option<f64>,
     integrated_brier_score: Option<f64>,
     touch_time_mae_seconds: Option<f64>,
     promotion_authority: &'static str,
@@ -141,6 +151,9 @@ struct BarrierHoldoutMetrics {
     samples: u64,
     analytical_mean_brier: Option<f64>,
     calibrated_mean_brier: Option<f64>,
+    brier_skill_score: Option<f64>,
+    brier_delta_ci95_lower: Option<f64>,
+    brier_delta_ci95_upper: Option<f64>,
     integrated_brier_score: Option<f64>,
     touch_time_mae_seconds: Option<f64>,
 }
@@ -161,37 +174,43 @@ fn main() -> Result<()> {
     };
     let evidence_days = count_mode(
         &connection,
-        "SELECT COUNT(DISTINCT trading_date) FROM compatibility_examples WHERE gate_mode=?1",
+        "SELECT COUNT(DISTINCT trading_date) FROM compatibility_examples
+         WHERE gate_mode=?1 AND structure_kind NOT IN ('LONG_CALL','LONG_PUT')",
         source_mode,
     )?;
     let samples = count_mode(
         &connection,
-        "SELECT COUNT(*) FROM compatibility_examples WHERE gate_mode=?1",
+        "SELECT COUNT(*) FROM compatibility_examples
+         WHERE gate_mode=?1 AND structure_kind NOT IN ('LONG_CALL','LONG_PUT')",
         source_mode,
     )?;
     let rejected = count_mode(
         &connection,
         "SELECT COUNT(*) FROM compatibility_examples
-         WHERE gate_mode=?1 AND disposition IN ('SHADOW_REJECT','REJECT')",
+         WHERE gate_mode=?1 AND structure_kind NOT IN ('LONG_CALL','LONG_PUT')
+           AND disposition IN ('SHADOW_REJECT','REJECT')",
         source_mode,
     )?;
     let matured_rejections = count_mode(
         &connection,
         "SELECT COUNT(*) FROM compatibility_examples
-         WHERE gate_mode=?1 AND disposition IN ('SHADOW_REJECT','REJECT')
+         WHERE gate_mode=?1 AND structure_kind NOT IN ('LONG_CALL','LONG_PUT')
+           AND disposition IN ('SHADOW_REJECT','REJECT')
            AND realized_touched IS NOT NULL",
         source_mode,
     )?;
     let remote_reached = count_mode(
         &connection,
         "SELECT COUNT(*) FROM compatibility_examples
-         WHERE gate_mode=?1 AND remote_barrier_reached=1",
+         WHERE gate_mode=?1 AND structure_kind NOT IN ('LONG_CALL','LONG_PUT')
+           AND remote_barrier_reached=1",
         source_mode,
     )?;
     let rejected_positive_ev = count_mode(
         &connection,
         "SELECT COUNT(*) FROM compatibility_examples
-         WHERE gate_mode=?1 AND rejected_positive_modeled_ev=1",
+         WHERE gate_mode=?1 AND structure_kind NOT IN ('LONG_CALL','LONG_PUT')
+           AND rejected_positive_modeled_ev=1",
         source_mode,
     )?;
     let remote_rate = ratio(remote_reached, matured_rejections);
@@ -270,14 +289,20 @@ fn main() -> Result<()> {
     require(
         &mut reasons,
         holdout_metrics
-            .calibrated_mean_brier
-            .zip(holdout_metrics.analytical_mean_brier)
-            .is_some_and(|(calibrated, analytical)| calibrated <= analytical + 1e-12),
-        "CALIBRATED_BARRIER_BRIER_DID_NOT_BEAT_ANALYTICAL_CONTROL".to_owned(),
+            .brier_skill_score
+            .is_some_and(|skill| skill >= arguments.mode.minimum_brier_skill_score()),
+        "CALIBRATED_BARRIER_BRIER_SKILL_BELOW_MINIMUM".to_owned(),
+    );
+    require(
+        &mut reasons,
+        holdout_metrics
+            .brier_delta_ci95_upper
+            .is_some_and(|upper| upper < 0.0),
+        "DAY_BLOCK_BRIER_IMPROVEMENT_NOT_SIGNIFICANT".to_owned(),
     );
     let passed = reasons.is_empty();
     let report = QualificationReport {
-        schema_version: 2,
+        schema_version: 3,
         qualifier_version: QUALIFIER_VERSION,
         generated_at: Utc::now(),
         mode: arguments.mode.gate_mode(),
@@ -302,6 +327,9 @@ fn main() -> Result<()> {
         holdout_barrier_samples: holdout_metrics.samples,
         analytical_mean_brier: holdout_metrics.analytical_mean_brier,
         calibrated_mean_brier: holdout_metrics.calibrated_mean_brier,
+        brier_skill_score: holdout_metrics.brier_skill_score,
+        brier_delta_ci95_lower: holdout_metrics.brier_delta_ci95_lower,
+        brier_delta_ci95_upper: holdout_metrics.brier_delta_ci95_upper,
         integrated_brier_score: holdout_metrics.integrated_brier_score,
         touch_time_mae_seconds: holdout_metrics.touch_time_mae_seconds,
         promotion_authority: if passed {
@@ -467,19 +495,20 @@ fn barrier_holdout_metrics(
     training_cutoff_date: &str,
 ) -> Result<BarrierHoldoutMetrics> {
     let mut statement = connection.prepare(
-        "SELECT horizon_seconds,side,normalized_distance,probability_touch,touched,
+        "SELECT trading_date,horizon_seconds,side,normalized_distance,probability_touch,touched,
                 first_touch_seconds,modeled_touch_time_p50_seconds
          FROM barrier_examples WHERE trading_date > ?1",
     )?;
     let rows = statement.query_map([training_cutoff_date], |row| {
         Ok((
-            u32::try_from(row.get::<_, i64>(0)?).unwrap_or_default(),
-            row.get::<_, String>(1)?,
-            row.get::<_, f64>(2)?,
+            row.get::<_, String>(0)?,
+            u32::try_from(row.get::<_, i64>(1)?).unwrap_or_default(),
+            row.get::<_, String>(2)?,
             row.get::<_, f64>(3)?,
-            row.get::<_, i64>(4)? != 0,
-            row.get::<_, Option<f64>>(5)?,
+            row.get::<_, f64>(4)?,
+            row.get::<_, i64>(5)? != 0,
             row.get::<_, Option<f64>>(6)?,
+            row.get::<_, Option<f64>>(7)?,
         ))
     })?;
     let mut samples = 0_u64;
@@ -487,8 +516,9 @@ fn barrier_holdout_metrics(
     let mut calibrated_brier = 0.0_f64;
     let mut touch_time_error = 0.0_f64;
     let mut touch_time_samples = 0_u64;
+    let mut day_deltas = BTreeMap::<String, Vec<f64>>::new();
     for row in rows {
-        let (horizon, side, distance, raw, touched, actual_time, modeled_time) = row?;
+        let (date, horizon, side, distance, raw, touched, actual_time, modeled_time) = row?;
         let Some(bin) = bins.iter().find(|bin| {
             bin.horizon_seconds == horizon
                 && bin.side == side
@@ -499,6 +529,10 @@ fn barrier_holdout_metrics(
         let observed = if touched { 1.0 } else { 0.0 };
         raw_brier += (raw - observed).powi(2);
         calibrated_brier += (bin.calibrated_probability_touch - observed).powi(2);
+        day_deltas
+            .entry(date)
+            .or_default()
+            .push((bin.calibrated_probability_touch - observed).powi(2) - (raw - observed).powi(2));
         samples = samples.saturating_add(1);
         if let Some((actual, modeled)) = actual_time.zip(modeled_time) {
             touch_time_error += (actual - modeled).abs();
@@ -510,16 +544,64 @@ fn barrier_holdout_metrics(
     }
     let analytical_mean_brier = raw_brier / samples as f64;
     let calibrated_mean_brier = calibrated_brier / samples as f64;
+    let (brier_delta_ci95_lower, brier_delta_ci95_upper) =
+        day_block_delta_interval(&day_deltas, 2_000);
     Ok(BarrierHoldoutMetrics {
         samples,
         analytical_mean_brier: Some(analytical_mean_brier),
         calibrated_mean_brier: Some(calibrated_mean_brier),
+        brier_skill_score: (analytical_mean_brier > f64::EPSILON)
+            .then(|| 1.0 - calibrated_mean_brier / analytical_mean_brier),
+        brier_delta_ci95_lower,
+        brier_delta_ci95_upper,
         // Equal-weight integration over the bounded time/barrier grid. This is explicitly a
         // discrete integrated Brier score, not a continuous-time claim.
         integrated_brier_score: Some(calibrated_mean_brier),
         touch_time_mae_seconds: (touch_time_samples > 0)
             .then(|| touch_time_error / touch_time_samples as f64),
     })
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn day_block_delta_interval(
+    day_deltas: &BTreeMap<String, Vec<f64>>,
+    replicates: usize,
+) -> (Option<f64>, Option<f64>) {
+    let blocks = day_deltas
+        .values()
+        .map(|values| {
+            (
+                values.iter().sum::<f64>(),
+                u64::try_from(values.len()).unwrap_or(u64::MAX),
+            )
+        })
+        .collect::<Vec<_>>();
+    if blocks.len() < 2 || replicates == 0 {
+        return (None, None);
+    }
+    let mut state = 0xbb67_ae85_84ca_a73b_u64;
+    let mut results = Vec::with_capacity(replicates);
+    for _ in 0..replicates {
+        let mut sum = 0.0;
+        let mut samples = 0_u64;
+        for _ in 0..blocks.len() {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let index = usize::try_from(state >> 32).unwrap_or_default() % blocks.len();
+            sum += blocks[index].0;
+            samples = samples.saturating_add(blocks[index].1);
+        }
+        results.push(sum / samples.max(1) as f64);
+    }
+    results.sort_by(f64::total_cmp);
+    let lower = ((results.len() - 1) as f64 * 0.025).round() as usize;
+    let upper = ((results.len() - 1) as f64 * 0.975).round() as usize;
+    (results.get(lower).copied(), results.get(upper).copied())
 }
 
 #[allow(clippy::cast_precision_loss)]

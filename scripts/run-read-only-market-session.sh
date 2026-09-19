@@ -138,6 +138,14 @@ if [[ -f "${LEARNING_ROOT}/forecast-compatibility-activation.json" ]]; then
   )
 fi
 
+STRIKE_EVIDENCE_ARGS=()
+if [[ -f "${LEARNING_ROOT}/strike-model-evidence.json" ]]; then
+  STRIKE_EVIDENCE_ARGS=(
+    --strike-model-evidence-file
+    "${LEARNING_ROOT}/strike-model-evidence.json"
+  )
+fi
+
 "${BIN_DIR}/tasty6-session-engine" \
   "${NORMALIZED_JOURNAL}" \
   --state-dir "${ENGINE_STATE}" \
@@ -149,6 +157,7 @@ fi
   --research-trade-ledger-file "${RESEARCH_TRADE_LEDGER}" \
   --operator-inbox "${OPERATOR_INBOX}" \
   "${COMPATIBILITY_ARGS[@]}" \
+  "${STRIKE_EVIDENCE_ARGS[@]}" \
   --duration-seconds "$((DURATION_SECONDS + 120))" \
   >"${SESSION_ROOT}/session-engine.log" 2>&1 &
 ENGINE_PID="$!"
