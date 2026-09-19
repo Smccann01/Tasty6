@@ -84,7 +84,11 @@ pub struct ForecastCompatibilityEvidence {
     pub fit: ForecastFit,
     pub disposition: CompatibilityDisposition,
     pub gate_mode: CompatibilityGateMode,
+    /// May alter SOFT/HARD candidate eligibility. SHADOW evidence is never gate eligible.
     pub gate_eligible: bool,
+    /// May enter the bounded, isolated counterfactual research population. This authority is
+    /// deliberately independent of execution gating so SHADOW rejections remain observable.
+    pub research_eligible: bool,
     pub primary_barrier: Option<CompatibilityBarrierEvidence>,
     pub secondary_barrier: Option<CompatibilityBarrierEvidence>,
     pub reason_codes: Vec<String>,
@@ -352,7 +356,7 @@ const fn valid_probability(value: f64) -> bool {
 
 /// Classifies one complete expression; downstream code applies the result according to gate mode.
 #[must_use]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn assess_forecast_compatibility(
     forecast_id: &str,
     snapshot_id: &str,
@@ -379,6 +383,7 @@ pub fn assess_forecast_compatibility(
             disposition: CompatibilityDisposition::Indeterminate,
             gate_mode: policy.mode,
             gate_eligible: false,
+            research_eligible: false,
             primary_barrier,
             secondary_barrier,
             reason_codes: vec!["BARRIER_EVIDENCE_OUTSIDE_MODELED_SURFACE".to_owned()],
@@ -457,6 +462,10 @@ pub fn assess_forecast_compatibility(
         disposition,
         gate_mode: policy.mode,
         gate_eligible: policy.mode != CompatibilityGateMode::Shadow && calibrated,
+        research_eligible: matches!(
+            disposition,
+            CompatibilityDisposition::ShadowReject | CompatibilityDisposition::Reject
+        ),
         primary_barrier,
         secondary_barrier,
         reason_codes,
@@ -506,6 +515,7 @@ mod tests {
         assert_eq!(evidence.fit, ForecastFit::Low);
         assert_eq!(evidence.disposition, CompatibilityDisposition::ShadowReject);
         assert!(!evidence.gate_eligible);
+        assert!(evidence.research_eligible);
         assert!(
             evidence
                 .reason_codes
@@ -547,6 +557,7 @@ mod tests {
             CompatibilityDisposition::Indeterminate
         );
         assert!(!evidence.gate_eligible);
+        assert!(!evidence.research_eligible);
     }
 
     #[test]
@@ -596,6 +607,7 @@ mod tests {
             ForecastCompatibilityPolicy::shadow_v1(),
         );
         assert!(!evidence.gate_eligible);
+        assert!(!evidence.research_eligible);
         let summary = ForecastCompatibilitySummary::from_evidence(vec![evidence]);
         assert_eq!(summary.authority, "SHADOW_ONLY_CALIBRATED");
         assert!(!summary.gate_eligible);

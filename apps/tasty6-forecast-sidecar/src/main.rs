@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc, Weekday};
 use clap::Parser;
 use journal::{JournalReader, JournalRecord, JournalWriter};
 use serde::Serialize;
@@ -13,11 +13,16 @@ use tasty6_core::{
     CURRENT_SCHEMA_VERSION, DerivedOrigin, EventEnvelope, EventId, Origin, SessionId,
 };
 use tasty6_prediction::PriceSample;
+use tasty6_tastycast::intelligence::MARKET_STATE_VERSION;
 use tasty6_tastycast::{
-    AdaptiveConformalCalibrator, BarrierHazardModelArtifact, BarrierSide,
-    CROSS_MARKET_CONTEXT_VERSION, CrossMarketContext, CrossMarketFeature, ForecastScore,
-    HorizonForecast, TastyCastConfig, TastyCastError, TastyCastForecast,
-    attach_barrier_hazard_challenger, attach_barrier_surface, attach_cross_market_context,
+    AdaptiveConformalCalibrator, BarrierHazardModelArtifact, BarrierRouterArtifact, BarrierSide,
+    CROSS_MARKET_CONTEXT_VERSION, CausalFeature, CompetingRiskModelArtifact, CrossMarketContext,
+    CrossMarketFeature, FeatureConditionedHazardArtifact, ForecastScore, HorizonForecast,
+    JointPriceIvModelArtifact, MarketStateSnapshot, ShadowPathChallenger, TastyCastConfig,
+    TastyCastError, TastyCastForecast, assess_uncertainty, attach_barrier_hazard_challenger,
+    attach_barrier_router, attach_barrier_surface, attach_competing_risk_challenger,
+    attach_cross_market_context, attach_feature_conditioned_hazard,
+    attach_joint_price_iv_challenger, attach_market_state, attach_shadow_path_challenger,
     forecast_at, score_horizon,
 };
 
@@ -44,6 +49,23 @@ struct Arguments {
     /// Optional chronologically trained, shadow-only first-passage hazard challenger.
     #[arg(long)]
     barrier_hazard_model: Option<PathBuf>,
+    /// Optional V3.2 feature-conditioned hazard artifact. It is always attached as shadow-only
+    /// evidence and cannot grant pruning or execution authority.
+    #[arg(long)]
+    conditional_hazard_model: Option<PathBuf>,
+    /// Optional V3.3 target-first/stop-first/neither challenger artifact.
+    #[arg(long)]
+    competing_risk_model: Option<PathBuf>,
+    /// Optional V3.4 chronologically qualified shadow router artifact.
+    #[arg(long)]
+    barrier_router: Option<PathBuf>,
+    /// Optional V3.5 joint price/IV shadow artifact. Missing required IV features fail closed.
+    #[arg(long)]
+    joint_price_iv_model: Option<PathBuf>,
+    /// Optional bounded handoff directory written by temporal/TimesFM/Chronos shadow workers.
+    /// Each `<SYMBOL>.json` file contains challenger outputs for one exact decision boundary.
+    #[arg(long)]
+    path_challenger_dir: Option<PathBuf>,
     /// Allowlisted underlying universe. Option symbols are never inferred into this set.
     #[arg(long)]
     symbols_file: PathBuf,
@@ -93,15 +115,23 @@ struct SidecarStatus {
     calibration_version: String,
     barrier_challenger_version: Option<String>,
     barrier_challenger_authority: Option<String>,
+    conditional_hazard_version: Option<String>,
+    competing_risk_version: Option<String>,
+    barrier_router_version: Option<String>,
+    joint_price_iv_version: Option<String>,
+    path_challenger_handoff_enabled: bool,
 }
 
 struct Sidecar {
     config: TastyCastConfig,
     allowlist: BTreeSet<String>,
     active_symbols: BTreeSet<String>,
+    mover_context: BTreeMap<String, MoverContext>,
     context_symbols: BTreeSet<String>,
     primary_symbol: String,
     samples: BTreeMap<String, VecDeque<PriceSample>>,
+    iv_contracts: BTreeMap<String, OptionIvContract>,
+    iv_samples: BTreeMap<String, VecDeque<OptionIvSample>>,
     last_ticks: BTreeMap<String, i64>,
     latest: BTreeMap<String, TastyCastForecast>,
     journal: JournalWriter,
@@ -110,6 +140,11 @@ struct Sidecar {
     pending: BTreeMap<String, VecDeque<PendingHorizon>>,
     conformal: AdaptiveConformalCalibrator,
     barrier_hazard_model: Option<BarrierHazardModelArtifact>,
+    conditional_hazard_model: Option<FeatureConditionedHazardArtifact>,
+    competing_risk_model: Option<CompetingRiskModelArtifact>,
+    barrier_router: Option<BarrierRouterArtifact>,
+    joint_price_iv_model: Option<JointPriceIvModelArtifact>,
+    path_challenger_dir: Option<PathBuf>,
     session_id: Option<SessionId>,
     code_version: String,
     producer_sequence: u64,
@@ -121,6 +156,17 @@ struct Sidecar {
     last_forecast_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct MoverContext {
+    source_timestamp: DateTime<Utc>,
+    rank: f64,
+    rank_velocity: Option<f64>,
+    persistence: f64,
+    spread_quality: Option<f64>,
+    volume_ratio: Option<f64>,
+    realized_volatility_change: Option<f64>,
+}
+
 #[derive(Clone)]
 struct PendingHorizon {
     forecast_event_id: EventId,
@@ -128,6 +174,8 @@ struct PendingHorizon {
     symbol: String,
     decision_timestamp: DateTime<Utc>,
     source_price: f64,
+    source_atm_iv: Option<f64>,
+    source_iv_skew: Option<f64>,
     horizon: HorizonForecast,
     path: PendingPathState,
 }
@@ -230,8 +278,33 @@ struct ForecastOutcome {
     source_price: f64,
     outcome_price: f64,
     realized_return: f64,
+    source_atm_iv: Option<f64>,
+    outcome_atm_iv: Option<f64>,
+    realized_iv_change_points: Option<f64>,
+    realized_skew_change: Option<f64>,
     path: ForecastPathOutcome,
     score: ForecastScore,
+}
+
+#[derive(Clone, Debug)]
+struct OptionIvContract {
+    underlying: String,
+    right: String,
+    strike: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OptionIvSample {
+    timestamp: DateTime<Utc>,
+    volatility: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct IvState {
+    source_timestamp: DateTime<Utc>,
+    atm_iv: f64,
+    iv_change_60s: Option<f64>,
+    skew: Option<f64>,
 }
 
 impl PendingPathState {
@@ -391,6 +464,13 @@ impl Sidecar {
         let conformal = load_conformal_calibrator(&calibration_state_dir)?;
         let barrier_hazard_model =
             load_barrier_hazard_model(arguments.barrier_hazard_model.as_deref())?;
+        let conditional_hazard_model =
+            load_conditional_hazard_model(arguments.conditional_hazard_model.as_deref())?;
+        let competing_risk_model =
+            load_competing_risk_model(arguments.competing_risk_model.as_deref())?;
+        let barrier_router = load_barrier_router(arguments.barrier_router.as_deref())?;
+        let joint_price_iv_model =
+            load_joint_price_iv_model(arguments.joint_price_iv_model.as_deref())?;
         let primary_symbol = arguments.primary_symbol.trim().to_ascii_uppercase();
         if !allowlist.contains(&primary_symbol) {
             bail!("primary symbol is not in the allowlist")
@@ -412,9 +492,12 @@ impl Sidecar {
             config,
             allowlist,
             active_symbols: BTreeSet::from([primary_symbol.clone()]),
+            mover_context: BTreeMap::new(),
             context_symbols,
             primary_symbol,
             samples: BTreeMap::new(),
+            iv_contracts: BTreeMap::new(),
+            iv_samples: BTreeMap::new(),
             last_ticks: BTreeMap::new(),
             latest: BTreeMap::new(),
             journal: JournalWriter::open_append_only(arguments.state_dir.join("forecasts.t6j"))?,
@@ -425,6 +508,11 @@ impl Sidecar {
             pending: BTreeMap::new(),
             conformal,
             barrier_hazard_model,
+            conditional_hazard_model,
+            competing_risk_model,
+            barrier_router,
+            joint_price_iv_model,
+            path_challenger_dir: arguments.path_challenger_dir.clone(),
             session_id: None,
             code_version: executable_code_version(),
             producer_sequence: 0,
@@ -437,9 +525,30 @@ impl Sidecar {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn apply(&mut self, event: &EventEnvelope, state_dir: &Path) -> Result<()> {
         self.source_records = self.source_records.saturating_add(1);
         self.session_id.get_or_insert(event.session_id);
+        if event.event_type == "BOUNDED_OPTION_CHAIN_SELECTED" {
+            self.apply_option_chain(event);
+            return Ok(());
+        }
+        if event.event_type == "OPTION_SUBSCRIPTION_CHANGED"
+            && event.payload.get("state").and_then(Value::as_str) == Some("UNSUBSCRIBED")
+        {
+            if let Some(underlying) = event
+                .payload
+                .get("underlying_symbol")
+                .and_then(Value::as_str)
+            {
+                self.release_option_context(underlying);
+            }
+            return Ok(());
+        }
+        if event.event_type == "MARKET_GREEKS" {
+            self.apply_option_greeks(event);
+            return Ok(());
+        }
         if !matches!(event.event_type.as_str(), "MARKET_QUOTE" | "MARKET_TRADE") {
             return Ok(());
         }
@@ -512,6 +621,16 @@ impl Sidecar {
                     self.config.lookback_seconds,
                 );
                 attach_cross_market_context(&mut forecast, context)?;
+                let iv_state = self.iv_state(&forecast.symbol, forecast.source_price, decision);
+                let market_state = market_state_snapshot(
+                    &forecast,
+                    &self.samples,
+                    &self.context_symbols,
+                    decision,
+                    iv_state,
+                    self.mover_context.get(&forecast.symbol),
+                );
+                attach_market_state(&mut forecast, market_state)?;
                 self.conformal.apply(&mut forecast)?;
                 attach_barrier_surface(&mut forecast)?;
                 if let Some(model) = self.barrier_hazard_model.as_ref() {
@@ -523,12 +642,193 @@ impl Sidecar {
                         return Err(error.into());
                     }
                 }
+                if let Some(model) = self.conditional_hazard_model.as_ref()
+                    && let Err(error) = attach_feature_conditioned_hazard(&mut forecast, model)
+                    && !matches!(error, TastyCastError::InvalidConditionalHazardModel)
+                {
+                    return Err(error.into());
+                }
+                if let Some(model) = self.competing_risk_model.as_ref()
+                    && let Err(error) = attach_competing_risk_challenger(&mut forecast, model)
+                    && !matches!(error, TastyCastError::InvalidCompetingRiskModel)
+                {
+                    return Err(error.into());
+                }
+                if let Some(router) = self.barrier_router.as_ref()
+                    && let Err(error) = attach_barrier_router(&mut forecast, router)
+                    && !matches!(error, TastyCastError::InvalidBarrierRouter)
+                {
+                    return Err(error.into());
+                }
+                if let Some(model) = self.joint_price_iv_model.as_ref()
+                    && let Err(error) = attach_joint_price_iv_challenger(&mut forecast, model)
+                    && !matches!(error, TastyCastError::InvalidJointPriceIvModel)
+                {
+                    return Err(error.into());
+                }
+                if let Some(directory) = self.path_challenger_dir.as_deref() {
+                    for challenger in load_path_challengers(directory, &forecast.symbol)? {
+                        // Stale/future/wrong-horizon handoffs are ignored without affecting the
+                        // authoritative ensemble. Malformed bounded files remain hard errors.
+                        let _ = attach_shadow_path_challenger(&mut forecast, challenger);
+                    }
+                }
+                if let Some(state) = forecast.market_state.as_ref() {
+                    forecast.uncertainty_state = Some(assess_uncertainty(&forecast, state));
+                }
                 self.publish_forecast(forecast, event.event_id, state_dir)?;
             }
             Err(TastyCastError::InsufficientSamples | TastyCastError::StaleSamples) => {}
             Err(error) => return Err(error.into()),
         }
         Ok(())
+    }
+
+    fn apply_option_chain(&mut self, event: &EventEnvelope) {
+        let Some(underlying) = event
+            .payload
+            .get("underlying")
+            .and_then(Value::as_str)
+            .map(str::to_ascii_uppercase)
+        else {
+            return;
+        };
+        let Some(contracts) = event.payload.get("contracts").and_then(Value::as_array) else {
+            return;
+        };
+        let mut selected = BTreeMap::new();
+        for contract in contracts {
+            let Some(symbol) = contract.get("streamer-symbol").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(right) = contract.get("option-type").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(strike) = contract
+                .get("strike-price")
+                .and_then(Value::as_str)
+                .and_then(|value| value.parse::<f64>().ok())
+            else {
+                continue;
+            };
+            if matches!(right, "C" | "P") && strike.is_finite() && strike > 0.0 {
+                selected.insert(
+                    symbol.to_owned(),
+                    OptionIvContract {
+                        underlying: underlying.clone(),
+                        right: right.to_owned(),
+                        strike,
+                    },
+                );
+            }
+        }
+        self.iv_contracts.retain(|symbol, contract| {
+            contract.underlying != underlying || selected.contains_key(symbol)
+        });
+        self.iv_contracts.extend(selected);
+        self.iv_samples
+            .retain(|symbol, _| self.iv_contracts.contains_key(symbol));
+    }
+
+    fn release_option_context(&mut self, underlying: &str) {
+        let underlying = underlying.to_ascii_uppercase();
+        self.iv_contracts
+            .retain(|_, contract| contract.underlying != underlying);
+        self.iv_samples
+            .retain(|symbol, _| self.iv_contracts.contains_key(symbol));
+    }
+
+    fn apply_option_greeks(&mut self, event: &EventEnvelope) {
+        let Some(symbol) = event.payload.get("symbol").and_then(Value::as_str) else {
+            return;
+        };
+        if !self.iv_contracts.contains_key(symbol) {
+            return;
+        }
+        let Some(volatility) = event
+            .payload
+            .get("fields")
+            .and_then(|fields| value_number(fields, "volatility"))
+            .filter(|value| value.is_finite() && *value > 0.0 && *value <= 10.0)
+        else {
+            return;
+        };
+        let samples = self.iv_samples.entry(symbol.to_owned()).or_default();
+        samples.push_back(OptionIvSample {
+            timestamp: event.decision_timestamp,
+            volatility,
+        });
+        while samples.len() > MAX_SAMPLES_PER_SYMBOL {
+            samples.pop_front();
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn iv_state(&self, underlying: &str, spot: f64, decision: DateTime<Utc>) -> Option<IvState> {
+        let mut nearest = BTreeMap::<String, (&str, f64)>::new();
+        for (symbol, contract) in &self.iv_contracts {
+            if contract.underlying != underlying {
+                continue;
+            }
+            let distance = (contract.strike - spot).abs();
+            let replace = nearest
+                .get(&contract.right)
+                .is_none_or(|(_, prior_distance)| distance < *prior_distance);
+            if replace {
+                nearest.insert(contract.right.clone(), (symbol, distance));
+            }
+        }
+        let selected = nearest
+            .values()
+            .filter_map(|(symbol, _)| {
+                let samples = self.iv_samples.get(*symbol)?;
+                let current = samples
+                    .iter()
+                    .rev()
+                    .find(|sample| sample.timestamp <= decision)?;
+                let prior_cutoff = decision - chrono::Duration::seconds(60);
+                let prior = samples
+                    .iter()
+                    .rev()
+                    .find(|sample| sample.timestamp <= prior_cutoff)
+                    .map(|sample| sample.volatility);
+                let right = self.iv_contracts.get(*symbol)?.right.clone();
+                Some((right, *current, prior))
+            })
+            .collect::<Vec<_>>();
+        if selected.is_empty() {
+            return None;
+        }
+        let atm_iv = selected
+            .iter()
+            .map(|(_, sample, _)| sample.volatility)
+            .sum::<f64>()
+            / selected.len() as f64;
+        let prior_values = selected
+            .iter()
+            .filter_map(|(_, _, prior)| *prior)
+            .collect::<Vec<_>>();
+        let iv_change_60s = (!prior_values.is_empty()).then(|| {
+            let prior = prior_values.iter().sum::<f64>() / prior_values.len() as f64;
+            (atm_iv - prior) * 100.0
+        });
+        let call = selected
+            .iter()
+            .find(|(right, _, _)| right == "C")
+            .map(|(_, sample, _)| sample.volatility);
+        let put = selected
+            .iter()
+            .find(|(right, _, _)| right == "P")
+            .map(|(_, sample, _)| sample.volatility);
+        Some(IvState {
+            source_timestamp: selected
+                .iter()
+                .map(|(_, sample, _)| sample.timestamp)
+                .min()?,
+            atm_iv,
+            iv_change_60s,
+            skew: put.zip(call).map(|(put, call)| (put - call) * 100.0),
+        })
     }
 
     fn publish_forecast(
@@ -576,6 +876,14 @@ impl Sidecar {
                 symbol: forecast.symbol.clone(),
                 decision_timestamp: forecast.decision_timestamp,
                 source_price: forecast.source_price,
+                source_atm_iv: forecast
+                    .market_state
+                    .as_ref()
+                    .and_then(|state| state.value("volatility.atm_iv")),
+                source_iv_skew: forecast
+                    .market_state
+                    .as_ref()
+                    .and_then(|state| state.value("volatility.skew")),
                 horizon: horizon.clone(),
                 path: PendingPathState::new(
                     forecast.source_price,
@@ -595,6 +903,7 @@ impl Sidecar {
         outcome_timestamp: DateTime<Utc>,
         outcome_price: f64,
     ) -> Result<()> {
+        let outcome_iv = self.iv_state(symbol, outcome_price, outcome_timestamp);
         let mut due = Vec::new();
         if let Some(pending) = self.pending.get_mut(symbol) {
             let mut future = VecDeque::with_capacity(pending.len());
@@ -623,6 +932,16 @@ impl Sidecar {
                 source_price: item.source_price,
                 outcome_price,
                 realized_return,
+                source_atm_iv: item.source_atm_iv,
+                outcome_atm_iv: outcome_iv.map(|state| state.atm_iv),
+                realized_iv_change_points: item
+                    .source_atm_iv
+                    .zip(outcome_iv.map(|state| state.atm_iv))
+                    .map(|(source, outcome)| (outcome - source) * 100.0),
+                realized_skew_change: item
+                    .source_iv_skew
+                    .zip(outcome_iv.and_then(|state| state.skew))
+                    .map(|(source, outcome)| outcome - source),
                 path: item.path.finish(outcome_price),
                 score: score_horizon(&item.horizon, realized_return),
             };
@@ -693,6 +1012,23 @@ impl Sidecar {
                 .barrier_hazard_model
                 .as_ref()
                 .map(|model| model.authority.clone()),
+            conditional_hazard_version: self
+                .conditional_hazard_model
+                .as_ref()
+                .map(|model| model.model_version.clone()),
+            competing_risk_version: self
+                .competing_risk_model
+                .as_ref()
+                .map(|model| model.model_version.clone()),
+            barrier_router_version: self
+                .barrier_router
+                .as_ref()
+                .map(|model| model.router_version.clone()),
+            joint_price_iv_version: self
+                .joint_price_iv_model
+                .as_ref()
+                .map(|model| model.model_version.clone()),
+            path_challenger_handoff_enabled: self.path_challenger_dir.is_some(),
         }
     }
 
@@ -704,6 +1040,11 @@ impl Sidecar {
             return Ok(());
         };
         let value: Value = serde_json::from_slice(&bytes)?;
+        let generated_at = value
+            .get("generatedAt")
+            .and_then(Value::as_str)
+            .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+            .map(|timestamp| timestamp.with_timezone(&Utc));
         let mut active = value
             .get("symbols")
             .and_then(Value::as_array)
@@ -714,7 +1055,46 @@ impl Sidecar {
             .filter(|symbol| self.allowlist.contains(symbol))
             .collect::<BTreeSet<_>>();
         active.insert(self.primary_symbol.clone());
+        let mut mover_context = BTreeMap::new();
+        if let Some(source_timestamp) = generated_at {
+            for mover in value
+                .get("movers")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let Some(symbol) = mover
+                    .get("symbol")
+                    .and_then(Value::as_str)
+                    .map(str::to_ascii_uppercase)
+                    .filter(|symbol| self.allowlist.contains(symbol))
+                else {
+                    continue;
+                };
+                let Some(rank) = mover.get("rank").and_then(Value::as_f64) else {
+                    continue;
+                };
+                mover_context.insert(
+                    symbol,
+                    MoverContext {
+                        source_timestamp,
+                        rank,
+                        rank_velocity: mover.get("rankVelocity").and_then(Value::as_f64),
+                        persistence: mover
+                            .get("rankPersistence")
+                            .and_then(Value::as_f64)
+                            .unwrap_or_default(),
+                        spread_quality: mover.get("spreadQuality").and_then(Value::as_f64),
+                        volume_ratio: mover.get("volumeRatio").and_then(Value::as_f64),
+                        realized_volatility_change: mover
+                            .get("realizedVolatilityChange")
+                            .and_then(Value::as_f64),
+                    },
+                );
+            }
+        }
         self.active_symbols = active;
+        self.mover_context = mover_context;
         Ok(())
     }
 }
@@ -825,6 +1205,81 @@ fn load_barrier_hazard_model(path: Option<&Path>) -> Result<Option<BarrierHazard
     Ok(Some(model))
 }
 
+fn load_conditional_hazard_model(
+    path: Option<&Path>,
+) -> Result<Option<FeatureConditionedHazardArtifact>> {
+    let Some(path) = path.filter(|path| path.is_file()) else {
+        return Ok(None);
+    };
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
+        bail!("conditional hazard model is not a bounded regular file")
+    }
+    let model = serde_json::from_slice(&fs::read(path)?)
+        .with_context(|| format!("invalid conditional hazard model {}", path.display()))?;
+    Ok(Some(model))
+}
+
+fn load_competing_risk_model(path: Option<&Path>) -> Result<Option<CompetingRiskModelArtifact>> {
+    let Some(path) = path.filter(|path| path.is_file()) else {
+        return Ok(None);
+    };
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
+        bail!("competing-risk model is not a bounded regular file")
+    }
+    let model = serde_json::from_slice(&fs::read(path)?)
+        .with_context(|| format!("invalid competing-risk model {}", path.display()))?;
+    Ok(Some(model))
+}
+
+fn load_barrier_router(path: Option<&Path>) -> Result<Option<BarrierRouterArtifact>> {
+    let Some(path) = path.filter(|path| path.is_file()) else {
+        return Ok(None);
+    };
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
+        bail!("barrier router is not a bounded regular file")
+    }
+    let model = serde_json::from_slice(&fs::read(path)?)
+        .with_context(|| format!("invalid barrier router {}", path.display()))?;
+    Ok(Some(model))
+}
+
+fn load_joint_price_iv_model(path: Option<&Path>) -> Result<Option<JointPriceIvModelArtifact>> {
+    let Some(path) = path.filter(|path| path.is_file()) else {
+        return Ok(None);
+    };
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
+        bail!("joint price/IV model is not a bounded regular file")
+    }
+    let model = serde_json::from_slice(&fs::read(path)?)
+        .with_context(|| format!("invalid joint price/IV model {}", path.display()))?;
+    Ok(Some(model))
+}
+
+fn load_path_challengers(directory: &Path, symbol: &str) -> Result<Vec<ShadowPathChallenger>> {
+    if !symbol
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Ok(Vec::new());
+    }
+    let path = directory.join(format!("{symbol}.json"));
+    let Ok(metadata) = fs::metadata(&path) else {
+        return Ok(Vec::new());
+    };
+    if !metadata.is_file() || metadata.len() > 4 * 1024 * 1024 {
+        bail!("path challenger handoff is not a bounded regular file")
+    }
+    let value: Value = serde_json::from_slice(&fs::read(&path)?)
+        .with_context(|| format!("invalid path challenger handoff {}", path.display()))?;
+    let challengers = value.get("challengers").cloned().unwrap_or(value);
+    serde_json::from_value(challengers)
+        .with_context(|| format!("invalid path challenger records {}", path.display()))
+}
+
 fn validate_arguments(arguments: &Arguments) -> Result<()> {
     if !arguments.normalized_journal.is_file()
         || !arguments.symbols_file.is_file()
@@ -907,6 +1362,220 @@ fn cross_market_context(
     }
 }
 
+#[allow(clippy::too_many_lines)]
+fn market_state_snapshot(
+    forecast: &TastyCastForecast,
+    samples: &BTreeMap<String, VecDeque<PriceSample>>,
+    context_symbols: &BTreeSet<String>,
+    decision_timestamp: DateTime<Utc>,
+    iv_state: Option<IvState>,
+    mover_context: Option<&MoverContext>,
+) -> MarketStateSnapshot {
+    let mut features = Vec::new();
+    let symbol_samples = samples
+        .get(&forecast.symbol)
+        .into_iter()
+        .flatten()
+        .filter(|sample| sample.timestamp <= decision_timestamp)
+        .collect::<Vec<_>>();
+    let symbol_timestamp = symbol_samples
+        .last()
+        .map_or(decision_timestamp, |sample| sample.timestamp);
+    let mut push = |name: &str, value: Option<f64>, source_timestamp: DateTime<Utc>| {
+        features.push(CausalFeature {
+            name: name.to_owned(),
+            value,
+            source_timestamp,
+            source_age_ms: u64::try_from(
+                decision_timestamp
+                    .signed_duration_since(source_timestamp)
+                    .num_milliseconds()
+                    .max(0),
+            )
+            .unwrap_or(u64::MAX),
+        });
+    };
+    let return_30 = trailing_return(&symbol_samples, decision_timestamp, 30);
+    let return_60 = trailing_return(&symbol_samples, decision_timestamp, 60);
+    let return_300 = trailing_return(&symbol_samples, decision_timestamp, 300);
+    let prior_return_30 = trailing_window_return(&symbol_samples, decision_timestamp, 60, 30);
+    push("symbol.return_30s", return_30, symbol_timestamp);
+    push("symbol.return_60s", return_60, symbol_timestamp);
+    push("symbol.return_300s", return_300, symbol_timestamp);
+    push(
+        "symbol.velocity_60s",
+        return_60.map(|value| value / 60.0),
+        symbol_timestamp,
+    );
+    push(
+        "symbol.acceleration_30s",
+        return_30
+            .zip(prior_return_30)
+            .map(|(recent, prior)| recent - prior),
+        symbol_timestamp,
+    );
+    push(
+        "symbol.realized_volatility_60s",
+        trailing_realized_volatility(&symbol_samples, decision_timestamp, 60),
+        symbol_timestamp,
+    );
+    push(
+        "forecast.regime_confidence",
+        Some(forecast.regime_confidence),
+        decision_timestamp,
+    );
+    push(
+        "forecast.direction_agreement",
+        forecast
+            .horizon(300)
+            .or_else(|| forecast.horizons.first())
+            .map(|horizon| horizon.direction_agreement),
+        decision_timestamp,
+    );
+    push(
+        "session.minutes_since_regular_open",
+        session_minutes_since_regular_open(decision_timestamp),
+        decision_timestamp,
+    );
+    // The current normalized underlying stream does not carry these values. Preserve explicit
+    // missingness rather than manufacturing zeros.
+    for name in [
+        "symbol.volume_acceleration",
+        "symbol.vwap_distance",
+        "symbol.session_range_location",
+        "volatility.vix_return_60s",
+    ] {
+        push(name, None, decision_timestamp);
+    }
+    let mover_timestamp = mover_context.map_or(decision_timestamp, |state| state.source_timestamp);
+    push(
+        "symbol.relative_volume",
+        mover_context.and_then(|state| state.volume_ratio),
+        mover_timestamp,
+    );
+    push(
+        "symbol.realized_volatility_change",
+        mover_context.and_then(|state| state.realized_volatility_change),
+        mover_timestamp,
+    );
+    push(
+        "mover.rank",
+        mover_context.map(|state| state.rank),
+        mover_timestamp,
+    );
+    push(
+        "mover.rank_velocity",
+        mover_context.and_then(|state| state.rank_velocity),
+        mover_timestamp,
+    );
+    push(
+        "mover.persistence",
+        mover_context.map(|state| state.persistence),
+        mover_timestamp,
+    );
+    push(
+        "mover.spread_quality",
+        mover_context.and_then(|state| state.spread_quality),
+        mover_timestamp,
+    );
+    push(
+        "volatility.atm_iv",
+        iv_state.map(|state| state.atm_iv),
+        iv_state.map_or(decision_timestamp, |state| state.source_timestamp),
+    );
+    push(
+        "volatility.iv_change_60s",
+        iv_state.and_then(|state| state.iv_change_60s),
+        iv_state.map_or(decision_timestamp, |state| state.source_timestamp),
+    );
+    push(
+        "volatility.skew",
+        iv_state.and_then(|state| state.skew),
+        iv_state.map_or(decision_timestamp, |state| state.source_timestamp),
+    );
+    for context_symbol in context_symbols {
+        let causal = samples
+            .get(context_symbol)
+            .into_iter()
+            .flatten()
+            .filter(|sample| sample.timestamp <= decision_timestamp)
+            .collect::<Vec<_>>();
+        let source_timestamp = causal
+            .last()
+            .map_or(decision_timestamp, |sample| sample.timestamp);
+        let prefix = format!("context.{}", context_symbol.to_ascii_lowercase());
+        push(
+            &format!("{prefix}.return_60s"),
+            trailing_return(&causal, decision_timestamp, 60),
+            source_timestamp,
+        );
+        push(
+            &format!("{prefix}.return_300s"),
+            trailing_return(&causal, decision_timestamp, 300),
+            source_timestamp,
+        );
+        push(
+            &format!("{prefix}.realized_volatility_60s"),
+            trailing_realized_volatility(&causal, decision_timestamp, 60),
+            source_timestamp,
+        );
+    }
+    features.sort_by(|left, right| left.name.cmp(&right.name));
+    MarketStateSnapshot {
+        version: MARKET_STATE_VERSION.to_owned(),
+        decision_timestamp,
+        features,
+    }
+}
+
+fn trailing_window_return(
+    samples: &[&PriceSample],
+    decision_timestamp: DateTime<Utc>,
+    end_seconds_ago: i64,
+    width_seconds: i64,
+) -> Option<f64> {
+    let end = decision_timestamp - chrono::Duration::seconds(end_seconds_ago - width_seconds);
+    let start = decision_timestamp - chrono::Duration::seconds(end_seconds_ago);
+    let start_price = samples
+        .iter()
+        .rev()
+        .find(|sample| sample.timestamp <= start)
+        .map(|sample| sample.price)?;
+    let end_price = samples
+        .iter()
+        .rev()
+        .find(|sample| sample.timestamp <= end)
+        .map(|sample| sample.price)?;
+    (start_price > 0.0).then_some(end_price / start_price - 1.0)
+}
+
+fn session_minutes_since_regular_open(timestamp: DateTime<Utc>) -> Option<f64> {
+    let utc_minutes = i32::try_from(timestamp.hour() * 60 + timestamp.minute()).ok()?;
+    let eastern_minutes =
+        (utc_minutes + eastern_utc_offset_hours(timestamp.date_naive()) * 60).rem_euclid(1_440);
+    Some(f64::from(eastern_minutes - 570))
+}
+
+fn eastern_utc_offset_hours(date: NaiveDate) -> i32 {
+    let second_sunday_march = nth_sunday(date.year(), 3, 2);
+    let first_sunday_november = nth_sunday(date.year(), 11, 1);
+    if date >= second_sunday_march && date < first_sunday_november {
+        -4
+    } else {
+        -5
+    }
+}
+
+fn nth_sunday(year: i32, month: u32, occurrence: u32) -> NaiveDate {
+    let first = NaiveDate::from_ymd_opt(year, month, 1).expect("valid calendar month");
+    let days_until_sunday = match first.weekday() {
+        Weekday::Sun => 0,
+        weekday => 7 - weekday.num_days_from_sunday(),
+    };
+    let day = 1 + days_until_sunday + 7 * occurrence.saturating_sub(1);
+    NaiveDate::from_ymd_opt(year, month, day).expect("valid US DST transition")
+}
+
 fn trailing_return(
     samples: &[&PriceSample],
     decision_timestamp: DateTime<Utc>,
@@ -951,25 +1620,25 @@ fn trailing_realized_volatility(
 
 fn market_price(event: &EventEnvelope) -> Option<f64> {
     let fields = event.payload.get("fields")?;
-    let number = |key: &str| {
-        fields.get(key).and_then(|value| {
-            value
-                .as_f64()
-                .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
-        })
-    };
     let price = if event.event_type == "MARKET_QUOTE" {
-        let bid = number("bidPrice");
-        let ask = number("askPrice");
+        let bid = value_number(fields, "bidPrice");
+        let ask = value_number(fields, "askPrice");
         bid.zip(ask)
             .filter(|(bid, ask)| *bid > 0.0 && ask >= bid)
             .map(|(bid, ask)| f64::midpoint(bid, ask))
             .or(ask)
             .or(bid)
     } else {
-        number("price")
+        value_number(fields, "price")
     }?;
     (price.is_finite() && price > 0.0).then_some(price)
+}
+
+fn value_number(value: &Value, key: &str) -> Option<f64> {
+    value.get(key).and_then(|item| {
+        item.as_f64()
+            .or_else(|| item.as_str().and_then(|text| text.parse().ok()))
+    })
 }
 
 fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {

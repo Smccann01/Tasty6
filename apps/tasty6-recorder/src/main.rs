@@ -60,6 +60,10 @@ struct Arguments {
     /// file is reloaded on every mover frame so position management can pin option subscriptions.
     #[arg(long)]
     position_pins_file: Option<PathBuf>,
+    /// Optional research-only roots. They may consume spare root capacity but never displace an
+    /// operating position, the primary context root, or a selected discovery mover.
+    #[arg(long)]
+    research_pins_file: Option<PathBuf>,
     /// Refuse to run unless tastytrade marks the equity as eligible for overnight trading.
     #[arg(long)]
     require_overnight_permitted: bool,
@@ -100,6 +104,7 @@ struct CaptureStreamRequest<'a> {
     market_closed: bool,
     chain_refresh_seconds: u64,
     position_pins_file: Option<&'a PathBuf>,
+    research_pins_file: Option<&'a PathBuf>,
     code_version: &'a str,
     duration: Duration,
     dynamic: bool,
@@ -146,6 +151,7 @@ async fn run(arguments: Arguments) -> Result<()> {
         arguments.dynamic_mover_options,
         arguments.chain_refresh_seconds,
         arguments.position_pins_file.as_ref(),
+        arguments.research_pins_file.as_ref(),
     );
     let config_hash = hash_config(&config)?;
     let raw_path = session_directory.join("raw.t6j");
@@ -216,6 +222,7 @@ async fn run(arguments: Arguments) -> Result<()> {
             market_closed: !market_session.state.eq_ignore_ascii_case("open"),
             chain_refresh_seconds: arguments.chain_refresh_seconds,
             position_pins_file: arguments.position_pins_file.as_ref(),
+            research_pins_file: arguments.research_pins_file.as_ref(),
             code_version: &code_version,
             duration: Duration::from_secs(arguments.duration_seconds),
             dynamic: arguments.dynamic_mover_options,
@@ -251,6 +258,7 @@ async fn execute_capture_stream(
             request.market_closed,
             request.chain_refresh_seconds,
             request.position_pins_file,
+            request.research_pins_file,
             request.code_version,
             request.duration,
         ))
@@ -283,6 +291,7 @@ async fn run_dynamic_mover_stream(
     market_closed: bool,
     chain_refresh_seconds: u64,
     position_pins_file: Option<&PathBuf>,
+    research_pins_file: Option<&PathBuf>,
     code_version: &str,
     duration: Duration,
 ) -> Result<()> {
@@ -312,6 +321,7 @@ async fn run_dynamic_mover_stream(
         i32::from(market_closed),
         chain_refresh_seconds,
         position_pins_file,
+        research_pins_file,
         code_version,
         event_receiver,
         command_sender,
@@ -354,6 +364,7 @@ async fn run_mover_option_controller(
     minimum_days_to_expiration: i32,
     chain_refresh_seconds: u64,
     position_pins_file: Option<&PathBuf>,
+    research_pins_file: Option<&PathBuf>,
     code_version: &str,
     mut events: mpsc::Receiver<tasty6_core::EventEnvelope>,
     commands: mpsc::Sender<OptionRosterCommand>,
@@ -388,15 +399,21 @@ async fn run_mover_option_controller(
             continue;
         };
         let position_pins = load_position_pins(position_pins_file)?;
+        let research_pins = load_position_pins(research_pins_file)?;
         let tracking = tracker.update(
             &first.trading_session_date,
             first.decision_timestamp,
             &observations,
             &position_pins,
         );
-        let desired = bounded_desired_option_roster(
+        let mut desired = bounded_desired_option_roster(
             &primary,
             &tracking.roster,
+            tasty6_market::MAXIMUM_OPTION_ROOTS,
+        );
+        add_spare_research_roots(
+            &mut desired,
+            &research_pins,
             tasty6_market::MAXIMUM_OPTION_ROOTS,
         );
         if desired.is_empty() {
@@ -464,6 +481,21 @@ fn bounded_desired_option_roster(
         offset += 1;
     }
     selected
+}
+
+/// Research subscriptions are opportunistic only. This function never removes an operating root;
+/// a full operating roster therefore admits no research-only root.
+fn add_spare_research_roots(
+    selected: &mut BTreeSet<String>,
+    research_roots: &BTreeSet<String>,
+    maximum_roots: usize,
+) {
+    for symbol in research_roots {
+        if selected.len() >= maximum_roots {
+            break;
+        }
+        selected.insert(symbol.to_ascii_uppercase());
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -686,6 +718,7 @@ fn recorder_config(
     dynamic_mover_options: bool,
     chain_refresh_seconds: u64,
     position_pins_file: Option<&PathBuf>,
+    research_pins_file: Option<&PathBuf>,
 ) -> SystemConfig {
     let mut config = SystemConfig::baseline(OperatingMode::Research);
     config
@@ -719,6 +752,10 @@ fn recorder_config(
     config.settings.insert(
         "position_pins_source".to_owned(),
         json!(position_pins_file.map(|path| path.display().to_string())),
+    );
+    config.settings.insert(
+        "research_pins_source".to_owned(),
+        json!(research_pins_file.map(|path| path.display().to_string())),
     );
     config
 }
@@ -1280,5 +1317,20 @@ mod tests {
             .filter(|symbol| symbol.starts_with("DOWN"))
             .count();
         assert!(upside.abs_diff(downside) <= 1);
+    }
+
+    #[test]
+    fn research_roots_only_use_spare_capacity() {
+        let mut full = BTreeSet::from(["SPY".to_owned(), "AMD".to_owned()]);
+        add_spare_research_roots(&mut full, &BTreeSet::from(["NVDA".to_owned()]), 2);
+        assert_eq!(full, BTreeSet::from(["AMD".to_owned(), "SPY".to_owned()]));
+
+        let mut spare = BTreeSet::from(["SPY".to_owned()]);
+        add_spare_research_roots(
+            &mut spare,
+            &BTreeSet::from(["AMD".to_owned(), "NVDA".to_owned()]),
+            2,
+        );
+        assert_eq!(spare, BTreeSet::from(["AMD".to_owned(), "SPY".to_owned()]));
     }
 }

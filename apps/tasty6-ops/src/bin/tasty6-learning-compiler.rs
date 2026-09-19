@@ -3,20 +3,27 @@ use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use clap::Parser;
 use journal::JournalReader;
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use tasty6_tastycast::intelligence::{
+    BARRIER_ROUTER_AUTHORITY, BarrierRouterSlice, BoostedBinaryModel, BoostedRegressionModel,
+    COMPETING_RISK_AUTHORITY, CONDITIONAL_HAZARD_AUTHORITY, CONDITIONAL_HAZARD_SCHEMA_VERSION,
+    CompetingRiskBin, DecisionStump, JOINT_PRICE_IV_AUTHORITY, MARKET_STATE_VERSION,
+};
 use tasty6_tastycast::{
     AdaptiveConformalCalibrator, BARRIER_HAZARD_AUTHORITY, BARRIER_HAZARD_MODEL_SCHEMA_VERSION,
     BARRIER_HAZARD_MODEL_VERSION, BARRIER_TIME_GRID_SECONDS, BarrierHazardBin,
-    BarrierHazardInterval, BarrierHazardModelArtifact, BarrierSide, ReturnQuantiles,
+    BarrierHazardInterval, BarrierHazardModelArtifact, BarrierRouterArtifact, BarrierSide,
+    CompetingRiskModelArtifact, FeatureConditionedHazardArtifact, JointPriceIvModelArtifact,
+    ReturnQuantiles,
 };
 
-const LEARNING_SCHEMA_VERSION: u16 = 4;
+const LEARNING_SCHEMA_VERSION: u16 = 7;
 const MAX_FORECAST_EXAMPLES: i64 = 250_000;
 const MAX_FORECAST_EXAMPLES_PER_BUCKET: i64 = 5_000;
 const MAX_BARRIER_EXAMPLES: i64 = 100_000;
@@ -31,6 +38,11 @@ const MAX_DAILY_REPORTS: usize = 366;
 const CONFORMAL_VERSION: &str = "TASTYCAST_ADAPTIVE_CONFORMAL_V2";
 const MINIMUM_CONFORMAL_SAMPLES: usize = 30;
 const MAXIMUM_CONFORMAL_SAMPLES_PER_HORIZON: usize = 512;
+const HAZARD_THINNING_POLICY_VERSION: &str = "SYMBOL_SIDE_DISTANCE_60_SECOND_BUCKET_V1";
+const CONDITIONAL_HAZARD_MODEL_VERSION: &str = "TASTYCAST_FEATURE_CONDITIONED_STUMP_HAZARD_V1";
+const CONDITIONAL_HAZARD_MINIMUM_ROWS: usize = 100;
+const CONDITIONAL_HAZARD_MAXIMUM_STUMPS: usize = 32;
+const CONDITIONAL_HAZARD_LEARNING_RATE: f64 = 0.20;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -49,6 +61,38 @@ struct Arguments {
     /// Optional shared completed-SIM-trade ledger.
     #[arg(long)]
     trade_ledger_file: Option<PathBuf>,
+    /// Immutable V3.1 campaign definition. Evidence reports are refused without a valid manifest.
+    #[arg(long)]
+    strike_campaign_manifest: PathBuf,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StrikeCampaignManifest {
+    schema_version: u16,
+    campaign_id: String,
+    status: String,
+    start_date: String,
+    control: String,
+    challenger: String,
+    primary_metric: String,
+    minimum_skill: f64,
+    interim_review_days: Vec<u64>,
+    primary_review_day: u64,
+    bootstrap_replicates: u64,
+    alpha: f64,
+    touch_time_tolerance: f64,
+    segmentation: Vec<String>,
+    sampling_policy_version: String,
+    thinning_policy_version: String,
+    code_identity_policy: String,
+    configuration_identity_policy: String,
+}
+
+#[derive(Clone, Debug)]
+struct StrikeCampaignIdentity {
+    manifest: StrikeCampaignManifest,
+    sha256: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -114,6 +158,7 @@ struct StrikeModelComparison {
 fn main() -> Result<()> {
     let arguments = Arguments::parse();
     validate_date(&arguments.trading_date)?;
+    let strike_campaign = load_strike_campaign_manifest(&arguments.strike_campaign_manifest)?;
     let session_root = arguments.session_root.canonicalize().with_context(|| {
         format!(
             "session root {} is unavailable",
@@ -156,7 +201,11 @@ fn main() -> Result<()> {
     connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA incremental_vacuum;")?;
     rebuild_conformal_state(&connection, &arguments.learning_root)?;
     rebuild_barrier_hazard_model(&connection, &arguments.learning_root, &database)?;
-    let strike_evidence = strike_model_evidence_report(&connection)?;
+    rebuild_conditional_hazard_model(&connection, &arguments.learning_root, &database)?;
+    rebuild_competing_risk_model(&connection, &arguments.learning_root, &database)?;
+    rebuild_barrier_router(&connection, &arguments.learning_root, &database)?;
+    rebuild_joint_price_iv_model(&connection, &arguments.learning_root, &database)?;
+    let strike_evidence = strike_model_evidence_report(&connection, &strike_campaign)?;
     atomic_json(
         &arguments.learning_root.join("strike-model-evidence.json"),
         &strike_evidence,
@@ -224,6 +273,38 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn load_strike_campaign_manifest(path: &Path) -> Result<StrikeCampaignIdentity> {
+    validate_input(path)?;
+    let bytes = fs::read(path)?;
+    let manifest: StrikeCampaignManifest = serde_json::from_slice(&bytes)
+        .with_context(|| format!("invalid strike campaign manifest {}", path.display()))?;
+    validate_date(&manifest.start_date)?;
+    if manifest.schema_version != 1
+        || manifest.campaign_id != "TASTYCAST_V3_1_CAMPAIGN_001"
+        || manifest.status != "FROZEN"
+        || manifest.control != "TASTYCAST_BARRIER_ANALYTICAL_V1"
+        || manifest.challenger != BARRIER_HAZARD_MODEL_VERSION
+        || manifest.primary_metric != "BRIER_SKILL_SCORE"
+        || (manifest.minimum_skill - 0.03).abs() > f64::EPSILON
+        || manifest.interim_review_days != [10, 20]
+        || manifest.primary_review_day != 40
+        || manifest.bootstrap_replicates != 2_000
+        || (manifest.alpha - 0.05).abs() > f64::EPSILON
+        || (manifest.touch_time_tolerance - 0.05).abs() > f64::EPSILON
+        || manifest.sampling_policy_version != "TASTY6_COUNTERFACTUAL_STRATIFIED_HASH_V2"
+        || manifest.thinning_policy_version != HAZARD_THINNING_POLICY_VERSION
+        || manifest.code_identity_policy != "RELEASE_BINARY_SHA256_RECORDED_PER_SESSION"
+        || manifest.configuration_identity_policy != "CAMPAIGN_MANIFEST_SHA256"
+        || manifest.segmentation.is_empty()
+    {
+        bail!("strike campaign manifest does not match the frozen V3.1 campaign contract")
+    }
+    Ok(StrikeCampaignIdentity {
+        manifest,
+        sha256: hex::encode(Sha256::digest(&bytes)),
+    })
+}
+
 #[allow(clippy::too_many_lines)]
 fn initialize_schema(connection: &Connection) -> Result<()> {
     connection.execute_batch(
@@ -235,7 +316,7 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
            key TEXT PRIMARY KEY,
            value TEXT NOT NULL
          );
-         INSERT INTO metadata(key, value) VALUES('schema_version', '4')
+         INSERT INTO metadata(key, value) VALUES('schema_version', '7')
            ON CONFLICT(key) DO NOTHING;
          CREATE TABLE IF NOT EXISTS forecast_examples (
            forecast_id TEXT NOT NULL,
@@ -256,6 +337,10 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
            forecast_payload_zstd BLOB NOT NULL,
            outcome_timestamp TEXT,
            realized_return REAL,
+           source_atm_iv REAL,
+           outcome_atm_iv REAL,
+           realized_iv_change_points REAL,
+           realized_skew_change REAL,
            maximum_favorable_excursion REAL,
            maximum_adverse_excursion REAL,
            realized_path_volatility REAL,
@@ -329,6 +414,10 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
            challenger_touch_time_p50_seconds REAL,
            challenger_authority TEXT,
            challenger_model_version TEXT,
+           conditional_probability_touch REAL,
+           conditional_model_version TEXT,
+           routed_probability_touch REAL,
+           router_version TEXT,
            brier_score REAL NOT NULL,
            trading_date TEXT NOT NULL DEFAULT '',
            feature_cutoff_timestamp TEXT NOT NULL DEFAULT '',
@@ -392,6 +481,16 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
            return_on_defined_risk REAL NOT NULL,
            exit_trigger TEXT,
            maximum_loss_micros INTEGER NOT NULL,
+           campaign_id TEXT NOT NULL DEFAULT '',
+           eligible_rejected_count INTEGER NOT NULL DEFAULT 0,
+           eligible_stratum_count INTEGER NOT NULL DEFAULT 0,
+           sampled_count INTEGER NOT NULL DEFAULT 0,
+           inclusion_probability REAL,
+           sampling_policy_version TEXT NOT NULL DEFAULT '',
+           sampling_hash TEXT NOT NULL DEFAULT '',
+           structure_family TEXT NOT NULL DEFAULT '',
+           barrier_distance_bucket TEXT NOT NULL DEFAULT '',
+           objective TEXT NOT NULL DEFAULT '',
            sample_rank INTEGER NOT NULL,
            evidence_payload_zstd BLOB NOT NULL
          );
@@ -415,27 +514,67 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
         |row| row.get(0),
     )?;
     if schema == "1" {
+        add_column_if_missing(
+            connection,
+            "barrier_examples",
+            "trading_date",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        add_column_if_missing(
+            connection,
+            "barrier_examples",
+            "feature_cutoff_timestamp",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        add_column_if_missing(
+            connection,
+            "barrier_examples",
+            "censor_seconds",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        add_column_if_missing(
+            connection,
+            "barrier_examples",
+            "event_observed",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        add_column_if_missing(
+            connection,
+            "barrier_examples",
+            "modeled_touch_time_p50_seconds",
+            "REAL",
+        )?;
         connection.execute_batch(
-            "ALTER TABLE barrier_examples ADD COLUMN trading_date TEXT NOT NULL DEFAULT '';
-             ALTER TABLE barrier_examples ADD COLUMN feature_cutoff_timestamp TEXT NOT NULL DEFAULT '';
-             ALTER TABLE barrier_examples ADD COLUMN censor_seconds INTEGER NOT NULL DEFAULT 0;
-             ALTER TABLE barrier_examples ADD COLUMN event_observed INTEGER NOT NULL DEFAULT 0;
-             ALTER TABLE barrier_examples ADD COLUMN modeled_touch_time_p50_seconds REAL;
-             UPDATE barrier_examples SET censor_seconds=horizon_seconds,
+            "UPDATE barrier_examples SET censor_seconds=horizon_seconds,
                event_observed=touched WHERE censor_seconds=0;
              UPDATE metadata SET value='2' WHERE key='schema_version';",
         )?;
         "2".clone_into(&mut schema);
     }
     if schema == "2" {
-        connection.execute_batch(
-            "ALTER TABLE barrier_examples ADD COLUMN challenger_probability_touch REAL;
-             ALTER TABLE barrier_examples ADD COLUMN challenger_touch_time_p50_seconds REAL;
-             ALTER TABLE barrier_examples ADD COLUMN challenger_authority TEXT;
-             ALTER TABLE barrier_examples ADD COLUMN challenger_model_version TEXT;
-             ALTER TABLE compatibility_examples ADD COLUMN hierarchy_score REAL;
-             ALTER TABLE compatibility_examples ADD COLUMN estimated_compute_saved_micros INTEGER NOT NULL DEFAULT 0;
-             UPDATE metadata SET value='3' WHERE key='schema_version';",
+        for (column, definition) in [
+            ("challenger_probability_touch", "REAL"),
+            ("challenger_touch_time_p50_seconds", "REAL"),
+            ("challenger_authority", "TEXT"),
+            ("challenger_model_version", "TEXT"),
+        ] {
+            add_column_if_missing(connection, "barrier_examples", column, definition)?;
+        }
+        add_column_if_missing(
+            connection,
+            "compatibility_examples",
+            "hierarchy_score",
+            "REAL",
+        )?;
+        add_column_if_missing(
+            connection,
+            "compatibility_examples",
+            "estimated_compute_saved_micros",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        connection.execute(
+            "UPDATE metadata SET value='3' WHERE key='schema_version'",
+            [],
         )?;
         "3".clone_into(&mut schema);
     }
@@ -446,8 +585,82 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
         )?;
         "4".clone_into(&mut schema);
     }
+    if schema == "4" {
+        for (column, definition) in [
+            ("campaign_id", "TEXT NOT NULL DEFAULT ''"),
+            ("eligible_rejected_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("eligible_stratum_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("sampled_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("inclusion_probability", "REAL"),
+            ("sampling_policy_version", "TEXT NOT NULL DEFAULT ''"),
+            ("sampling_hash", "TEXT NOT NULL DEFAULT ''"),
+            ("structure_family", "TEXT NOT NULL DEFAULT ''"),
+            ("barrier_distance_bucket", "TEXT NOT NULL DEFAULT ''"),
+            ("objective", "TEXT NOT NULL DEFAULT ''"),
+        ] {
+            add_column_if_missing(
+                connection,
+                "counterfactual_trade_examples",
+                column,
+                definition,
+            )?;
+        }
+        connection.execute(
+            "UPDATE metadata SET value='5' WHERE key='schema_version'",
+            [],
+        )?;
+        "5".clone_into(&mut schema);
+    }
+    if schema == "5" {
+        for (column, definition) in [
+            ("conditional_probability_touch", "REAL"),
+            ("conditional_model_version", "TEXT"),
+            ("routed_probability_touch", "REAL"),
+            ("router_version", "TEXT"),
+        ] {
+            add_column_if_missing(connection, "barrier_examples", column, definition)?;
+        }
+        connection.execute(
+            "UPDATE metadata SET value='6' WHERE key='schema_version'",
+            [],
+        )?;
+        "6".clone_into(&mut schema);
+    }
+    if schema == "6" {
+        for (column, definition) in [
+            ("source_atm_iv", "REAL"),
+            ("outcome_atm_iv", "REAL"),
+            ("realized_iv_change_points", "REAL"),
+            ("realized_skew_change", "REAL"),
+        ] {
+            add_column_if_missing(connection, "forecast_examples", column, definition)?;
+        }
+        connection.execute(
+            "UPDATE metadata SET value='7' WHERE key='schema_version'",
+            [],
+        )?;
+        "7".clone_into(&mut schema);
+    }
     if schema != LEARNING_SCHEMA_VERSION.to_string() {
         bail!("learning database schema {schema} is unsupported")
+    }
+    Ok(())
+}
+
+fn add_column_if_missing(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<()> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !columns.iter().any(|existing| existing == column) {
+        connection.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+        ))?;
     }
     Ok(())
 }
@@ -492,6 +705,11 @@ fn import_forecasts(connection: &Connection, path: &Path, trading_date: &str) ->
                 "calibrationVersion": payload.get("calibrationVersion"),
                 "calibrationSnapshotId": payload.get("calibrationSnapshotId"),
                 "crossMarketContext": payload.get("crossMarketContext"),
+                "marketState": payload.get("marketState"),
+                "uncertaintyState": payload.get("uncertaintyState"),
+                "competingRisks": payload.get("competingRisks"),
+                "jointPriceIv": payload.get("jointPriceIv"),
+                "pathChallengers": payload.get("pathChallengers"),
                 "barrierSurface": payload.get("barrierSurface"),
                 "configHash": config_hash,
                 "horizon": horizon,
@@ -562,7 +780,8 @@ fn import_outcomes(connection: &Connection, path: &Path) -> Result<(u64, u64)> {
                outcome_timestamp=?,realized_return=?,maximum_favorable_excursion=?,
                maximum_adverse_excursion=?,realized_path_volatility=?,brier_score=?,
                log_loss=?,mean_quantile_loss=?,approximate_crps=?,p10_p90_covered=?,
-               p25_p75_covered=?,outcome_payload_zstd=?
+               p25_p75_covered=?,source_atm_iv=?,outcome_atm_iv=?,
+               realized_iv_change_points=?,realized_skew_change=?,outcome_payload_zstd=?
              WHERE forecast_id=? AND horizon_seconds=?",
             params![
                 required_string(payload, "outcomeTimestamp")?,
@@ -576,6 +795,10 @@ fn import_outcomes(connection: &Connection, path: &Path) -> Result<(u64, u64)> {
                 required_f64(score, "approximateCrps")?,
                 bool_i64(score, "p10P90Covered")?,
                 bool_i64(score, "p25P75Covered")?,
+                optional_f64(payload, "sourceAtmIv")?,
+                optional_f64(payload, "outcomeAtmIv")?,
+                optional_f64(payload, "realizedIvChangePoints")?,
+                optional_f64(payload, "realizedSkewChange")?,
                 zstd_json(payload)?,
                 forecast_id,
                 horizon_seconds,
@@ -689,6 +912,32 @@ fn import_barrier_outcomes(
             })
             .and_then(|value| value.get("probabilityTouch"))
             .and_then(Value::as_f64);
+        let conditional = modeled
+            .get("conditionalChallenger")
+            .filter(|value| !value.is_null());
+        let conditional_probability_touch = conditional
+            .and_then(|value| value.get("probabilities"))
+            .and_then(Value::as_array)
+            .and_then(|probabilities| {
+                probabilities.iter().find(|candidate| {
+                    candidate.get("horizonSeconds").and_then(Value::as_i64) == Some(horizon_seconds)
+                })
+            })
+            .and_then(|value| value.get("probabilityTouch"))
+            .and_then(Value::as_f64);
+        let routed = modeled
+            .get("routedChallenger")
+            .filter(|value| !value.is_null());
+        let routed_probability_touch = routed
+            .and_then(|value| value.get("probabilities"))
+            .and_then(Value::as_array)
+            .and_then(|probabilities| {
+                probabilities.iter().find(|candidate| {
+                    candidate.get("horizonSeconds").and_then(Value::as_i64) == Some(horizon_seconds)
+                })
+            })
+            .and_then(|value| value.get("probabilityTouch"))
+            .and_then(Value::as_f64);
         let touched = actual
             .get("touched")
             .and_then(Value::as_bool)
@@ -701,9 +950,11 @@ fn import_barrier_outcomes(
                probability_touch,probability_terminal_cross,touched,first_touch_seconds,
                modeled_touch_time_p50_seconds,challenger_probability_touch,
                challenger_touch_time_p50_seconds,challenger_authority,challenger_model_version,
+               conditional_probability_touch,conditional_model_version,
+               routed_probability_touch,router_version,
                brier_score,trading_date,feature_cutoff_timestamp,censor_seconds,event_observed,
                sample_rank
-             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
              ON CONFLICT(forecast_id,horizon_seconds,side,normalized_distance) DO UPDATE SET
                barrier_price=excluded.barrier_price,
                probability_touch=excluded.probability_touch,
@@ -715,6 +966,10 @@ fn import_barrier_outcomes(
                challenger_touch_time_p50_seconds=excluded.challenger_touch_time_p50_seconds,
                challenger_authority=excluded.challenger_authority,
                challenger_model_version=excluded.challenger_model_version,
+               conditional_probability_touch=excluded.conditional_probability_touch,
+               conditional_model_version=excluded.conditional_model_version,
+               routed_probability_touch=excluded.routed_probability_touch,
+               router_version=excluded.router_version,
                brier_score=excluded.brier_score,
                trading_date=excluded.trading_date,
                feature_cutoff_timestamp=excluded.feature_cutoff_timestamp,
@@ -740,6 +995,14 @@ fn import_barrier_outcomes(
                     .and_then(Value::as_str),
                 challenger
                     .and_then(|value| value.get("modelVersion"))
+                    .and_then(Value::as_str),
+                conditional_probability_touch,
+                conditional
+                    .and_then(|value| value.get("modelVersion"))
+                    .and_then(Value::as_str),
+                routed_probability_touch,
+                routed
+                    .and_then(|value| value.get("routerVersion"))
                     .and_then(Value::as_str),
                 (probability_touch - observed).powi(2),
                 trading_date,
@@ -1049,6 +1312,7 @@ fn import_compatibility_journals(
     Ok(imported)
 }
 
+#[allow(clippy::too_many_lines)]
 fn import_counterfactual_journals(connection: &Connection, session_root: &Path) -> Result<u64> {
     let runs_root = session_root.join("engine/runs");
     if !runs_root.is_dir() {
@@ -1076,16 +1340,30 @@ fn import_counterfactual_journals(connection: &Connection, session_root: &Path) 
             }
             let counterfactual_id = required_string(payload, "counterfactualId")?;
             let opened_at = required_string(payload, "openedAt")?;
+            let sampling = payload.get("sampling").unwrap_or(&Value::Null);
             connection.execute(
                 "INSERT INTO counterfactual_trade_examples(
                    counterfactual_id,compatibility_id,trading_date,symbol,structure,
                    prediction_id,candidate_id,result,pnl_micros,return_on_defined_risk,
-                   exit_trigger,maximum_loss_micros,sample_rank,evidence_payload_zstd
-                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   exit_trigger,maximum_loss_micros,campaign_id,eligible_rejected_count,
+                   eligible_stratum_count,sampled_count,inclusion_probability,
+                   sampling_policy_version,sampling_hash,structure_family,
+                   barrier_distance_bucket,objective,sample_rank,evidence_payload_zstd
+                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                  ON CONFLICT(counterfactual_id) DO UPDATE SET
                    result=excluded.result,pnl_micros=excluded.pnl_micros,
                    return_on_defined_risk=excluded.return_on_defined_risk,
                    exit_trigger=excluded.exit_trigger,
+                   campaign_id=excluded.campaign_id,
+                   eligible_rejected_count=excluded.eligible_rejected_count,
+                   eligible_stratum_count=excluded.eligible_stratum_count,
+                   sampled_count=excluded.sampled_count,
+                   inclusion_probability=excluded.inclusion_probability,
+                   sampling_policy_version=excluded.sampling_policy_version,
+                   sampling_hash=excluded.sampling_hash,
+                   structure_family=excluded.structure_family,
+                   barrier_distance_bucket=excluded.barrier_distance_bucket,
+                   objective=excluded.objective,
                    evidence_payload_zstd=excluded.evidence_payload_zstd",
                 params![
                     counterfactual_id,
@@ -1102,6 +1380,46 @@ fn import_counterfactual_journals(connection: &Connection, session_root: &Path) 
                     required_f64(payload, "returnOnRisk")?,
                     payload.get("exitTrigger").and_then(Value::as_str),
                     required_i64(payload, "maximumLossMicros")?,
+                    sampling
+                        .get("campaignId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("LEGACY_UNSTRATIFIED"),
+                    sampling
+                        .get("eligibleRejectedCount")
+                        .and_then(Value::as_u64)
+                        .and_then(|value| i64::try_from(value).ok())
+                        .unwrap_or_default(),
+                    sampling
+                        .get("eligibleStratumCount")
+                        .and_then(Value::as_u64)
+                        .and_then(|value| i64::try_from(value).ok())
+                        .unwrap_or_default(),
+                    sampling
+                        .get("sampledCount")
+                        .and_then(Value::as_u64)
+                        .and_then(|value| i64::try_from(value).ok())
+                        .unwrap_or_default(),
+                    sampling.get("inclusionProbability").and_then(Value::as_f64),
+                    sampling
+                        .get("samplingPolicyVersion")
+                        .and_then(Value::as_str)
+                        .unwrap_or("LEGACY_UNSTRATIFIED"),
+                    sampling
+                        .get("samplingHash")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    sampling
+                        .get("structureFamily")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    sampling
+                        .get("barrierDistanceBucket")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    sampling
+                        .get("objective")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
                     sample_rank(counterfactual_id),
                     zstd_json(payload)?,
                 ],
@@ -1280,22 +1598,44 @@ fn rebuild_barrier_hazard_model(
     learning_root: &Path,
     database: &Path,
 ) -> Result<()> {
-    let mut statement = connection.prepare(
-        "SELECT b.forecast_id,b.side,b.normalized_distance,
-                MAX(CASE WHEN b.censor_seconds > 0 THEN b.censor_seconds
-                         ELSE b.horizon_seconds END) AS censor_seconds,
-                MIN(b.first_touch_seconds) AS first_touch_seconds
-         FROM barrier_examples b
-         GROUP BY b.forecast_id,b.side,b.normalized_distance
-         ORDER BY b.side,b.normalized_distance,b.forecast_id",
-    )?;
+    let episode_cte = "WITH forecast_identity AS (
+           SELECT forecast_id,MIN(trading_date) AS trading_date,MIN(symbol) AS symbol,
+                  MIN(decision_timestamp) AS decision_timestamp
+           FROM forecast_examples GROUP BY forecast_id
+         ), episodes AS (
+           SELECT b.forecast_id,f.trading_date,f.symbol,f.decision_timestamp,
+                  b.side,b.normalized_distance,
+                  MAX(CASE WHEN b.censor_seconds > 0 THEN b.censor_seconds
+                           ELSE b.horizon_seconds END) AS censor_seconds,
+                  MIN(b.first_touch_seconds) AS first_touch_seconds
+           FROM barrier_examples b JOIN forecast_identity f USING(forecast_id)
+           GROUP BY b.forecast_id,b.side,b.normalized_distance
+         )";
+    let raw_episode_count = u64::try_from(connection.query_row::<i64, _, _>(
+        &format!("{episode_cte} SELECT COUNT(*) FROM episodes"),
+        [],
+        |row| row.get(0),
+    )?)?;
+    let mut statement = connection.prepare(&format!(
+        "{episode_cte}, ranked AS (
+           SELECT *,ROW_NUMBER() OVER (
+             PARTITION BY trading_date,symbol,side,normalized_distance,
+                          strftime('%Y-%m-%dT%H:%M:00',decision_timestamp)
+             ORDER BY decision_timestamp,forecast_id
+           ) AS thinning_rank
+           FROM episodes
+         )
+         SELECT side,normalized_distance,censor_seconds,first_touch_seconds
+         FROM ranked WHERE thinning_rank=1
+         ORDER BY side,normalized_distance,decision_timestamp,forecast_id"
+    ))?;
     let rows = statement.query_map([], |row| {
         Ok((
-            row.get::<_, String>(1)?,
-            row.get::<_, f64>(2)?,
+            row.get::<_, String>(0)?,
+            row.get::<_, f64>(1)?,
             HazardEpisode {
-                censor_seconds: u32::try_from(row.get::<_, i64>(3)?).unwrap_or_default(),
-                first_touch_seconds: row.get(4)?,
+                censor_seconds: u32::try_from(row.get::<_, i64>(2)?).unwrap_or_default(),
+                first_touch_seconds: row.get(3)?,
             },
         ))
     })?;
@@ -1389,11 +1729,759 @@ fn rebuild_barrier_hazard_model(
         generated_at: Utc::now(),
         training_cutoff_date,
         evidence_days,
+        raw_episode_count,
+        effective_training_episode_count: total_episodes,
+        thinning_policy_version: HAZARD_THINNING_POLICY_VERSION.to_owned(),
         episode_count: total_episodes,
         source_database_sha256: sha256_file(database)?,
         bins,
     };
     atomic_json(&artifact_path, &artifact)
+}
+
+#[derive(Clone, Debug)]
+struct ConditionalHazardTrainingRow {
+    features: BTreeMap<String, f64>,
+    label: f64,
+}
+
+#[allow(clippy::too_many_lines)]
+fn rebuild_conditional_hazard_model(
+    connection: &Connection,
+    learning_root: &Path,
+    database: &Path,
+) -> Result<()> {
+    let artifact_path = learning_root.join("conditional-hazard-shadow.json");
+    let mut statement = connection.prepare(
+        "WITH anchors AS (
+           SELECT forecast_id,MIN(horizon_seconds) AS anchor_horizon
+           FROM forecast_examples GROUP BY forecast_id
+         ), forecast_identity AS (
+           SELECT f.forecast_id,f.trading_date,f.symbol,f.decision_timestamp,
+                  f.forecast_payload_zstd
+           FROM forecast_examples f JOIN anchors a
+             ON a.forecast_id=f.forecast_id AND a.anchor_horizon=f.horizon_seconds
+         ), episodes AS (
+           SELECT b.forecast_id,f.trading_date,f.symbol,f.decision_timestamp,
+                  f.forecast_payload_zstd,b.side,b.normalized_distance,
+                  MAX(CASE WHEN b.censor_seconds > 0 THEN b.censor_seconds
+                           ELSE b.horizon_seconds END) AS censor_seconds,
+                  MIN(b.first_touch_seconds) AS first_touch_seconds
+           FROM barrier_examples b JOIN forecast_identity f USING(forecast_id)
+           GROUP BY b.forecast_id,b.side,b.normalized_distance
+         ), ranked AS (
+           SELECT *,ROW_NUMBER() OVER (
+             PARTITION BY trading_date,symbol,side,normalized_distance,
+                          strftime('%Y-%m-%dT%H:%M:00',decision_timestamp)
+             ORDER BY decision_timestamp,forecast_id
+           ) AS thinning_rank
+           FROM episodes
+         )
+         SELECT trading_date,side,normalized_distance,censor_seconds,first_touch_seconds,
+                forecast_payload_zstd
+         FROM ranked WHERE thinning_rank=1
+         ORDER BY trading_date,decision_timestamp,forecast_id,side,normalized_distance",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, f64>(2)?,
+            u32::try_from(row.get::<_, i64>(3)?).unwrap_or_default(),
+            row.get::<_, Option<f64>>(4)?,
+            row.get::<_, Vec<u8>>(5)?,
+        ))
+    })?;
+    let mut training = Vec::new();
+    let mut evidence_dates = BTreeSet::new();
+    for row in rows {
+        let (trading_date, side, distance, censor_seconds, first_touch_seconds, compressed) = row?;
+        let payload: Value =
+            serde_json::from_slice(&zstd::stream::decode_all(compressed.as_slice())?)?;
+        let Some(mut features) = market_state_feature_map(&payload) else {
+            continue;
+        };
+        evidence_dates.insert(trading_date);
+        features.insert(
+            "barrier.side".to_owned(),
+            if side == "UPSIDE" { 1.0 } else { -1.0 },
+        );
+        features.insert("barrier.normalized_distance".to_owned(), distance);
+        let mut start_seconds = 0_u32;
+        for end_seconds in BARRIER_TIME_GRID_SECONDS {
+            let event_in_interval = first_touch_seconds.is_some_and(|seconds| {
+                seconds > f64::from(start_seconds) && seconds <= f64::from(end_seconds)
+            });
+            let survived_to_start =
+                first_touch_seconds.is_none_or(|seconds| seconds > f64::from(start_seconds));
+            let interval_observed = censor_seconds >= end_seconds || event_in_interval;
+            if survived_to_start && interval_observed {
+                let mut interval_features = features.clone();
+                interval_features
+                    .insert("hazard.start_seconds".to_owned(), f64::from(start_seconds));
+                interval_features.insert("hazard.end_seconds".to_owned(), f64::from(end_seconds));
+                training.push(ConditionalHazardTrainingRow {
+                    features: interval_features,
+                    label: f64::from(event_in_interval),
+                });
+            }
+            if event_in_interval {
+                break;
+            }
+            start_seconds = end_seconds;
+        }
+    }
+    if training.len() < CONDITIONAL_HAZARD_MINIMUM_ROWS || evidence_dates.len() < 2 {
+        if artifact_path.is_file() {
+            fs::remove_file(artifact_path)?;
+        }
+        return Ok(());
+    }
+    let model = train_boosted_stumps(&training)?;
+    let training_cutoff_date = evidence_dates
+        .last()
+        .context("conditional hazard evidence has no trading date")?
+        .clone();
+    let artifact = FeatureConditionedHazardArtifact {
+        schema_version: CONDITIONAL_HAZARD_SCHEMA_VERSION,
+        status: "SHADOW".to_owned(),
+        authority: CONDITIONAL_HAZARD_AUTHORITY.to_owned(),
+        model_version: CONDITIONAL_HAZARD_MODEL_VERSION.to_owned(),
+        feature_contract_version: MARKET_STATE_VERSION.to_owned(),
+        generated_at: Utc::now(),
+        training_cutoff_date,
+        evidence_days: u64::try_from(evidence_dates.len())?,
+        training_rows: u64::try_from(training.len())?,
+        source_database_sha256: sha256_file(database)?,
+        model,
+    };
+    atomic_json(&artifact_path, &artifact)
+}
+
+fn market_state_feature_map(payload: &Value) -> Option<BTreeMap<String, f64>> {
+    let state = payload.get("marketState")?;
+    if state.get("version").and_then(Value::as_str) != Some(MARKET_STATE_VERSION) {
+        return None;
+    }
+    let mut features = BTreeMap::new();
+    for feature in state.get("features")?.as_array()? {
+        let name = feature.get("name")?.as_str()?;
+        if let Some(value) = feature.get("value").and_then(Value::as_f64) {
+            features.insert(name.to_owned(), value);
+        }
+    }
+    (!features.is_empty()).then_some(features)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn train_boosted_stumps(rows: &[ConditionalHazardTrainingRow]) -> Result<BoostedBinaryModel> {
+    let positives = rows.iter().map(|row| row.label).sum::<f64>();
+    let prevalence = ((positives + 0.5) / (rows.len() as f64 + 1.0)).clamp(1e-6, 1.0 - 1e-6);
+    let base_logit = (prevalence / (1.0 - prevalence)).ln();
+    let mut logits = vec![base_logit; rows.len()];
+    let feature_names = rows
+        .iter()
+        .flat_map(|row| row.features.keys().cloned())
+        .collect::<BTreeSet<_>>();
+    let mut stumps = Vec::new();
+    for _ in 0..CONDITIONAL_HAZARD_MAXIMUM_STUMPS {
+        let residuals = rows
+            .iter()
+            .zip(&logits)
+            .map(|(row, logit)| row.label - logistic(*logit))
+            .collect::<Vec<_>>();
+        let mut best: Option<(f64, DecisionStump)> = None;
+        for feature_name in &feature_names {
+            let mut observed = rows
+                .iter()
+                .filter_map(|row| row.features.get(feature_name).copied())
+                .collect::<Vec<_>>();
+            if observed.len() < 2 {
+                continue;
+            }
+            observed.sort_by(f64::total_cmp);
+            let threshold = observed[observed.len() / 2];
+            let mut left = Vec::new();
+            let mut right = Vec::new();
+            let mut missing = Vec::new();
+            for (row, residual) in rows.iter().zip(&residuals) {
+                match row.features.get(feature_name) {
+                    Some(value) if *value <= threshold => left.push(*residual),
+                    Some(_) => right.push(*residual),
+                    None => missing.push(*residual),
+                }
+            }
+            if left.is_empty() || right.is_empty() {
+                continue;
+            }
+            let left_value = bounded_mean(&left);
+            let right_value = bounded_mean(&right);
+            let missing_value = bounded_mean(&missing);
+            let error = rows
+                .iter()
+                .zip(&residuals)
+                .map(|(row, residual)| {
+                    let predicted = row
+                        .features
+                        .get(feature_name)
+                        .map_or(missing_value, |value| {
+                            if *value <= threshold {
+                                left_value
+                            } else {
+                                right_value
+                            }
+                        });
+                    (residual - predicted).powi(2)
+                })
+                .sum::<f64>();
+            let stump = DecisionStump {
+                feature_name: feature_name.clone(),
+                threshold,
+                left_value,
+                right_value,
+                missing_value,
+            };
+            if best
+                .as_ref()
+                .is_none_or(|(best_error, _)| error < *best_error)
+            {
+                best = Some((error, stump));
+            }
+        }
+        let Some((_, stump)) = best else {
+            break;
+        };
+        for (row, logit) in rows.iter().zip(&mut logits) {
+            let contribution =
+                row.features
+                    .get(&stump.feature_name)
+                    .map_or(stump.missing_value, |value| {
+                        if *value <= stump.threshold {
+                            stump.left_value
+                        } else {
+                            stump.right_value
+                        }
+                    });
+            *logit += CONDITIONAL_HAZARD_LEARNING_RATE * contribution;
+        }
+        stumps.push(stump);
+    }
+    if stumps.is_empty() {
+        bail!("conditional hazard training produced no usable decision stumps")
+    }
+    Ok(BoostedBinaryModel {
+        base_logit,
+        learning_rate: CONDITIONAL_HAZARD_LEARNING_RATE,
+        stumps,
+    })
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn bounded_mean(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        0.0
+    } else {
+        (values.iter().sum::<f64>() / values.len() as f64).clamp(-2.0, 2.0)
+    }
+}
+
+fn logistic(value: f64) -> f64 {
+    if value >= 0.0 {
+        1.0 / (1.0 + (-value).exp())
+    } else {
+        let exponential = value.exp();
+        exponential / (1.0 + exponential)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CompetingRiskCounts {
+    episodes: u64,
+    target_first: u64,
+    stop_first: u64,
+    neither: u64,
+}
+
+#[allow(clippy::too_many_lines)]
+fn rebuild_competing_risk_model(
+    connection: &Connection,
+    learning_root: &Path,
+    database: &Path,
+) -> Result<()> {
+    let artifact_path = learning_root.join("competing-risk-shadow.json");
+    let mut statement = connection.prepare(
+        "SELECT f.trading_date,f.regime,u.horizon_seconds,u.normalized_distance,
+                u.first_touch_seconds,d.first_touch_seconds
+         FROM barrier_examples u
+         JOIN barrier_examples d
+           ON d.forecast_id=u.forecast_id
+          AND d.horizon_seconds=u.horizon_seconds
+          AND d.normalized_distance=u.normalized_distance
+          AND d.side='DOWNSIDE'
+         JOIN forecast_examples f
+           ON f.forecast_id=u.forecast_id AND f.horizon_seconds=u.horizon_seconds
+         WHERE u.side='UPSIDE'
+         ORDER BY f.trading_date,u.forecast_id,u.horizon_seconds,u.normalized_distance",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            u32::try_from(row.get::<_, i64>(2)?).unwrap_or_default(),
+            row.get::<_, f64>(3)?,
+            row.get::<_, Option<f64>>(4)?,
+            row.get::<_, Option<f64>>(5)?,
+        ))
+    })?;
+    let mut evidence_dates = BTreeSet::new();
+    let mut grouped = BTreeMap::<(String, String, String, u32), CompetingRiskCounts>::new();
+    for row in rows {
+        let (date, regime, horizon, distance, upside_touch, downside_touch) = row?;
+        // The one-second observation stream cannot order equal-time touches. Exclude these
+        // interval-ambiguous episodes rather than assigning a fabricated winner.
+        if upside_touch
+            .zip(downside_touch)
+            .is_some_and(|(up, down)| (up - down).abs() <= f64::EPSILON)
+        {
+            continue;
+        }
+        evidence_dates.insert(date);
+        let distance_key = format!("{distance:.6}");
+        for (target_side, target_touch, stop_touch) in [
+            ("UPSIDE", upside_touch, downside_touch),
+            ("DOWNSIDE", downside_touch, upside_touch),
+        ] {
+            let counts = grouped
+                .entry((
+                    regime.clone(),
+                    target_side.to_owned(),
+                    distance_key.clone(),
+                    horizon,
+                ))
+                .or_default();
+            counts.episodes = counts.episodes.saturating_add(1);
+            match (target_touch, stop_touch) {
+                (Some(target), Some(stop)) if target < stop => {
+                    counts.target_first = counts.target_first.saturating_add(1);
+                }
+                (Some(_) | None, Some(_)) => {
+                    counts.stop_first = counts.stop_first.saturating_add(1);
+                }
+                (Some(_), None) => {
+                    counts.target_first = counts.target_first.saturating_add(1);
+                }
+                (None, None) => counts.neither = counts.neither.saturating_add(1),
+            }
+        }
+    }
+    if grouped.is_empty() || evidence_dates.len() < 2 {
+        if artifact_path.is_file() {
+            fs::remove_file(artifact_path)?;
+        }
+        return Ok(());
+    }
+    let bins = grouped
+        .into_iter()
+        .map(
+            |((regime, target_side, distance, horizon_seconds), counts)| -> Result<_> {
+                Ok(CompetingRiskBin {
+                    regime: parse_market_regime(&regime)?,
+                    target_side: if target_side == "UPSIDE" {
+                        BarrierSide::Upside
+                    } else {
+                        BarrierSide::Downside
+                    },
+                    normalized_distance: distance.parse()?,
+                    horizon_seconds,
+                    episode_count: counts.episodes,
+                    target_first: counts.target_first,
+                    stop_first: counts.stop_first,
+                    neither: counts.neither,
+                })
+            },
+        )
+        .collect::<Result<Vec<_>>>()?;
+    let artifact = CompetingRiskModelArtifact {
+        schema_version: 1,
+        status: "SHADOW".to_owned(),
+        authority: COMPETING_RISK_AUTHORITY.to_owned(),
+        model_version: "TASTYCAST_COMPETING_RISK_EMPIRICAL_V1".to_owned(),
+        generated_at: Utc::now(),
+        training_cutoff_date: evidence_dates
+            .last()
+            .context("competing-risk evidence has no trading date")?
+            .clone(),
+        evidence_days: u64::try_from(evidence_dates.len())?,
+        source_database_sha256: sha256_file(database)?,
+        bins,
+    };
+    atomic_json(&artifact_path, &artifact)
+}
+
+fn parse_market_regime(value: &str) -> Result<tasty6_tastycast::MarketRegime> {
+    match value {
+        "TREND_UP" => Ok(tasty6_tastycast::MarketRegime::TrendUp),
+        "TREND_DOWN" => Ok(tasty6_tastycast::MarketRegime::TrendDown),
+        "MEAN_REVERTING" => Ok(tasty6_tastycast::MarketRegime::MeanReverting),
+        "HIGH_VOLATILITY" => Ok(tasty6_tastycast::MarketRegime::HighVolatility),
+        "LOW_VOLATILITY" => Ok(tasty6_tastycast::MarketRegime::LowVolatility),
+        "EVENT_SHOCK" => Ok(tasty6_tastycast::MarketRegime::EventShock),
+        "CHOP" => Ok(tasty6_tastycast::MarketRegime::Chop),
+        _ => bail!("unknown market regime {value}"),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RouterSkillAccumulator {
+    count: u64,
+    analytical_brier: f64,
+    empirical_brier: f64,
+    conditional_brier: f64,
+}
+
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn rebuild_barrier_router(
+    connection: &Connection,
+    learning_root: &Path,
+    database: &Path,
+) -> Result<()> {
+    const MINIMUM_SLICE_SAMPLES: u64 = 50;
+    const MINIMUM_EVIDENCE_DAYS: usize = 5;
+    let artifact_path = learning_root.join("barrier-router-shadow.json");
+    let mut statement = connection.prepare(
+        "SELECT b.trading_date,f.regime,b.side,b.normalized_distance,b.horizon_seconds,
+                b.probability_touch,b.challenger_probability_touch,
+                b.conditional_probability_touch,b.touched
+         FROM barrier_examples b JOIN forecast_examples f
+           ON f.forecast_id=b.forecast_id AND f.horizon_seconds=b.horizon_seconds
+         WHERE b.challenger_probability_touch IS NOT NULL
+           AND b.conditional_probability_touch IS NOT NULL
+         ORDER BY b.trading_date,b.forecast_id,b.horizon_seconds,b.side,b.normalized_distance",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, f64>(3)?,
+            u32::try_from(row.get::<_, i64>(4)?).unwrap_or_default(),
+            row.get::<_, f64>(5)?,
+            row.get::<_, f64>(6)?,
+            row.get::<_, f64>(7)?,
+            row.get::<_, bool>(8)?,
+        ))
+    })?;
+    let mut dates = BTreeSet::new();
+    let mut grouped = BTreeMap::<(String, String, String, u32), RouterSkillAccumulator>::new();
+    for row in rows {
+        let (date, regime, side, distance, horizon, analytical, empirical, conditional, touched) =
+            row?;
+        dates.insert(date);
+        let actual = f64::from(touched);
+        let skill = grouped
+            .entry((regime, side, format!("{distance:.6}"), horizon))
+            .or_default();
+        skill.count = skill.count.saturating_add(1);
+        skill.analytical_brier += (analytical - actual).powi(2);
+        skill.empirical_brier += (empirical - actual).powi(2);
+        skill.conditional_brier += (conditional - actual).powi(2);
+    }
+    if dates.len() < MINIMUM_EVIDENCE_DAYS {
+        if artifact_path.is_file() {
+            fs::remove_file(artifact_path)?;
+        }
+        return Ok(());
+    }
+    let slices = grouped
+        .into_iter()
+        .filter(|(_, skill)| skill.count >= MINIMUM_SLICE_SAMPLES)
+        .map(
+            |((regime, side, distance, horizon_seconds), skill)| -> Result<_> {
+                let count = skill.count as f64;
+                let scores = [
+                    ("ANALYTICAL", skill.analytical_brier / count),
+                    ("EMPIRICAL_HAZARD", skill.empirical_brier / count),
+                    ("CONDITIONAL_HAZARD", skill.conditional_brier / count),
+                ];
+                // Inverse-Brier weights are deliberately regularized with a 25% analytical floor.
+                // This is a research router; a separate qualification artifact is still required
+                // before any routing result can affect compatibility or pruning.
+                let mut weights = scores
+                    .iter()
+                    .map(|(name, score)| ((*name).to_owned(), 1.0 / score.max(1e-6)))
+                    .collect::<BTreeMap<_, _>>();
+                let raw_total = weights.values().sum::<f64>();
+                for value in weights.values_mut() {
+                    *value = *value / raw_total * 0.75;
+                }
+                let analytical = weights.get("ANALYTICAL").copied().unwrap_or_default();
+                weights.insert("ANALYTICAL".to_owned(), analytical + 0.25);
+                Ok(BarrierRouterSlice {
+                    regime: parse_market_regime(&regime)?,
+                    side: if side == "UPSIDE" {
+                        BarrierSide::Upside
+                    } else {
+                        BarrierSide::Downside
+                    },
+                    normalized_distance: distance.parse()?,
+                    horizon_seconds,
+                    sample_count: skill.count,
+                    component_weights: weights,
+                })
+            },
+        )
+        .collect::<Result<Vec<_>>>()?;
+    if slices.is_empty() {
+        if artifact_path.is_file() {
+            fs::remove_file(artifact_path)?;
+        }
+        return Ok(());
+    }
+    let artifact = BarrierRouterArtifact {
+        schema_version: 1,
+        status: "SHADOW".to_owned(),
+        authority: BARRIER_ROUTER_AUTHORITY.to_owned(),
+        router_version: "TASTYCAST_HIERARCHICAL_BARRIER_ROUTER_V1".to_owned(),
+        generated_at: Utc::now(),
+        training_cutoff_date: dates
+            .last()
+            .context("barrier router has no evidence date")?
+            .clone(),
+        evidence_days: u64::try_from(dates.len())?,
+        source_database_sha256: sha256_file(database)?,
+        slices,
+    };
+    atomic_json(&artifact_path, &artifact)
+}
+
+#[derive(Clone, Debug)]
+struct RegressionTrainingRow {
+    features: BTreeMap<String, f64>,
+    label: f64,
+}
+
+fn rebuild_joint_price_iv_model(
+    connection: &Connection,
+    learning_root: &Path,
+    database: &Path,
+) -> Result<()> {
+    const MINIMUM_ROWS: usize = 100;
+    const MINIMUM_DAYS: usize = 5;
+    let artifact_path = learning_root.join("joint-price-iv-shadow.json");
+    let mut statement = connection.prepare(
+        "SELECT trading_date,horizon_seconds,expected_return,realized_return,
+                realized_iv_change_points,realized_skew_change,forecast_payload_zstd
+         FROM forecast_examples
+         WHERE realized_iv_change_points IS NOT NULL AND realized_skew_change IS NOT NULL
+         ORDER BY trading_date,decision_timestamp,forecast_id,horizon_seconds",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            u32::try_from(row.get::<_, i64>(1)?).unwrap_or_default(),
+            row.get::<_, f64>(2)?,
+            row.get::<_, f64>(3)?,
+            row.get::<_, f64>(4)?,
+            row.get::<_, f64>(5)?,
+            row.get::<_, Vec<u8>>(6)?,
+        ))
+    })?;
+    let mut dates = BTreeSet::new();
+    let mut horizons = BTreeSet::new();
+    let mut iv_rows = Vec::new();
+    let mut skew_rows = Vec::new();
+    let mut price_returns = Vec::new();
+    let mut iv_changes = Vec::new();
+    for row in rows {
+        let (date, horizon, expected_return, realized_return, iv_change, skew_change, compressed) =
+            row?;
+        let payload: Value =
+            serde_json::from_slice(&zstd::stream::decode_all(compressed.as_slice())?)?;
+        let Some(mut features) = market_state_feature_map(&payload) else {
+            continue;
+        };
+        if !features.contains_key("volatility.atm_iv") {
+            continue;
+        }
+        features.insert("forecast.horizon_seconds".to_owned(), f64::from(horizon));
+        features.insert("forecast.expected_return".to_owned(), expected_return);
+        dates.insert(date);
+        horizons.insert(horizon);
+        iv_rows.push(RegressionTrainingRow {
+            features: features.clone(),
+            label: iv_change,
+        });
+        skew_rows.push(RegressionTrainingRow {
+            features,
+            label: skew_change,
+        });
+        price_returns.push(realized_return);
+        iv_changes.push(iv_change);
+    }
+    if iv_rows.len() < MINIMUM_ROWS || dates.len() < MINIMUM_DAYS {
+        if artifact_path.is_file() {
+            fs::remove_file(artifact_path)?;
+        }
+        return Ok(());
+    }
+    let artifact = JointPriceIvModelArtifact {
+        schema_version: 1,
+        status: "SHADOW".to_owned(),
+        authority: JOINT_PRICE_IV_AUTHORITY.to_owned(),
+        model_version: "TASTYCAST_JOINT_PRICE_IV_STUMP_V1".to_owned(),
+        feature_contract_version: MARKET_STATE_VERSION.to_owned(),
+        generated_at: Utc::now(),
+        training_cutoff_date: dates
+            .last()
+            .context("joint price/IV evidence has no trading date")?
+            .clone(),
+        evidence_days: u64::try_from(dates.len())?,
+        source_database_sha256: sha256_file(database)?,
+        required_features: vec!["volatility.atm_iv".to_owned()],
+        horizons_seconds: horizons.into_iter().collect(),
+        iv_change_model: train_boosted_regression(&iv_rows)?,
+        skew_change_model: train_boosted_regression(&skew_rows)?,
+        price_iv_correlation: pearson_correlation(&price_returns, &iv_changes),
+    };
+    atomic_json(&artifact_path, &artifact)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn train_boosted_regression(rows: &[RegressionTrainingRow]) -> Result<BoostedRegressionModel> {
+    let base_value = rows.iter().map(|row| row.label).sum::<f64>() / rows.len() as f64;
+    let mut predictions = vec![base_value; rows.len()];
+    let feature_names = rows
+        .iter()
+        .flat_map(|row| row.features.keys().cloned())
+        .collect::<BTreeSet<_>>();
+    let mut stumps = Vec::new();
+    for _ in 0..CONDITIONAL_HAZARD_MAXIMUM_STUMPS {
+        let residuals = rows
+            .iter()
+            .zip(&predictions)
+            .map(|(row, prediction)| row.label - prediction)
+            .collect::<Vec<_>>();
+        let mut best: Option<(f64, DecisionStump)> = None;
+        for feature_name in &feature_names {
+            let mut observed = rows
+                .iter()
+                .filter_map(|row| row.features.get(feature_name).copied())
+                .collect::<Vec<_>>();
+            if observed.len() < 2 {
+                continue;
+            }
+            observed.sort_by(f64::total_cmp);
+            let threshold = observed[observed.len() / 2];
+            let mut left = Vec::new();
+            let mut right = Vec::new();
+            let mut missing = Vec::new();
+            for (row, residual) in rows.iter().zip(&residuals) {
+                match row.features.get(feature_name) {
+                    Some(value) if *value <= threshold => left.push(*residual),
+                    Some(_) => right.push(*residual),
+                    None => missing.push(*residual),
+                }
+            }
+            if left.is_empty() || right.is_empty() {
+                continue;
+            }
+            let left_value = regression_mean(&left);
+            let right_value = regression_mean(&right);
+            let missing_value = regression_mean(&missing);
+            let error = rows
+                .iter()
+                .zip(&residuals)
+                .map(|(row, residual)| {
+                    let predicted = row
+                        .features
+                        .get(feature_name)
+                        .map_or(missing_value, |value| {
+                            if *value <= threshold {
+                                left_value
+                            } else {
+                                right_value
+                            }
+                        });
+                    (residual - predicted).powi(2)
+                })
+                .sum::<f64>();
+            let stump = DecisionStump {
+                feature_name: feature_name.clone(),
+                threshold,
+                left_value,
+                right_value,
+                missing_value,
+            };
+            if best
+                .as_ref()
+                .is_none_or(|(best_error, _)| error < *best_error)
+            {
+                best = Some((error, stump));
+            }
+        }
+        let Some((_, stump)) = best else {
+            break;
+        };
+        for (row, prediction) in rows.iter().zip(&mut predictions) {
+            let contribution =
+                row.features
+                    .get(&stump.feature_name)
+                    .map_or(stump.missing_value, |value| {
+                        if *value <= stump.threshold {
+                            stump.left_value
+                        } else {
+                            stump.right_value
+                        }
+                    });
+            *prediction += CONDITIONAL_HAZARD_LEARNING_RATE * contribution;
+        }
+        stumps.push(stump);
+    }
+    if stumps.is_empty() {
+        bail!("joint price/IV training produced no usable decision stumps")
+    }
+    Ok(BoostedRegressionModel {
+        base_value,
+        learning_rate: CONDITIONAL_HAZARD_LEARNING_RATE,
+        stumps,
+    })
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn regression_mean(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        0.0
+    } else {
+        (values.iter().sum::<f64>() / values.len() as f64).clamp(-10.0, 10.0)
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn pearson_correlation(left: &[f64], right: &[f64]) -> f64 {
+    if left.len() != right.len() || left.len() < 2 {
+        return 0.0;
+    }
+    let left_mean = left.iter().sum::<f64>() / left.len() as f64;
+    let right_mean = right.iter().sum::<f64>() / right.len() as f64;
+    let covariance = left
+        .iter()
+        .zip(right)
+        .map(|(left, right)| (left - left_mean) * (right - right_mean))
+        .sum::<f64>();
+    let left_variance = left
+        .iter()
+        .map(|value| (value - left_mean).powi(2))
+        .sum::<f64>();
+    let right_variance = right
+        .iter()
+        .map(|value| (value - right_mean).powi(2))
+        .sum::<f64>();
+    let denominator = (left_variance * right_variance).sqrt();
+    if denominator <= f64::EPSILON {
+        0.0
+    } else {
+        (covariance / denominator).clamp(-1.0, 1.0)
+    }
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -1460,7 +2548,10 @@ fn rebuild_skill_maps(connection: &Connection) -> Result<()> {
 }
 
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
-fn strike_model_evidence_report(connection: &Connection) -> Result<Value> {
+fn strike_model_evidence_report(
+    connection: &Connection,
+    campaign: &StrikeCampaignIdentity,
+) -> Result<Value> {
     let mut statement = connection.prepare(
         "SELECT b.trading_date,f.symbol,f.regime,f.decision_timestamp,
                 b.horizon_seconds,b.side,b.normalized_distance,b.probability_touch,
@@ -1537,7 +2628,7 @@ fn strike_model_evidence_report(connection: &Connection) -> Result<Value> {
             "SELECT COUNT(*),
                 SUM(CASE WHEN pnl_micros > 0 THEN 1 ELSE 0 END),
                 SUM(pnl_micros)
-         FROM counterfactual_trade_examples",
+         FROM counterfactual_trade_examples WHERE result != 'CENSORED'",
             [],
             |row| {
                 Ok((
@@ -1547,6 +2638,11 @@ fn strike_model_evidence_report(connection: &Connection) -> Result<Value> {
                 ))
             },
         )?;
+    let counterfactual_censored = connection.query_row::<i64, _, _>(
+        "SELECT COUNT(*) FROM counterfactual_trade_examples WHERE result='CENSORED'",
+        [],
+        |row| row.get(0),
+    )?;
     let challenger_improves = overall.as_ref().is_some_and(|metric| {
         metric.brier_skill_score.is_some_and(|skill| skill >= 0.03)
             && metric
@@ -1564,10 +2660,13 @@ fn strike_model_evidence_report(connection: &Connection) -> Result<Value> {
         "schemaVersion": 1,
         "status": "V3_1_SHADOW_EVIDENCE",
         "authority": "NO_PROMOTION_AUTHORITY",
+        "campaignId": campaign.manifest.campaign_id.as_str(),
+        "campaignManifestSha256": campaign.sha256.as_str(),
+        "campaignStartDate": campaign.manifest.start_date.as_str(),
         "generatedAt": Utc::now(),
         "throughTradingDate": rows.last().map(|row| row.trading_date.as_str()),
         "evidenceDays": evidence_days,
-        "minimumReviewDays": 10,
+        "minimumReviewDays": campaign.manifest.primary_review_day,
         "challengerSamples": rows.len(),
         "comparison": {
             "overall": overall,
@@ -1587,12 +2686,24 @@ fn strike_model_evidence_report(connection: &Connection) -> Result<Value> {
             "challenger": challenger_time_brier,
         },
         "qualification": {
-            "eligibleForCalibrationReview": evidence_days >= 10 && challenger_improves,
-            "requiredBrierSkillScore": 0.03,
-            "dayBlockBootstrapReplicates": 2_000,
+            "eligibleForCalibrationReview": evidence_days == campaign.manifest.primary_review_day && challenger_improves,
+            "reviewWindowStatus": if campaign.manifest.interim_review_days.contains(&evidence_days) {
+                "DESCRIPTIVE_INTERIM_NO_PROMOTION_AUTHORITY"
+            } else if evidence_days < campaign.manifest.primary_review_day {
+                "ACCUMULATING"
+            } else if evidence_days == campaign.manifest.primary_review_day {
+                "PRIMARY_REVIEW"
+            } else {
+                "PRIMARY_REVIEW_WINDOW_CLOSED"
+            },
+            "interimReviewDays": &campaign.manifest.interim_review_days,
+            "primaryReviewDay": campaign.manifest.primary_review_day,
+            "requiredBrierSkillScore": campaign.manifest.minimum_skill,
+            "dayBlockBootstrapReplicates": campaign.manifest.bootstrap_replicates,
+            "alpha": campaign.manifest.alpha,
             "confidenceRule": "UPPER_95_PERCENT_DELTA_BELOW_ZERO",
-            "touchTimeMaeTolerance": 0.05,
-            "note": "Review eligibility is evidence only and cannot create a gate activation."
+            "touchTimeMaeTolerance": campaign.manifest.touch_time_tolerance,
+            "note": "Interim looks are descriptive. Only the frozen primary checkpoint can become review eligible, and evidence cannot create a gate activation."
         },
         "pruning": {
             "compatibilitySamples": compatibility_samples,
@@ -1603,10 +2714,13 @@ fn strike_model_evidence_report(connection: &Connection) -> Result<Value> {
             "rejectedPositiveModeledEv": positive_ev,
             "rejectedPositiveModeledEvRate": ratio_i64(positive_ev, rejected),
             "realizedCounterfactualTrades": counterfactual_completed,
+            "censoredCounterfactualTrades": counterfactual_censored,
             "realizedProfitableCounterfactuals": counterfactual_wins,
             "realizedFalseEconomicPruneRate": ratio_i64(counterfactual_wins, counterfactual_completed),
             "realizedCounterfactualPnlMicros": counterfactual_total_pnl,
-            "counterfactualAuthority": "BOUNDED_STABLE_ID_SAMPLE_RESEARCH_ONLY",
+            "counterfactualAuthority": "BOUNDED_STRATIFIED_HASH_SAMPLE_RESEARCH_ONLY",
+            "samplingPolicyVersion": campaign.manifest.sampling_policy_version.as_str(),
+            "thinningPolicyVersion": campaign.manifest.thinning_policy_version.as_str(),
             "estimatedScenarioEvaluationsSaved": saved,
             "estimatedComputeSavedMicros": compute_micros,
             "estimateAuthority": "COUNTERFACTUAL_FROM_OBSERVED_PER_CANDIDATE_COST"
@@ -2173,6 +3287,41 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn frozen_campaign_manifest_matches_the_compiler_contract() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("campaign.json");
+        fs::write(
+            &path,
+            include_bytes!("../../../../config/strike-campaign-v3.1.json"),
+        )
+        .unwrap();
+        let identity = load_strike_campaign_manifest(&path).unwrap();
+        assert_eq!(identity.manifest.campaign_id, "TASTYCAST_V3_1_CAMPAIGN_001");
+        assert_eq!(identity.sha256.len(), 64);
+    }
+
+    #[test]
+    fn learning_schema_migrations_are_idempotent_when_new_tables_already_exist() {
+        let connection = Connection::open_in_memory().unwrap();
+        initialize_schema(&connection).unwrap();
+        connection
+            .execute(
+                "UPDATE metadata SET value='1' WHERE key='schema_version'",
+                [],
+            )
+            .unwrap();
+        initialize_schema(&connection).unwrap();
+        let schema: String = connection
+            .query_row(
+                "SELECT value FROM metadata WHERE key='schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(schema, LEARNING_SCHEMA_VERSION.to_string());
+    }
+
+    #[test]
     fn learning_schema_and_pruning_are_bounded() {
         let directory = tempdir().unwrap();
         let connection = Connection::open(directory.path().join("learning.sqlite")).unwrap();
@@ -2293,9 +3442,11 @@ mod tests {
         let database = directory.path().join("learning.sqlite");
         let connection = Connection::open(&database).unwrap();
         initialize_schema(&connection).unwrap();
-        for (index, date, first_touch) in
-            [(1, "2026-09-16", Some(75.0_f64)), (2, "2026-09-17", None)]
-        {
+        for (index, date, decision_time, first_touch) in [
+            (1, "2026-09-16", "14:30:00", Some(75.0_f64)),
+            (2, "2026-09-17", "14:30:00", None),
+            (3, "2026-09-17", "14:30:15", Some(90.0_f64)),
+        ] {
             let forecast_id = format!("forecast-{index}");
             connection
                 .execute(
@@ -2306,7 +3457,7 @@ mod tests {
                        sample_rank,forecast_payload_zstd
                      ) VALUES(?1,1800,'s',?2,'AMD',?3,'e','c','TREND_UP','HIGH',
                               0.7,0.01,0.8,0.1,?4,X'00')",
-                    params![forecast_id, date, format!("{date}T14:30:00Z"), index],
+                    params![forecast_id, date, format!("{date}T{decision_time}Z"), index],
                 )
                 .unwrap();
             connection
@@ -2323,7 +3474,7 @@ mod tests {
                         i64::from(first_touch.is_some()),
                         first_touch,
                         date,
-                        format!("{date}T14:30:00Z"),
+                        format!("{date}T{decision_time}Z"),
                         index,
                     ],
                 )
@@ -2339,6 +3490,12 @@ mod tests {
         .unwrap();
         assert_eq!(artifact.authority, BARRIER_HAZARD_AUTHORITY);
         assert_eq!(artifact.episode_count, 2);
+        assert_eq!(artifact.raw_episode_count, 3);
+        assert_eq!(artifact.effective_training_episode_count, 2);
+        assert_eq!(
+            artifact.thinning_policy_version,
+            HAZARD_THINNING_POLICY_VERSION
+        );
         assert_eq!(artifact.training_cutoff_date, "2026-09-17");
         assert_eq!(artifact.bins.len(), 1);
         assert_eq!(artifact.bins[0].intervals[0].end_seconds, 30);
@@ -2381,6 +3538,18 @@ mod tests {
                 "result":"WIN",
                 "exitTrigger":"PROFIT_TARGET",
                 "maximumLossMicros":100_000_000,
+                "sampling": {
+                    "campaignId":"TASTYCAST_V3_1_CAMPAIGN_001",
+                    "eligibleRejectedCount":42,
+                    "eligibleStratumCount":21,
+                    "sampledCount":2,
+                    "inclusionProbability":1.0/21.0,
+                    "samplingPolicyVersion":"TASTY6_COUNTERFACTUAL_STRATIFIED_HASH_V2",
+                    "samplingHash":"a".repeat(64),
+                    "structureFamily":"BULL_CALL_DEBIT",
+                    "barrierDistanceBucket":"1.0SIGMA",
+                    "objective":"REACH_ECONOMIC_BREAKEVEN"
+                },
                 "authority":"RESEARCH_ONLY_NO_EXECUTION_AUTHORITY"
             }),
         };
@@ -2400,5 +3569,16 @@ mod tests {
             count_rows(&connection, "counterfactual_trade_examples").unwrap(),
             1
         );
+        let imported: (String, i64, f64) = connection
+            .query_row(
+                "SELECT campaign_id,eligible_rejected_count,inclusion_probability
+                 FROM counterfactual_trade_examples",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(imported.0, "TASTYCAST_V3_1_CAMPAIGN_001");
+        assert_eq!(imported.1, 42);
+        assert!((imported.2 - 1.0 / 21.0).abs() < f64::EPSILON);
     }
 }

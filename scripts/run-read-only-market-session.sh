@@ -14,11 +14,13 @@ readonly ENGINE_STATE="${SESSION_ROOT}/engine"
 readonly TASTYCAST_STATE="${SESSION_ROOT}/tastycast"
 readonly TRADE_QUALIFICATION_STATE="${SESSION_ROOT}/trade-qualification"
 readonly POSITION_PINS="${SESSION_ROOT}/position-pins.json"
+readonly RESEARCH_PINS="${SESSION_ROOT}/counterfactual-research-pins.json"
 readonly BIN_DIR="${REPOSITORY_DIR}/target/release"
 readonly OPERATIONS_DIR="${REPOSITORY_DIR}/data/operations"
 readonly RESEARCH_TRADE_LEDGER="${OPERATIONS_DIR}/research-trade-ledger.json"
 readonly OPERATOR_INBOX="${OPERATIONS_DIR}/sim-command-inbox"
 readonly LEARNING_ROOT="${REPOSITORY_DIR}/data/learning"
+readonly STRIKE_CAMPAIGN_MANIFEST="${REPOSITORY_DIR}/config/strike-campaign-v3.1.json"
 readonly RUNTIME_ROOT="${XDG_RUNTIME_DIR:-/run/user/${UID}}/tasty6"
 readonly PROJECTION_ROOT="${RUNTIME_ROOT}/projections"
 readonly PROJECTION_SOCKET="${RUNTIME_ROOT}/projection.sock"
@@ -55,8 +57,17 @@ fi
 
 mkdir -p -- "${SESSION_ROOT}" "${ENGINE_STATE}" "${TASTYCAST_STATE}" "${TRADE_QUALIFICATION_STATE}" "${PROJECTION_ROOT}/views"
 chmod 0700 -- "${RUNTIME_ROOT}" "${PROJECTION_ROOT}" "${PROJECTION_ROOT}/views"
-printf '{"symbols":[]}\n' >"${POSITION_PINS}.partial"
+printf '{"symbols":[],"authority":"SESSION_ENGINE_OPEN_MANAGED_POSITIONS"}\n' >"${POSITION_PINS}.partial"
 mv -- "${POSITION_PINS}.partial" "${POSITION_PINS}"
+printf '{"symbols":[],"authority":"COUNTERFACTUAL_RESEARCH_ONLY_NO_OPERATING_PRIORITY"}\n' >"${RESEARCH_PINS}.partial"
+mv -- "${RESEARCH_PINS}.partial" "${RESEARCH_PINS}"
+
+"${REPOSITORY_DIR}/scripts/tasty6-v31-preflight.sh" \
+  --manifest "${STRIKE_CAMPAIGN_MANIFEST}" \
+  --learning-root "${LEARNING_ROOT}" \
+  --operating-pins "${POSITION_PINS}" \
+  --research-pins "${RESEARCH_PINS}" \
+  --output "${SESSION_ROOT}/v31-preflight.json"
 
 "${BIN_DIR}/tasty6-recorder" \
   --symbol "${PRIMARY_SYMBOL}" \
@@ -67,6 +78,7 @@ mv -- "${POSITION_PINS}.partial" "${POSITION_PINS}"
   --dynamic-mover-options true \
   --chain-refresh-seconds 900 \
   --position-pins-file "${POSITION_PINS}" \
+  --research-pins-file "${RESEARCH_PINS}" \
   >"${SESSION_ROOT}/recorder.log" 2>&1 &
 readonly RECORDER_PID="$!"
 
@@ -117,6 +129,46 @@ if [[ -f "${LEARNING_ROOT}/barrier-hazard-shadow.json" ]]; then
   )
 fi
 
+CONDITIONAL_HAZARD_ARGS=()
+if [[ -f "${LEARNING_ROOT}/conditional-hazard-shadow.json" ]]; then
+  CONDITIONAL_HAZARD_ARGS=(
+    --conditional-hazard-model
+    "${LEARNING_ROOT}/conditional-hazard-shadow.json"
+  )
+fi
+
+COMPETING_RISK_ARGS=()
+if [[ -f "${LEARNING_ROOT}/competing-risk-shadow.json" ]]; then
+  COMPETING_RISK_ARGS=(
+    --competing-risk-model
+    "${LEARNING_ROOT}/competing-risk-shadow.json"
+  )
+fi
+
+BARRIER_ROUTER_ARGS=()
+if [[ -f "${LEARNING_ROOT}/barrier-router-shadow.json" ]]; then
+  BARRIER_ROUTER_ARGS=(
+    --barrier-router
+    "${LEARNING_ROOT}/barrier-router-shadow.json"
+  )
+fi
+
+JOINT_PRICE_IV_ARGS=()
+if [[ -f "${LEARNING_ROOT}/joint-price-iv-shadow.json" ]]; then
+  JOINT_PRICE_IV_ARGS=(
+    --joint-price-iv-model
+    "${LEARNING_ROOT}/joint-price-iv-shadow.json"
+  )
+fi
+
+PATH_CHALLENGER_ARGS=()
+if [[ -d "${LEARNING_ROOT}/path-challengers" ]]; then
+  PATH_CHALLENGER_ARGS=(
+    --path-challenger-dir
+    "${LEARNING_ROOT}/path-challengers"
+  )
+fi
+
 "${BIN_DIR}/tasty6-forecast-sidecar" \
   "${NORMALIZED_JOURNAL}" \
   --state-dir "${TASTYCAST_STATE}" \
@@ -124,18 +176,20 @@ fi
   --focus-file "${TASTYCAST_STATE}/focus.json" \
   --learning-state-dir "${LEARNING_ROOT}/calibration" \
   "${BARRIER_HAZARD_ARGS[@]}" \
+  "${CONDITIONAL_HAZARD_ARGS[@]}" \
+  "${COMPETING_RISK_ARGS[@]}" \
+  "${BARRIER_ROUTER_ARGS[@]}" \
+  "${JOINT_PRICE_IV_ARGS[@]}" \
+  "${PATH_CHALLENGER_ARGS[@]}" \
   --primary-symbol "${PRIMARY_SYMBOL}" \
   --decision-interval-seconds 15 \
   --duration-seconds "$((DURATION_SECONDS + 120))" \
   >"${SESSION_ROOT}/tastycast.log" 2>&1 &
 TASTYCAST_PID="$!"
 
-COMPATIBILITY_ARGS=()
 if [[ -f "${LEARNING_ROOT}/forecast-compatibility-activation.json" ]]; then
-  COMPATIBILITY_ARGS=(
-    --forecast-compatibility-activation
-    "${LEARNING_ROOT}/forecast-compatibility-activation.json"
-  )
+  printf 'refusing V3.1 SHADOW campaign: compatibility activation exists\n' >&2
+  exit 1
 fi
 
 STRIKE_EVIDENCE_ARGS=()
@@ -153,10 +207,10 @@ fi
   --projection-socket "${PROJECTION_SOCKET}" \
   --primary-symbol "${PRIMARY_SYMBOL}" \
   --position-pins-file "${POSITION_PINS}" \
+  --research-pins-file "${RESEARCH_PINS}" \
   --tastycast-state-dir "${TASTYCAST_STATE}" \
   --research-trade-ledger-file "${RESEARCH_TRADE_LEDGER}" \
   --operator-inbox "${OPERATOR_INBOX}" \
-  "${COMPATIBILITY_ARGS[@]}" \
   "${STRIKE_EVIDENCE_ARGS[@]}" \
   --duration-seconds "$((DURATION_SECONDS + 120))" \
   >"${SESSION_ROOT}/session-engine.log" 2>&1 &
@@ -211,30 +265,12 @@ done < <(jq -r '.published_symbols[]' "${ENGINE_STATE}/engine-status.json")
 "${BIN_DIR}/tasty6-learning-compiler" "${SESSION_ROOT}" \
   --learning-root "${LEARNING_ROOT}" \
   --trading-date "${TRADING_DATE}" \
-  --trade-ledger-file "${RESEARCH_TRADE_LEDGER}"
+  --trade-ledger-file "${RESEARCH_TRADE_LEDGER}" \
+  --strike-campaign-manifest "${STRIKE_CAMPAIGN_MANIFEST}"
 
-readonly COMPATIBILITY_SOFT_REPORT="${LEARNING_ROOT}/compatibility-soft-qualification.json"
-readonly COMPATIBILITY_HARD_REPORT="${LEARNING_ROOT}/compatibility-hard-qualification.json"
-readonly COMPATIBILITY_ACTIVATION="${LEARNING_ROOT}/forecast-compatibility-activation.json"
-readonly COMPATIBILITY_HARD_CANDIDATE="${LEARNING_ROOT}/forecast-compatibility-hard-candidate.json"
-"${BIN_DIR}/tasty6-compatibility-qualify" \
-  --database "${LEARNING_ROOT}/learning.sqlite" \
-  --mode soft \
-  --report "${COMPATIBILITY_SOFT_REPORT}" \
-  --activation "${COMPATIBILITY_ACTIVATION}"
-if [[ "$(jq -r '.status' "${COMPATIBILITY_SOFT_REPORT}")" == "PASS" ]]; then
-  "${BIN_DIR}/tasty6-compatibility-qualify" \
-    --database "${LEARNING_ROOT}/learning.sqlite" \
-    --mode hard \
-    --report "${COMPATIBILITY_HARD_REPORT}" \
-    --activation "${COMPATIBILITY_HARD_CANDIDATE}" \
-    --prior-soft-report "${COMPATIBILITY_SOFT_REPORT}"
-  if [[ -f "${COMPATIBILITY_HARD_CANDIDATE}" ]] \
-    && [[ "$(jq -r '.status' "${COMPATIBILITY_HARD_REPORT}")" == "PASS" ]]; then
-    install -m 0444 "${COMPATIBILITY_HARD_CANDIDATE}" "${COMPATIBILITY_ACTIVATION}.partial"
-    mv -- "${COMPATIBILITY_ACTIVATION}.partial" "${COMPATIBILITY_ACTIVATION}"
-  fi
-fi
+# V3.1 is a frozen SHADOW campaign. Daily compilation may publish descriptive evidence, but it
+# must never create SOFT/HARD activation artifacts outside the predeclared primary review.
+printf 'COMPATIBILITY_MODE=SHADOW_NO_AUTOMATIC_PROMOTION\n'
 
 "${BIN_DIR}/tasty6-storage-controller" \
   --sessions-root "${REPOSITORY_DIR}/data/live-read-only" \

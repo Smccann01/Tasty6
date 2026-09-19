@@ -193,6 +193,16 @@ pub struct UiMover {
     pub sparkline: Vec<f64>,
     pub status: String,
     pub window_seconds: u32,
+    #[serde(default)]
+    pub rank_velocity: Option<i32>,
+    #[serde(default)]
+    pub rank_persistence: u32,
+    #[serde(default)]
+    pub spread_quality: Option<f64>,
+    #[serde(default)]
+    pub volume_ratio: Option<f64>,
+    #[serde(default)]
+    pub realized_volatility_change: Option<f64>,
 }
 
 /// Point-in-time option reference data captured from the broker chain. These rows are deliberately
@@ -217,6 +227,11 @@ struct MoverPoint {
     previous_rank: u32,
     freshness_ms: u64,
     status: String,
+    rank_velocity: Option<i32>,
+    rank_persistence: u32,
+    spread_quality: Option<f64>,
+    volume_ratio: Option<f64>,
+    realized_volatility_change: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -448,6 +463,19 @@ impl ReplayUiProjectionBuilder {
                 .and_then(Value::as_u64)
                 .unwrap_or_default(),
             status,
+            rank_velocity: payload
+                .get("direction_rank_velocity")
+                .or_else(|| payload.get("rank_velocity"))
+                .and_then(Value::as_i64)
+                .and_then(|value| i32::try_from(value).ok()),
+            rank_persistence: payload
+                .get("rank_persistence")
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .unwrap_or_default(),
+            spread_quality: payload.get("spread_quality").and_then(number),
+            volume_ratio: payload.get("volume_ratio").and_then(number),
+            realized_volatility_change: payload.get("realized_volatility_change").and_then(number),
         };
         let history = self
             .movers
@@ -731,6 +759,11 @@ fn ui_movers(histories: BTreeMap<(String, u32), VecDeque<MoverPoint>>) -> Vec<Ui
                 sparkline: normalized_sparkline(&history),
                 status: latest.status.clone(),
                 window_seconds,
+                rank_velocity: latest.rank_velocity,
+                rank_persistence: latest.rank_persistence,
+                spread_quality: latest.spread_quality,
+                volume_ratio: latest.volume_ratio,
+                realized_volatility_change: latest.realized_volatility_change,
             })
         })
         .collect::<Vec<_>>();
@@ -1174,6 +1207,11 @@ mod tests {
                 previous_rank: rank,
                 freshness_ms: 0,
                 status: "MOVER".to_owned(),
+                rank_velocity: None,
+                rank_persistence: 0,
+                spread_quality: None,
+                volume_ratio: None,
+                realized_volatility_change: None,
             }])
         };
         let histories = BTreeMap::from([

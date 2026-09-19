@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+readonly REPOSITORY_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+manifest="${REPOSITORY_DIR}/config/strike-campaign-v3.1.json"
+learning_root="${REPOSITORY_DIR}/data/learning"
+release_manifest="${REPOSITORY_DIR}/data/operations/v31-release-sha256.json"
+operating_pins=''
+research_pins=''
+output=''
+
+while (($#)); do
+  case "$1" in
+    --manifest) manifest="$2"; shift 2 ;;
+    --learning-root) learning_root="$2"; shift 2 ;;
+    --release-sha-manifest) release_manifest="$2"; shift 2 ;;
+    --operating-pins) operating_pins="$2"; shift 2 ;;
+    --research-pins) research_pins="$2"; shift 2 ;;
+    --output) output="$2"; shift 2 ;;
+    *) printf 'unknown argument: %s\n' "$1" >&2; exit 2 ;;
+  esac
+done
+
+failures=()
+passes=()
+pass() { passes+=("$1"); }
+fail() { failures+=("$1"); }
+
+if jq -e '
+  .schemaVersion == 1 and .campaignId == "TASTYCAST_V3_1_CAMPAIGN_001"
+  and .status == "FROZEN" and .control == "TASTYCAST_BARRIER_ANALYTICAL_V1"
+  and .challenger == "TASTYCAST_EMPIRICAL_DISCRETE_HAZARD_V1"
+  and .interimReviewDays == [10,20] and .primaryReviewDay == 40
+  and .samplingPolicyVersion == "TASTY6_COUNTERFACTUAL_STRATIFIED_HASH_V2"
+  and .thinningPolicyVersion == "SYMBOL_SIDE_DISTANCE_60_SECOND_BUCKET_V1"
+' "${manifest}" >/dev/null 2>&1; then
+  pass 'frozen strike campaign manifest is valid'
+else
+  fail 'frozen strike campaign manifest is missing or invalid'
+fi
+
+if [[ -f "${release_manifest}" ]] && jq -e '.schemaVersion == 1 and (.binaries | type == "object")' \
+  "${release_manifest}" >/dev/null 2>&1; then
+  expected_commit="$(jq -r '.sourceCommit' "${release_manifest}")"
+  current_commit="$(git -C "${REPOSITORY_DIR}" rev-parse HEAD)"
+  if [[ "${expected_commit}" == "${current_commit}" ]]; then
+    pass 'release source commit matches the checked-out source'
+  else
+    fail 'release source commit does not match the checked-out source'
+  fi
+  while IFS=$'\t' read -r executable expected; do
+    path="${REPOSITORY_DIR}/target/release/${executable}"
+    if [[ -x "${path}" ]] && [[ "$(sha256sum -- "${path}" | cut -d' ' -f1)" == "${expected}" ]]; then
+      pass "release SHA matches: ${executable}"
+    else
+      fail "release SHA mismatch: ${executable}"
+    fi
+  done < <(jq -r '.binaries | to_entries[] | [.key,.value] | @tsv' "${release_manifest}")
+else
+  fail 'release SHA manifest is missing; run scripts/pin-v31-release.sh after the release build'
+fi
+
+database="${learning_root}/learning.sqlite"
+if [[ ! -f "${database}" ]]; then
+  pass 'learning database is explicitly warming'
+else
+  learning_schema="$(sqlite3 "${database}" "SELECT value FROM metadata WHERE key='schema_version';" 2>/dev/null)"
+  if [[ "${learning_schema}" == '7' ]]; then
+    pass 'learning schema is version 7'
+  elif [[ "${learning_schema}" =~ ^[1-6]$ ]]; then
+    pass "learning schema version ${learning_schema} is supported and will atomically migrate to version 7 at compilation"
+  else
+    fail 'learning database schema is not version 7 or a supported migration source'
+  fi
+fi
+
+
+for shadow_artifact in \
+  conditional-hazard-shadow.json \
+  competing-risk-shadow.json \
+  barrier-router-shadow.json \
+  joint-price-iv-shadow.json; do
+  artifact="${learning_root}/${shadow_artifact}"
+  if [[ ! -f "${artifact}" ]]; then
+    pass "${shadow_artifact} is explicitly warming"
+  elif jq -e --arg today "$(date +%F)" '
+    .status == "SHADOW" and .trainingCutoffDate < $today
+    and (.authority | startswith("SHADOW_ONLY_"))
+  ' "${artifact}" >/dev/null 2>&1; then
+    pass "${shadow_artifact} is prior-day-only and shadow-authorized"
+  else
+    fail "${shadow_artifact} violates shadow authority or chronology"
+  fi
+done
+
+hazard="${learning_root}/barrier-hazard-shadow.json"
+if [[ ! -f "${hazard}" ]]; then
+  pass 'hazard challenger is explicitly warming'
+elif jq -e --arg today "$(date +%F)" '
+  .schemaVersion == 2 and .status == "SHADOW"
+  and .authority == "SHADOW_ONLY_UNCALIBRATED"
+  and .trainingCutoffDate < $today
+  and .thinningPolicyVersion == "SYMBOL_SIDE_DISTANCE_60_SECOND_BUCKET_V1"
+' "${hazard}" >/dev/null 2>&1; then
+  pass 'hazard challenger is prior-day-only and shadow-authorized'
+else
+  fail 'hazard challenger violates schema, authority, thinning, or chronology'
+fi
+
+if [[ ! -e "${learning_root}/forecast-compatibility-activation.json" ]]; then
+  pass 'compatibility policy is SHADOW (no activation artifact)'
+else
+  fail 'compatibility activation exists during the SHADOW campaign'
+fi
+
+if [[ -n "${operating_pins}" && -n "${research_pins}" \
+  && "$(realpath -m -- "${operating_pins}")" != "$(realpath -m -- "${research_pins}")" ]]; then
+  pass 'operating and research pin channels are separate'
+else
+  fail 'operating and research pin channels are not separate'
+fi
+
+if [[ -w "${learning_root}" ]]; then
+  pass 'learning and counterfactual evidence root is writable'
+else
+  fail 'learning and counterfactual evidence root is not writable'
+fi
+
+if ! pgrep -f '[/]tasty6-live-gateway' >/dev/null 2>&1; then
+  pass 'broker write gateway is absent'
+else
+  fail 'broker write gateway is running'
+fi
+
+if curl --fail --silent --max-time 3 http://127.0.0.1:4175/projection-api/health \
+  | jq -e '.authority == "READ_ONLY_PROJECTION"' >/dev/null 2>&1; then
+  pass 'projection transport is healthy and read-only'
+else
+  fail 'projection transport health check failed'
+fi
+
+manifest_sha="$(sha256sum -- "${manifest}" 2>/dev/null | cut -d' ' -f1 || true)"
+status='V3_1_CAMPAIGN_READY'
+if ((${#failures[@]})); then status='V3_1_CAMPAIGN_BLOCKED'; fi
+report="$(jq -n \
+  --arg status "${status}" \
+  --arg checked_at "$(date --iso-8601=seconds)" \
+  --arg manifest_sha "${manifest_sha}" \
+  --argjson passes "$(printf '%s\n' "${passes[@]}" | jq -R . | jq -s .)" \
+  --argjson failures "$(printf '%s\n' "${failures[@]}" | jq -R . | jq -s .)" \
+  '{schemaVersion:1,status:$status,checkedAt:$checked_at,campaignManifestSha256:$manifest_sha,passes:$passes,failures:$failures,brokerWriteCapability:"NONE"}')"
+
+if [[ -n "${output}" ]]; then
+  mkdir -p -- "$(dirname -- "${output}")"
+  printf '%s\n' "${report}" >"${output}.partial"
+  mv -- "${output}.partial" "${output}"
+fi
+printf '%s\n' "${report}"
+if ((${#failures[@]})); then exit 1; fi

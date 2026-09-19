@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "campaignId": "TASTYCAST_V3_1_CAMPAIGN_001",
+  "status": "FROZEN",
+  "startDate": "2026-09-21",
+  "control": "TASTYCAST_BARRIER_ANALYTICAL_V1",
+  "challenger": "TASTYCAST_EMPIRICAL_DISCRETE_HAZARD_V1",
+  "primaryMetric": "BRIER_SKILL_SCORE",
+  "minimumSkill": 0.03,
+  "interimReviewDays": [10, 20],
+  "primaryReviewDay": 40,
+  "bootstrapReplicates": 2000,
+  "alpha": 0.05,
+  "touchTimeTolerance": 0.05,
+  "segmentation": [
+    "distance",
+    "horizon",
+    "side",
+    "regime",
+    "sessionPhase",
+    "symbol"
+  ],
+  "samplingPolicyVersion": "TASTY6_COUNTERFACTUAL_STRATIFIED_HASH_V2",
+  "thinningPolicyVersion": "SYMBOL_SIDE_DISTANCE_60_SECOND_BUCKET_V1",
+  "codeIdentityPolicy": "RELEASE_BINARY_SHA256_RECORDED_PER_SESSION",
+  "configurationIdentityPolicy": "CAMPAIGN_MANIFEST_SHA256"
+}

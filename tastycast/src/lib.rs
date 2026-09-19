@@ -12,6 +12,17 @@ use std::collections::{BTreeMap, VecDeque};
 use tasty6_core::{ConfigHash, PredictionId, SnapshotId, canonical_json};
 use tasty6_prediction::PriceSample;
 
+pub mod intelligence;
+
+pub use intelligence::{
+    BarrierRouterArtifact, CausalFeature, CompetingRiskForecast, CompetingRiskModelArtifact,
+    ConditionalHazardForecast, FeatureConditionedHazardArtifact, ForecastAuthorityState,
+    ForecastUncertaintyState, JointPriceIvForecast, JointPriceIvModelArtifact, MarketStateSnapshot,
+    RoutedBarrierForecast, ShadowPathChallenger, assess_uncertainty, attach_barrier_router,
+    attach_competing_risk_challenger, attach_feature_conditioned_hazard,
+    attach_joint_price_iv_challenger, attach_market_state, attach_shadow_path_challenger,
+};
+
 const Z10: f64 = -1.281_551_565_544_600_4;
 const Z25: f64 = -0.674_489_750_196_081_7;
 const Z75: f64 = 0.674_489_750_196_081_7;
@@ -309,7 +320,7 @@ pub struct ForecastPathPoint {
 
 pub const BARRIER_SURFACE_VERSION: &str = "TASTYCAST_BARRIER_ANALYTICAL_V1";
 pub const BARRIER_SURFACE_AUTHORITY: &str = "ANALYTICAL_BASELINE_UNCALIBRATED";
-pub const BARRIER_HAZARD_MODEL_SCHEMA_VERSION: u16 = 1;
+pub const BARRIER_HAZARD_MODEL_SCHEMA_VERSION: u16 = 2;
 pub const BARRIER_HAZARD_MODEL_VERSION: &str = "TASTYCAST_EMPIRICAL_DISCRETE_HAZARD_V1";
 pub const BARRIER_HAZARD_AUTHORITY: &str = "SHADOW_ONLY_UNCALIBRATED";
 pub const BARRIER_TIME_GRID_SECONDS: [u32; 10] =
@@ -363,6 +374,10 @@ pub struct BarrierHazardModelArtifact {
     pub generated_at: DateTime<Utc>,
     pub training_cutoff_date: String,
     pub evidence_days: u64,
+    pub raw_episode_count: u64,
+    pub effective_training_episode_count: u64,
+    pub thinning_policy_version: String,
+    /// Backward-compatible alias for the effective training population.
     pub episode_count: u64,
     pub source_database_sha256: String,
     pub bins: Vec<BarrierHazardBin>,
@@ -392,6 +407,14 @@ pub struct BarrierForecast {
     pub touch_time_p75_seconds: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub challenger: Option<BarrierChallengerForecast>,
+    /// Feature-conditioned V3.2 output. This is always shadow evidence unless a separate,
+    /// chronologically qualified activation explicitly promotes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conditional_challenger: Option<ConditionalHazardForecast>,
+    /// V3.4 router output. The router remains shadow-only and never replaces the authoritative
+    /// analytical surface in-place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routed_challenger: Option<RoutedBarrierForecast>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -464,6 +487,16 @@ pub struct TastyCastForecast {
     pub calibration_snapshot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cross_market_context: Option<CrossMarketContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_state: Option<MarketStateSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncertainty_state: Option<ForecastUncertaintyState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub competing_risks: Vec<CompetingRiskForecast>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joint_price_iv: Vec<JointPriceIvForecast>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_challengers: Vec<ShadowPathChallenger>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub barrier_surface: Option<BarrierSurface>,
     pub config_hash: ConfigHash,
@@ -682,6 +715,8 @@ pub fn attach_barrier_surface(forecast: &mut TastyCastForecast) -> Result<(), Ta
                 touch_time_p75_seconds: conditional_touch_time(&probabilities, final_touch, 0.75),
                 probabilities,
                 challenger: None,
+                conditional_challenger: None,
+                routed_challenger: None,
             });
         }
     }
@@ -980,6 +1015,9 @@ pub fn attach_barrier_hazard_challenger(
         || artifact.generated_at > forecast.decision_timestamp
         || cutoff >= forecast.decision_timestamp.date_naive()
         || artifact.evidence_days == 0
+        || artifact.raw_episode_count < artifact.effective_training_episode_count
+        || artifact.effective_training_episode_count == 0
+        || artifact.thinning_policy_version != "SYMBOL_SIDE_DISTANCE_60_SECOND_BUCKET_V1"
         || artifact.episode_count == 0
         || artifact.source_database_sha256.len() != 64
         || !artifact
@@ -1345,6 +1383,11 @@ pub fn forecast_at(
         calibration_version: config.calibration_version.clone(),
         calibration_snapshot_id: None,
         cross_market_context: None,
+        market_state: None,
+        uncertainty_state: None,
+        competing_risks: Vec::new(),
+        joint_price_iv: Vec::new(),
+        path_challengers: Vec::new(),
         barrier_surface: None,
         config_hash,
         horizons,
@@ -2035,10 +2078,22 @@ pub enum TastyCastError {
     InvalidCalibrationObservation,
     #[error("invalid causal cross-market context")]
     InvalidCrossMarketContext,
+    #[error("invalid causal market-state feature snapshot")]
+    InvalidMarketState,
     #[error("invalid analytical barrier surface")]
     InvalidBarrierSurface,
     #[error("invalid or non-causal barrier hazard challenger")]
     InvalidBarrierModel,
+    #[error("invalid or non-causal feature-conditioned hazard challenger")]
+    InvalidConditionalHazardModel,
+    #[error("invalid or non-causal competing-risk challenger")]
+    InvalidCompetingRiskModel,
+    #[error("invalid or non-causal barrier router")]
+    InvalidBarrierRouter,
+    #[error("invalid or non-causal joint price/IV challenger")]
+    InvalidJointPriceIvModel,
+    #[error("invalid or non-causal temporal/foundation path challenger")]
+    InvalidPathChallenger,
     #[error(transparent)]
     Serialization(#[from] serde_json::Error),
 }
@@ -2496,6 +2551,9 @@ mod tests {
             training_cutoff_date: (forecast.decision_timestamp.date_naive() - Duration::days(1))
                 .to_string(),
             evidence_days: 10,
+            raw_episode_count: 2_400,
+            effective_training_episode_count: 2_000,
+            thinning_policy_version: "SYMBOL_SIDE_DISTANCE_60_SECOND_BUCKET_V1".to_owned(),
             episode_count: 2_000,
             source_database_sha256: "0".repeat(64),
             bins: vec![
