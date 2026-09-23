@@ -169,6 +169,14 @@ if [[ -d "${LEARNING_ROOT}/path-challengers" ]]; then
   )
 fi
 
+SKILL_MATRIX_ARGS=()
+if [[ -f "${LEARNING_ROOT}/skill-matrix-v4.json" ]]; then
+  SKILL_MATRIX_ARGS=(
+    --skill-matrix
+    "${LEARNING_ROOT}/skill-matrix-v4.json"
+  )
+fi
+
 "${BIN_DIR}/tasty6-forecast-sidecar" \
   "${NORMALIZED_JOURNAL}" \
   --state-dir "${TASTYCAST_STATE}" \
@@ -181,6 +189,7 @@ fi
   "${BARRIER_ROUTER_ARGS[@]}" \
   "${JOINT_PRICE_IV_ARGS[@]}" \
   "${PATH_CHALLENGER_ARGS[@]}" \
+  "${SKILL_MATRIX_ARGS[@]}" \
   --primary-symbol "${PRIMARY_SYMBOL}" \
   --decision-interval-seconds 15 \
   --duration-seconds "$((DURATION_SECONDS + 120))" \
@@ -200,6 +209,20 @@ if [[ -f "${LEARNING_ROOT}/strike-model-evidence.json" ]]; then
   )
 fi
 
+V4_RESEARCH_ARGS=()
+if [[ -f "${LEARNING_ROOT}/skill-matrix-v4.json" ]]; then
+  V4_RESEARCH_ARGS+=(
+    --skill-matrix-file
+    "${LEARNING_ROOT}/skill-matrix-v4.json"
+  )
+fi
+if [[ -f "${LEARNING_ROOT}/campaign-state-v4.json" ]]; then
+  V4_RESEARCH_ARGS+=(
+    --v4-campaign-state-file
+    "${LEARNING_ROOT}/campaign-state-v4.json"
+  )
+fi
+
 "${BIN_DIR}/tasty6-session-engine" \
   "${NORMALIZED_JOURNAL}" \
   --state-dir "${ENGINE_STATE}" \
@@ -212,6 +235,7 @@ fi
   --research-trade-ledger-file "${RESEARCH_TRADE_LEDGER}" \
   --operator-inbox "${OPERATOR_INBOX}" \
   "${STRIKE_EVIDENCE_ARGS[@]}" \
+  "${V4_RESEARCH_ARGS[@]}" \
   --duration-seconds "$((DURATION_SECONDS + 120))" \
   >"${SESSION_ROOT}/session-engine.log" 2>&1 &
 ENGINE_PID="$!"

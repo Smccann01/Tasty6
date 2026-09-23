@@ -409,6 +409,7 @@ async fn run_mover_option_controller(
         let mut desired = bounded_desired_option_roster(
             &primary,
             &tracking.roster,
+            &research_pins,
             tasty6_market::MAXIMUM_OPTION_ROOTS,
         );
         add_spare_research_roots(
@@ -444,6 +445,7 @@ async fn run_mover_option_controller(
 fn bounded_desired_option_roster(
     primary: &str,
     roster: &[TrackedMover],
+    accepted_roots: &BTreeSet<String>,
     maximum_roots: usize,
 ) -> BTreeSet<String> {
     let mut selected = BTreeSet::new();
@@ -458,6 +460,12 @@ fn bounded_desired_option_roster(
     }
     if selected.len() < maximum_roots {
         selected.insert(primary.to_ascii_uppercase());
+    }
+    for symbol in accepted_roots {
+        if selected.len() == maximum_roots {
+            break;
+        }
+        selected.insert(symbol.to_ascii_uppercase());
     }
     let upside = roster
         .iter()
@@ -1303,7 +1311,7 @@ mod tests {
             ));
         }
 
-        let desired = bounded_desired_option_roster("SPY", &roster, 20);
+        let desired = bounded_desired_option_roster("SPY", &roster, &BTreeSet::new(), 20);
 
         assert_eq!(desired.len(), 20);
         assert!(desired.contains("SPY"));
@@ -1317,6 +1325,32 @@ mod tests {
             .filter(|symbol| symbol.starts_with("DOWN"))
             .count();
         assert!(upside.abs_diff(downside) <= 1);
+    }
+
+    #[test]
+    fn accepted_forecast_roots_take_slots_before_movers() {
+        let mut roster = Vec::new();
+        for rank in 1..=10 {
+            roster.push(tracked(
+                &format!("UP{rank}"),
+                TrackingReason::TopUp,
+                MoverDirection::Up,
+                rank,
+            ));
+            roster.push(tracked(
+                &format!("DOWN{rank}"),
+                TrackingReason::TopDown,
+                MoverDirection::Down,
+                rank,
+            ));
+        }
+        let accepted = BTreeSet::from(["AMD".to_owned(), "USO".to_owned(), "XLE".to_owned()]);
+        let desired = bounded_desired_option_roster("SPY", &roster, &accepted, 8);
+        assert!(desired.contains("SPY"));
+        assert!(desired.contains("AMD"));
+        assert!(desired.contains("USO"));
+        assert!(desired.contains("XLE"));
+        assert_eq!(desired.len(), 8);
     }
 
     #[test]

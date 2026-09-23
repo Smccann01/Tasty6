@@ -5,15 +5,24 @@
 //! `TastyCast` has no order, account, or broker-write concepts. It transforms bounded
 //! point-in-time underlying observations into immutable probability forecasts.
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
 use tasty6_core::{ConfigHash, PredictionId, SnapshotId, canonical_json};
 use tasty6_prediction::PriceSample;
 
+pub mod factor_residual;
 pub mod intelligence;
+pub mod run_detector;
+pub mod structure_advice;
+pub mod v4;
+pub mod v4_campaign;
+pub mod v4_skill;
 
+pub use factor_residual::{
+    AdaptiveFactorResidual, FACTOR_RESIDUAL_VERSION, FactorSnapshot, apply_factor_residual,
+};
 pub use intelligence::{
     BarrierRouterArtifact, CausalFeature, CompetingRiskForecast, CompetingRiskModelArtifact,
     ConditionalHazardForecast, FeatureConditionedHazardArtifact, ForecastAuthorityState,
@@ -22,6 +31,12 @@ pub use intelligence::{
     attach_competing_risk_challenger, attach_feature_conditioned_hazard,
     attach_joint_price_iv_challenger, attach_market_state, attach_shadow_path_challenger,
 };
+pub use run_detector::{
+    RUN_DETECTOR_POLICY_VERSION, RUN_HORIZON_SECONDS, RunDirection, RunState, detect_run,
+};
+
+/// SIM hold is 180–900s; quality is scored on this horizon rather than the mean of 60s–30m.
+const TRADE_QUALITY_HORIZON_SECONDS: u32 = 300;
 
 const Z10: f64 = -1.281_551_565_544_600_4;
 const Z25: f64 = -0.674_489_750_196_081_7;
@@ -51,7 +66,8 @@ impl ForecastModel {
             Self::StateSpace => "TASTYCAST_ALPHA_BETA_STATE_V1",
             Self::Logistic => "TASTYCAST_LOGISTIC_V1",
             Self::ReturnRegression => "TASTYCAST_RETURN_REGRESSION_V1",
-            Self::GradientBoosted | Self::Temporal => "UNAVAILABLE_NO_VALIDATED_ARTIFACT",
+            Self::GradientBoosted => "TASTYCAST_CAUSAL_STUMP_BOOST_V1",
+            Self::Temporal => "TASTYCAST_CAUSAL_HOLT_TEMPORAL_V1",
         }
     }
 }
@@ -292,6 +308,19 @@ pub struct ConformalHorizonCalibration {
     pub calibrated_50_half_width: Option<f64>,
 }
 
+/// Causal direction-probability calibration evidence. Ensemble members keep raw P(up); only the
+/// served horizon probability is mapped once enough matured outcomes exist.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectionHorizonCalibration {
+    pub version: String,
+    pub status: ConformalStatus,
+    pub sample_size: usize,
+    pub minimum_samples: usize,
+    pub brier_score: Option<f64>,
+    pub reliability_error: Option<f64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnsembleMember {
@@ -459,6 +488,10 @@ pub struct HorizonForecast {
     pub raw_price_quantiles: Option<PriceQuantiles>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibration: Option<ConformalHorizonCalibration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_probability_up: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction_calibration: Option<DirectionHorizonCalibration>,
     pub direction_agreement: f64,
     pub forecast_dispersion: f64,
     pub members: Vec<EnsembleMember>,
@@ -485,6 +518,10 @@ pub struct TastyCastForecast {
     pub calibration_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibration_snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction_calibration_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction_calibration_snapshot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cross_market_context: Option<CrossMarketContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1169,10 +1206,12 @@ pub fn assess_forecast(
     const MINIMUM_SCORE: f64 = 0.60;
     let horizon = forecast.horizon(horizon_seconds)?;
     let direction_edge = ((horizon.probability_up - 0.5).abs() * 2.0).clamp(0.0, 1.0);
+    let direction_calibrated = horizon.direction_calibration.as_ref().is_some_and(|state| {
+        state.status == ConformalStatus::Active && state.sample_size >= state.minimum_samples
+    });
     // Conformal state calibrates interval coverage only. It does not calibrate the direction
-    // probability, so it must never promote this forecast to `AcceptedCalibrated`. Keep the
-    // interval-quality contribution in the decomposable score while direction calibration is
-    // explicitly unavailable.
+    // probability, so it must never promote this forecast to `AcceptedCalibrated`. Direction
+    // auto-calibration may promote once it has enough matured outcomes.
     let interval_calibration = match horizon.calibration.as_ref() {
         Some(state) if state.status == ConformalStatus::Active => {
             let coverage = state.trailing_served_80_coverage.unwrap_or(0.8);
@@ -1214,15 +1253,20 @@ pub fn assess_forecast(
         reason_codes.push("OVERALL_SCORE_BELOW_60_PERCENT".to_owned());
     }
     let disposition = if reason_codes.is_empty() {
-        if horizon
-            .calibration
-            .as_ref()
-            .is_some_and(|state| state.status == ConformalStatus::Active)
-        {
-            reason_codes.push("INTERVAL_CALIBRATED_DIRECTION_UNCALIBRATED".to_owned());
+        if direction_calibrated {
+            reason_codes.push("DIRECTION_CALIBRATED_ONLINE".to_owned());
+            ForecastAcceptanceDisposition::AcceptedCalibrated
+        } else {
+            if horizon
+                .calibration
+                .as_ref()
+                .is_some_and(|state| state.status == ConformalStatus::Active)
+            {
+                reason_codes.push("INTERVAL_CALIBRATED_DIRECTION_UNCALIBRATED".to_owned());
+            }
+            reason_codes.push("ACCEPTED_FOR_SIM_RESEARCH_UNCALIBRATED".to_owned());
+            ForecastAcceptanceDisposition::AcceptedUncalibrated
         }
-        reason_codes.push("ACCEPTED_FOR_SIM_RESEARCH_UNCALIBRATED".to_owned());
-        ForecastAcceptanceDisposition::AcceptedUncalibrated
     } else {
         ForecastAcceptanceDisposition::Abstain
     };
@@ -1236,10 +1280,14 @@ pub fn assess_forecast(
         horizon_seconds,
         policy_version: FORECAST_ACCEPTANCE_POLICY_VERSION.to_owned(),
         disposition,
-        authority: if disposition == ForecastAcceptanceDisposition::Abstain {
-            ForecastAcceptanceAuthority::Abstain
-        } else {
-            ForecastAcceptanceAuthority::ResearchAcceptedUncalibrated
+        authority: match disposition {
+            ForecastAcceptanceDisposition::Abstain => ForecastAcceptanceAuthority::Abstain,
+            ForecastAcceptanceDisposition::AcceptedCalibrated => {
+                ForecastAcceptanceAuthority::CalibratedForecastAccepted
+            }
+            ForecastAcceptanceDisposition::AcceptedUncalibrated => {
+                ForecastAcceptanceAuthority::ResearchAcceptedUncalibrated
+            }
         },
         research_eligible: disposition != ForecastAcceptanceDisposition::Abstain,
         strike_gate_eligible: false,
@@ -1286,11 +1334,28 @@ fn forecast_archetype(
 ///
 /// # Errors
 /// Returns an error for invalid configuration, insufficient/future/non-finite data, or stale data.
+#[allow(clippy::too_many_lines)]
 pub fn forecast_at(
     config: &TastyCastConfig,
     symbol: &str,
     samples: &[PriceSample],
     decision_timestamp: DateTime<Utc>,
+) -> Result<TastyCastForecast, TastyCastError> {
+    forecast_at_with_skill(config, symbol, samples, decision_timestamp, None)
+}
+
+/// Same as [`forecast_at`], blending causal model skill into member weights when enough
+/// matured outcomes exist. Skill may only use outcomes strictly older than `decision_timestamp`.
+///
+/// # Errors
+/// Returns an error for invalid configuration, insufficient/future/non-finite data, or stale data.
+#[allow(clippy::too_many_lines)]
+pub fn forecast_at_with_skill(
+    config: &TastyCastConfig,
+    symbol: &str,
+    samples: &[PriceSample],
+    decision_timestamp: DateTime<Utc>,
+    skill: Option<&AdaptiveModelSkill>,
 ) -> Result<TastyCastForecast, TastyCastError> {
     config.validate()?;
     let symbol = normalize_symbol(symbol)?;
@@ -1343,20 +1408,45 @@ pub fn forecast_at(
     let horizons = config
         .horizons_seconds
         .iter()
-        .map(|horizon| ensemble_horizon(config, regime, &causal, &returns, source_price, *horizon))
+        .map(|horizon| {
+            ensemble_horizon(
+                config,
+                regime,
+                &causal,
+                &returns,
+                source_price,
+                *horizon,
+                skill,
+            )
+        })
         .collect::<Vec<_>>();
     let mean_agreement = average(horizons.iter().map(|item| item.direction_agreement));
+    let quality_horizon = horizons
+        .iter()
+        .find(|item| item.horizon_seconds == TRADE_QUALITY_HORIZON_SECONDS)
+        .or(horizons.first());
+    let trade_agreement = quality_horizon.map_or(mean_agreement, |item| item.direction_agreement);
     let active_members = horizons.first().map_or(0, |item| {
         item.members
             .iter()
             .filter(|member| member.status == ModelStatus::Active)
             .count()
     });
+    let directional_voters =
+        quality_horizon.map_or(0, |item| directional_voter_count(&item.members));
+    let after_hours_chop =
+        !is_us_equity_regular_hours(decision_timestamp) && regime == MarketRegime::Chop;
     let (quality, quality_reason) = if active_members < 4 {
         (ForecastQuality::Abstain, "INSUFFICIENT_ACTIVE_MODELS")
-    } else if source_age_ms > 5_000 || mean_agreement < 0.55 || regime_confidence < 0.45 {
+    } else if after_hours_chop {
+        (ForecastQuality::Low, "AFTER_HOURS_CHOP")
+    } else if source_age_ms > 5_000 || trade_agreement < 0.55 || regime_confidence < 0.45 {
         (ForecastQuality::Low, "LOW_ENSEMBLE_OR_REGIME_CONFIDENCE")
-    } else if mean_agreement >= 0.78 && regime_confidence >= 0.65 && causal.len() >= 30 {
+    } else if trade_agreement >= 0.78
+        && regime_confidence >= 0.65
+        && causal.len() >= 30
+        && directional_voters >= 3
+    {
         (ForecastQuality::High, "STRONG_CAUSAL_MODEL_AGREEMENT")
     } else {
         (ForecastQuality::Medium, "ADEQUATE_CAUSAL_MODEL_AGREEMENT")
@@ -1382,6 +1472,8 @@ pub fn forecast_at(
         weight_policy_version: config.weight_policy_version.clone(),
         calibration_version: config.calibration_version.clone(),
         calibration_snapshot_id: None,
+        direction_calibration_version: None,
+        direction_calibration_snapshot_id: None,
         cross_market_context: None,
         market_state: None,
         uncertainty_state: None,
@@ -1402,6 +1494,7 @@ fn ensemble_horizon(
     returns: &[f64],
     source_price: f64,
     horizon_seconds: u32,
+    skill: Option<&AdaptiveModelSkill>,
 ) -> HorizonForecast {
     let elapsed_seconds = samples
         .last()
@@ -1426,6 +1519,7 @@ fn ensemble_horizon(
     let recent_mean = average(recent.iter().copied());
     let regression = regression_return(samples, horizon_seconds);
     let state = state_space_return(returns, horizon_seconds, average_sample_seconds(samples));
+    let sample_seconds = average_sample_seconds(samples);
     let estimates = [
         (ForecastModel::Prior, 0.0),
         (
@@ -1439,17 +1533,27 @@ fn ensemble_horizon(
         (ForecastModel::StateSpace, state.clamp(-0.08, 0.08)),
         (
             ForecastModel::Logistic,
-            (recent_mean * f64::from(horizon_seconds) / average_sample_seconds(samples) * 0.65)
-                .clamp(-0.08, 0.08),
+            (recent_mean * f64::from(horizon_seconds) / sample_seconds * 0.65).clamp(-0.08, 0.08),
         ),
         (
             ForecastModel::ReturnRegression,
             regression.clamp(-0.08, 0.08),
         ),
+        (
+            ForecastModel::GradientBoosted,
+            causal_stump_boost_return(returns, horizon_seconds, sample_seconds).clamp(-0.08, 0.08),
+        ),
+        (
+            ForecastModel::Temporal,
+            holt_temporal_return(samples, horizon_seconds, sample_seconds).clamp(-0.08, 0.08),
+        ),
     ];
-    let raw_weights = regime_weights(regime);
-    let total_weight = raw_weights.iter().sum::<f64>();
-    let mut members = estimates
+    let raw_weights = skill.map_or_else(
+        || regime_weights(regime),
+        |state| state.blended_weights(horizon_seconds, regime),
+    );
+    let total_weight = raw_weights.iter().copied().sum::<f64>().max(f64::EPSILON);
+    let members = estimates
         .iter()
         .enumerate()
         .map(|(index, (model, expected))| EnsembleMember {
@@ -1463,18 +1567,6 @@ fn ensemble_horizon(
             weight: raw_weights[index] / total_weight,
         })
         .collect::<Vec<_>>();
-    for model in [ForecastModel::GradientBoosted, ForecastModel::Temporal] {
-        members.push(EnsembleMember {
-            model,
-            model_version: model.version().to_owned(),
-            status: ModelStatus::Unavailable,
-            reason: Some("NO_CHRONOLOGICALLY_VALIDATED_MODEL_ARTIFACT".to_owned()),
-            probability_up: None,
-            expected_return: None,
-            return_sigma: None,
-            weight: 0.0,
-        });
-    }
     let expected_return = members
         .iter()
         .map(|member| member.weight * member.expected_return.unwrap_or(0.0))
@@ -1497,17 +1589,8 @@ fn ensemble_horizon(
         p90: Z90.mul_add(mixture_sigma, expected_return),
     };
     let price_quantiles = price_quantiles(source_price, &return_quantiles);
-    let expected_direction = expected_return >= 0.0;
-    let active_count = members
-        .iter()
-        .filter(|member| member.status == ModelStatus::Active)
-        .count();
-    let agreement_count = members
-        .iter()
-        .filter(|member| member.status == ModelStatus::Active)
-        .filter(|member| (member.expected_return.unwrap_or(0.0) >= 0.0) == expected_direction)
-        .count();
-    let direction_agreement = agreement_count as f64 / active_count.max(1) as f64;
+    let vote_epsilon = (0.20 * sigma).max(1e-6);
+    let direction_agreement = weighted_direction_agreement(&members, expected_return, vote_epsilon);
     let forecast_dispersion = standard_deviation(
         &members
             .iter()
@@ -1524,6 +1607,8 @@ fn ensemble_horizon(
         raw_return_quantiles: None,
         raw_price_quantiles: None,
         calibration: None,
+        raw_probability_up: None,
+        direction_calibration: None,
         direction_agreement,
         forecast_dispersion,
         path: build_path(
@@ -1723,6 +1808,372 @@ impl AdaptiveConformalCalibrator {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DirectionObservation {
+    probability_up: f64,
+    realized_up: bool,
+}
+
+/// Bounded online direction-probability calibrator. Observations may be added only after their
+/// forecast horizon has elapsed; applying this state to a later forecast is causal.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdaptiveDirectionCalibrator {
+    pub version: String,
+    pub minimum_samples: usize,
+    pub maximum_samples_per_horizon: usize,
+    buckets: BTreeMap<u32, VecDeque<DirectionObservation>>,
+}
+
+impl AdaptiveDirectionCalibrator {
+    /// Creates a bounded direction calibrator.
+    ///
+    /// # Errors
+    /// Returns an error for an empty version or unsafe sample bounds.
+    pub fn new(
+        version: impl Into<String>,
+        minimum_samples: usize,
+        maximum_samples_per_horizon: usize,
+    ) -> Result<Self, TastyCastError> {
+        let value = Self {
+            version: version.into(),
+            minimum_samples,
+            maximum_samples_per_horizon,
+            buckets: BTreeMap::new(),
+        };
+        value.validate()?;
+        Ok(value)
+    }
+
+    /// Validates persisted direction-calibration state before it is trusted.
+    ///
+    /// # Errors
+    /// Returns an error when bounds or observations are invalid.
+    pub fn validate(&self) -> Result<(), TastyCastError> {
+        if self.version.trim().is_empty()
+            || self.minimum_samples < 10
+            || self.maximum_samples_per_horizon < self.minimum_samples
+            || self.maximum_samples_per_horizon > 10_000
+            || self.buckets.iter().any(|(horizon, observations)| {
+                *horizon == 0
+                    || observations.len() > self.maximum_samples_per_horizon
+                    || observations.iter().any(|item| {
+                        !item.probability_up.is_finite()
+                            || !(0.0..=1.0).contains(&item.probability_up)
+                    })
+            })
+        {
+            return Err(TastyCastError::InvalidCalibrationState);
+        }
+        Ok(())
+    }
+
+    /// Records one matured direction outcome from the raw (pre-map) probability.
+    ///
+    /// # Errors
+    /// Returns an error for a non-finite result or invalid persisted state.
+    pub fn observe(
+        &mut self,
+        forecast: &HorizonForecast,
+        realized_return: f64,
+    ) -> Result<(), TastyCastError> {
+        self.observe_probability(
+            forecast.horizon_seconds,
+            forecast
+                .raw_probability_up
+                .unwrap_or(forecast.probability_up),
+            realized_return,
+        )
+    }
+
+    /// Records one matured direction outcome without a full horizon struct.
+    ///
+    /// # Errors
+    /// Returns an error for a non-finite result or invalid persisted state.
+    pub fn observe_probability(
+        &mut self,
+        horizon_seconds: u32,
+        probability_up: f64,
+        realized_return: f64,
+    ) -> Result<(), TastyCastError> {
+        self.validate()?;
+        if horizon_seconds == 0
+            || !realized_return.is_finite()
+            || !probability_up.is_finite()
+            || !(0.0..=1.0).contains(&probability_up)
+        {
+            return Err(TastyCastError::InvalidCalibrationObservation);
+        }
+        let observation = DirectionObservation {
+            probability_up,
+            realized_up: realized_return > 0.0,
+        };
+        let bucket = self.buckets.entry(horizon_seconds).or_default();
+        bucket.push_back(observation);
+        while bucket.len() > self.maximum_samples_per_horizon {
+            bucket.pop_front();
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn sample_size(&self, horizon_seconds: u32) -> usize {
+        self.buckets.get(&horizon_seconds).map_or(0, VecDeque::len)
+    }
+
+    /// Maps served P(up) from previously matured outcomes. Ensemble members stay raw.
+    ///
+    /// # Errors
+    /// Returns an error when calibration state cannot be validated or hashed.
+    pub fn apply(&self, forecast: &mut TastyCastForecast) -> Result<(), TastyCastError> {
+        self.validate()?;
+        let snapshot_id = hex::encode(Sha256::digest(canonical_json(self)?));
+        for horizon in &mut forecast.horizons {
+            if horizon.raw_probability_up.is_none() {
+                horizon.raw_probability_up = Some(horizon.probability_up);
+            }
+            let observations = self.buckets.get(&horizon.horizon_seconds);
+            let sample_size = observations.map_or(0, VecDeque::len);
+            let active = sample_size >= self.minimum_samples;
+            let mapped = observations
+                .filter(|_| active)
+                .map(|values| calibrated_direction_probability(values, horizon.probability_up));
+            if let Some(calibrated) = mapped {
+                horizon.probability_up = calibrated;
+            }
+            horizon.direction_calibration = Some(DirectionHorizonCalibration {
+                version: self.version.clone(),
+                status: if active {
+                    ConformalStatus::Active
+                } else {
+                    ConformalStatus::Warming
+                },
+                sample_size,
+                minimum_samples: self.minimum_samples,
+                brier_score: observations.and_then(direction_brier),
+                reliability_error: observations.and_then(direction_reliability_error),
+            });
+        }
+        forecast.direction_calibration_version = Some(self.version.clone());
+        forecast.direction_calibration_snapshot_id = Some(snapshot_id.clone());
+        forecast.forecast_id = PredictionId::derived(&format!(
+            "{}/{}/{}",
+            forecast.forecast_id, self.version, snapshot_id
+        ));
+        Ok(())
+    }
+}
+
+pub const MODEL_SKILL_VERSION: &str = "TASTYCAST_MODEL_SKILL_V1";
+const MODEL_SKILL_BLEND: f64 = 0.70;
+
+/// Trailing per-model Brier scores. Observations are matured outcomes only.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdaptiveModelSkill {
+    pub version: String,
+    pub minimum_samples: usize,
+    pub maximum_samples_per_key: usize,
+    buckets: BTreeMap<String, VecDeque<f64>>,
+}
+
+impl AdaptiveModelSkill {
+    /// Creates empty causal model-skill state.
+    ///
+    /// # Errors
+    /// Returns an error for empty version or unsafe bounds.
+    pub fn new(
+        version: impl Into<String>,
+        minimum_samples: usize,
+        maximum_samples_per_key: usize,
+    ) -> Result<Self, TastyCastError> {
+        let value = Self {
+            version: version.into(),
+            minimum_samples,
+            maximum_samples_per_key,
+            buckets: BTreeMap::new(),
+        };
+        value.validate()?;
+        Ok(value)
+    }
+
+    /// Validates persisted skill state.
+    ///
+    /// # Errors
+    /// Returns an error when bounds or observations are invalid.
+    pub fn validate(&self) -> Result<(), TastyCastError> {
+        if self.version.trim().is_empty()
+            || self.minimum_samples < 10
+            || self.maximum_samples_per_key < self.minimum_samples
+            || self.maximum_samples_per_key > 10_000
+            || self.buckets.values().any(|values| {
+                values.len() > self.maximum_samples_per_key
+                    || values.iter().any(|value| !value.is_finite())
+            })
+        {
+            return Err(TastyCastError::InvalidCalibrationState);
+        }
+        Ok(())
+    }
+
+    /// Records one matured Brier score per active member.
+    ///
+    /// # Errors
+    /// Returns an error for invalid state or a non-finite realized return.
+    pub fn observe(
+        &mut self,
+        horizon: &HorizonForecast,
+        realized_return: f64,
+    ) -> Result<(), TastyCastError> {
+        self.validate()?;
+        if horizon.horizon_seconds == 0 || !realized_return.is_finite() {
+            return Err(TastyCastError::InvalidCalibrationObservation);
+        }
+        let actual = if realized_return > 0.0 { 1.0 } else { 0.0 };
+        for member in &horizon.members {
+            if member.status != ModelStatus::Active {
+                continue;
+            }
+            let Some(probability) = member.probability_up else {
+                continue;
+            };
+            if !probability.is_finite() {
+                continue;
+            }
+            let brier = (probability.clamp(1e-9, 1.0 - 1e-9) - actual).powi(2);
+            let key = skill_key(horizon.horizon_seconds, member.model);
+            let bucket = self.buckets.entry(key).or_default();
+            bucket.push_back(brier);
+            while bucket.len() > self.maximum_samples_per_key {
+                bucket.pop_front();
+            }
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn blended_weights(&self, horizon_seconds: u32, regime: MarketRegime) -> [f64; 8] {
+        let regime_w = regime_weights(regime);
+        let models = [
+            ForecastModel::Prior,
+            ForecastModel::Momentum,
+            ForecastModel::MeanReversion,
+            ForecastModel::StateSpace,
+            ForecastModel::Logistic,
+            ForecastModel::ReturnRegression,
+            ForecastModel::GradientBoosted,
+            ForecastModel::Temporal,
+        ];
+        let mut skill_w = [0.0; 8];
+        let mut ready = true;
+        for (index, model) in models.iter().enumerate() {
+            let bucket = self.buckets.get(&skill_key(horizon_seconds, *model));
+            let n = bucket.map_or(0, VecDeque::len);
+            if n < self.minimum_samples {
+                ready = false;
+                break;
+            }
+            let Some(values) = bucket else {
+                ready = false;
+                break;
+            };
+            let mean_brier = average(values.iter().copied()).clamp(1e-4, 1.0);
+            skill_w[index] = (1.0 / mean_brier).max(0.0);
+        }
+        if !ready {
+            return regime_w;
+        }
+        let skill_sum = skill_w.iter().copied().sum::<f64>().max(f64::EPSILON);
+        let mut blended = [0.0; 8];
+        let mut total = 0.0;
+        for index in 0..8 {
+            blended[index] = (1.0 - MODEL_SKILL_BLEND) * regime_w[index]
+                + MODEL_SKILL_BLEND * (skill_w[index] / skill_sum);
+            total += blended[index];
+        }
+        if total <= f64::EPSILON {
+            return regime_w;
+        }
+        for weight in &mut blended {
+            *weight /= total;
+        }
+        blended
+    }
+}
+
+fn skill_key(horizon_seconds: u32, model: ForecastModel) -> String {
+    format!("{horizon_seconds}/{}", model.version())
+}
+
+const DIRECTION_CALIBRATION_EDGES: [f64; 6] = [0.0, 0.45, 0.50, 0.55, 0.65, 1.000_000_1];
+
+fn calibrated_direction_probability(
+    observations: &VecDeque<DirectionObservation>,
+    probability_up: f64,
+) -> f64 {
+    let mut counts = [(0_u32, 0_u32); 5];
+    for item in observations {
+        if let Some(index) = direction_bin(item.probability_up) {
+            counts[index].1 = counts[index].1.saturating_add(1);
+            if item.realized_up {
+                counts[index].0 = counts[index].0.saturating_add(1);
+            }
+        }
+    }
+    let index = direction_bin(probability_up).unwrap_or(2);
+    let (wins, n) = counts[index];
+    ((f64::from(wins) + 1.0) / (f64::from(n) + 2.0)).clamp(0.02, 0.98)
+}
+
+fn direction_bin(probability_up: f64) -> Option<usize> {
+    DIRECTION_CALIBRATION_EDGES
+        .windows(2)
+        .position(|edges| probability_up >= edges[0] && probability_up < edges[1])
+}
+
+fn direction_brier(observations: &VecDeque<DirectionObservation>) -> Option<f64> {
+    if observations.is_empty() {
+        return None;
+    }
+    let total = observations
+        .iter()
+        .map(|item| {
+            let outcome = if item.realized_up { 1.0 } else { 0.0 };
+            (item.probability_up - outcome).powi(2)
+        })
+        .sum::<f64>();
+    Some(total / observations.len() as f64)
+}
+
+fn direction_reliability_error(observations: &VecDeque<DirectionObservation>) -> Option<f64> {
+    if observations.is_empty() {
+        return None;
+    }
+    let mut counts = [(0_u32, 0_u32, 0.0); 5];
+    for item in observations {
+        if let Some(index) = direction_bin(item.probability_up) {
+            counts[index].1 = counts[index].1.saturating_add(1);
+            counts[index].2 += item.probability_up;
+            if item.realized_up {
+                counts[index].0 = counts[index].0.saturating_add(1);
+            }
+        }
+    }
+    let n = observations.len() as f64;
+    let error = counts
+        .into_iter()
+        .filter(|(_, count, _)| *count > 0)
+        .map(|(wins, count, sum_p)| {
+            let count = f64::from(count);
+            let observed = f64::from(wins) / count;
+            let forecast = sum_p / count;
+            (count / n) * (forecast - observed).abs()
+        })
+        .sum::<f64>();
+    Some(error)
+}
+
 fn calibration_view(
     version: &str,
     minimum_samples: usize,
@@ -1899,16 +2350,267 @@ fn classify_regime(returns: &[f64]) -> (MarketRegime, f64) {
     }
 }
 
-fn regime_weights(regime: MarketRegime) -> [f64; 6] {
+fn regime_weights(regime: MarketRegime) -> [f64; 8] {
     match regime {
-        MarketRegime::TrendUp | MarketRegime::TrendDown => [0.05, 0.30, 0.05, 0.25, 0.15, 0.20],
-        MarketRegime::MeanReverting => [0.08, 0.08, 0.34, 0.22, 0.14, 0.14],
-        MarketRegime::HighVolatility | MarketRegime::EventShock => {
-            [0.15, 0.12, 0.18, 0.30, 0.15, 0.10]
+        MarketRegime::TrendUp | MarketRegime::TrendDown => {
+            [0.04, 0.24, 0.04, 0.20, 0.12, 0.16, 0.12, 0.08]
         }
-        MarketRegime::LowVolatility => [0.12, 0.18, 0.18, 0.24, 0.14, 0.14],
-        MarketRegime::Chop => [0.10, 0.10, 0.28, 0.24, 0.14, 0.14],
+        MarketRegime::MeanReverting => [0.06, 0.06, 0.26, 0.18, 0.12, 0.12, 0.10, 0.10],
+        MarketRegime::HighVolatility | MarketRegime::EventShock => {
+            [0.10, 0.10, 0.14, 0.24, 0.12, 0.08, 0.12, 0.10]
+        }
+        MarketRegime::LowVolatility => [0.08, 0.14, 0.14, 0.18, 0.12, 0.12, 0.12, 0.10],
+        MarketRegime::Chop => [0.08, 0.08, 0.20, 0.18, 0.12, 0.12, 0.12, 0.10],
     }
+}
+
+fn member_direction_vote(member: &EnsembleMember, vote_epsilon: f64) -> Option<bool> {
+    if member.status != ModelStatus::Active || member.model == ForecastModel::Prior {
+        return None;
+    }
+    let expected = member.expected_return?;
+    (expected.abs() >= vote_epsilon).then_some(expected > 0.0)
+}
+
+fn vote_epsilon_for(member: &EnsembleMember) -> f64 {
+    (0.20 * member.return_sigma.unwrap_or(0.0)).max(1e-6)
+}
+
+fn directional_voter_count(members: &[EnsembleMember]) -> usize {
+    members
+        .iter()
+        .filter(|member| member_direction_vote(member, vote_epsilon_for(member)).is_some())
+        .count()
+}
+
+fn weighted_direction_agreement(
+    members: &[EnsembleMember],
+    expected_return: f64,
+    vote_epsilon: f64,
+) -> f64 {
+    let ensemble_up = expected_return > vote_epsilon;
+    let ensemble_down = expected_return < -vote_epsilon;
+    if !ensemble_up && !ensemble_down {
+        return 0.0;
+    }
+    let mut agree = 0.0;
+    let mut total = 0.0;
+    for member in members {
+        let Some(vote_up) = member_direction_vote(member, vote_epsilon) else {
+            continue;
+        };
+        total += member.weight.max(0.0);
+        if vote_up == ensemble_up {
+            agree += member.weight.max(0.0);
+        }
+    }
+    if total <= f64::EPSILON {
+        0.0
+    } else {
+        agree / total
+    }
+}
+
+fn causal_stump_boost_return(returns: &[f64], horizon_seconds: u32, sample_seconds: f64) -> f64 {
+    if returns.len() < 16 {
+        return 0.0;
+    }
+    let mut rows = Vec::new();
+    for end in 12..returns.len() {
+        let window = &returns[end.saturating_sub(12)..end];
+        let lag1 = *window.last().unwrap_or(&0.0);
+        let mean3 = average(window.iter().rev().take(3).copied());
+        let mean6 = average(window.iter().rev().take(6).copied());
+        let vol6 = standard_deviation(&window[window.len().saturating_sub(6)..]);
+        rows.push(([lag1, mean3, mean6, vol6], returns[end]));
+    }
+    if rows.len() < 8 {
+        return 0.0;
+    }
+    let mut residual: Vec<f64> = rows.iter().map(|row| row.1).collect();
+    let mut stumps = Vec::new();
+    for _ in 0..6 {
+        let mut best: Option<(usize, f64, f64, f64, f64)> = None;
+        for feature in 0..4 {
+            let mut values = rows.iter().map(|row| row.0[feature]).collect::<Vec<_>>();
+            values.sort_by(f64::total_cmp);
+            let split = values[values.len() / 2];
+            let mut left = (0.0, 0_usize);
+            let mut right = (0.0, 0_usize);
+            for (row, resid) in rows.iter().zip(residual.iter()) {
+                if row.0[feature] <= split {
+                    left.0 += *resid;
+                    left.1 += 1;
+                } else {
+                    right.0 += *resid;
+                    right.1 += 1;
+                }
+            }
+            if left.1 == 0 || right.1 == 0 {
+                continue;
+            }
+            let left_mean = left.0 / left.1 as f64;
+            let right_mean = right.0 / right.1 as f64;
+            let sse = rows
+                .iter()
+                .zip(residual.iter())
+                .map(|(row, resid)| {
+                    let pred = if row.0[feature] <= split {
+                        left_mean
+                    } else {
+                        right_mean
+                    };
+                    (resid - pred).powi(2)
+                })
+                .sum::<f64>();
+            if best.as_ref().is_none_or(|current| sse < current.4) {
+                best = Some((feature, split, left_mean, right_mean, sse));
+            }
+        }
+        let Some((feature, split, left_mean, right_mean, _)) = best else {
+            break;
+        };
+        for (row, resid) in rows.iter().zip(residual.iter_mut()) {
+            let pred = if row.0[feature] <= split {
+                left_mean
+            } else {
+                right_mean
+            };
+            *resid -= pred;
+        }
+        stumps.push((feature, split, left_mean, right_mean));
+    }
+    let last = &returns[returns.len().saturating_sub(12)..];
+    let features = [
+        *last.last().unwrap_or(&0.0),
+        average(last.iter().rev().take(3).copied()),
+        average(last.iter().rev().take(6).copied()),
+        standard_deviation(&last[last.len().saturating_sub(6)..]),
+    ];
+    let mut prediction = 0.0;
+    for (feature, split, left_mean, right_mean) in stumps {
+        prediction += if features[feature] <= split {
+            left_mean
+        } else {
+            right_mean
+        };
+    }
+    prediction * (f64::from(horizon_seconds) / sample_seconds.max(0.1))
+}
+
+fn holt_temporal_return(
+    samples: &[&PriceSample],
+    horizon_seconds: u32,
+    sample_seconds: f64,
+) -> f64 {
+    if samples.len() < 8 {
+        return 0.0;
+    }
+    let logs = samples
+        .iter()
+        .map(|sample| sample.price.ln())
+        .collect::<Vec<_>>();
+    let mut level = logs[0];
+    let mut trend = logs.get(1).copied().unwrap_or(level) - level;
+    for value in logs.iter().skip(1) {
+        let prev_level = level;
+        level = 0.35 * value + 0.65 * (level + trend);
+        trend = 0.08 * (level - prev_level) + 0.92 * trend;
+    }
+    let steps = (f64::from(horizon_seconds) / sample_seconds.max(0.1)).max(1.0);
+    (level + trend * steps).exp() / samples.last().map_or(1.0, |sample| sample.price) - 1.0
+}
+
+/// Cheap skip for the 8-member ensemble: after-hours CHOP cannot be HIGH.
+///
+/// Uses the same causal return window as [`forecast_at`]. When this is true, callers may
+/// omit `forecast_at` while still recording prices and resolving matured outcomes.
+#[must_use]
+pub fn after_hours_chop_skip(
+    config: &TastyCastConfig,
+    samples: &[PriceSample],
+    decision_timestamp: DateTime<Utc>,
+) -> bool {
+    if is_us_equity_regular_hours(decision_timestamp) {
+        return false;
+    }
+    causal_simple_returns(config, samples, decision_timestamp)
+        .is_some_and(|returns| classify_regime(&returns).0 == MarketRegime::Chop)
+}
+
+fn causal_simple_returns(
+    config: &TastyCastConfig,
+    samples: &[PriceSample],
+    decision_timestamp: DateTime<Utc>,
+) -> Option<Vec<f64>> {
+    let causal = samples
+        .iter()
+        .filter(|sample| sample.timestamp <= decision_timestamp)
+        .filter(|sample| {
+            decision_timestamp
+                .signed_duration_since(sample.timestamp)
+                .num_seconds()
+                <= i64::from(config.lookback_seconds)
+        })
+        .collect::<Vec<_>>();
+    if causal.len() < config.minimum_samples {
+        return None;
+    }
+    let returns = causal
+        .windows(2)
+        .filter_map(|pair| {
+            let value = pair[1].price / pair[0].price - 1.0;
+            value.is_finite().then_some(value)
+        })
+        .collect::<Vec<_>>();
+    (returns.len() >= 2).then_some(returns)
+}
+
+/// Minutes from Eastern midnight for `timestamp` (DST-aware). Same clock as [`is_us_equity_regular_hours`].
+#[must_use]
+pub fn us_eastern_clock_minutes(timestamp: DateTime<Utc>) -> i32 {
+    let offset_hours = us_eastern_offset_hours(timestamp.date_naive());
+    let utc_minutes = i32::try_from(timestamp.hour() * 60 + timestamp.minute()).unwrap_or(0);
+    let eastern_minutes = utc_minutes + offset_hours.saturating_mul(60);
+    ((eastern_minutes % (24 * 60)) + (24 * 60)) % (24 * 60)
+}
+
+#[must_use]
+pub fn is_us_equity_regular_hours(timestamp: DateTime<Utc>) -> bool {
+    match timestamp.weekday() {
+        Weekday::Sat | Weekday::Sun => return false,
+        _ => {}
+    }
+    (9 * 60 + 30..16 * 60).contains(&us_eastern_clock_minutes(timestamp))
+}
+
+fn us_eastern_offset_hours(date: NaiveDate) -> i32 {
+    // America/New_York: UTC-4 in DST, UTC-5 otherwise. DST starts the second Sunday in March
+    // and ends the first Sunday in November.
+    let year = date.year();
+    let dst_start = nth_weekday(year, 3, Weekday::Sun, 2);
+    let dst_end = nth_weekday(year, 11, Weekday::Sun, 1);
+    if date >= dst_start && date < dst_end {
+        -4
+    } else {
+        -5
+    }
+}
+
+fn nth_weekday(year: i32, month: u32, weekday: Weekday, nth: u8) -> NaiveDate {
+    let mut remaining = nth;
+    for day in 1..=31 {
+        let Some(date) = NaiveDate::from_ymd_opt(year, month, day) else {
+            break;
+        };
+        if date.weekday() == weekday {
+            remaining -= 1;
+            if remaining == 0 {
+                return date;
+            }
+        }
+    }
+    NaiveDate::from_ymd_opt(year, month, 1).expect("valid fallback date")
 }
 
 fn regression_return(samples: &[&PriceSample], horizon_seconds: u32) -> f64 {
@@ -2094,6 +2796,8 @@ pub enum TastyCastError {
     InvalidJointPriceIvModel,
     #[error("invalid or non-causal temporal/foundation path challenger")]
     InvalidPathChallenger,
+    #[error("invalid TastyCast V4 model or served forecast contract")]
+    InvalidV4Contract,
     #[error(transparent)]
     Serialization(#[from] serde_json::Error),
 }
@@ -2114,6 +2818,27 @@ mod tests {
                 snapshot_id: SnapshotId::derived(&format!("snapshot-{index}")),
             })
             .collect()
+    }
+
+    #[test]
+    fn forecast_at_throughput_smoke() {
+        let input = samples(80, 0.015);
+        let decision = input.last().unwrap().timestamp;
+        let config = TastyCastConfig::default();
+        let warmup = forecast_at(&config, "AMD", &input, decision).unwrap();
+        assert_eq!(warmup.horizons.first().map(|h| h.members.len()), Some(8));
+        let started = std::time::Instant::now();
+        let n = 200_u32;
+        for _ in 0..n {
+            let _ = forecast_at(&config, "AMD", &input, decision).unwrap();
+        }
+        let elapsed = started.elapsed();
+        let per = elapsed / n;
+        eprintln!(
+            "forecast_at n={n} total={elapsed:?} per={per:?} ({:.0} /s)",
+            f64::from(n) / elapsed.as_secs_f64()
+        );
+        assert!(per.as_millis() < 250, "forecast_at too slow: {per:?}");
     }
 
     #[test]
@@ -2189,7 +2914,7 @@ mod tests {
     }
 
     #[test]
-    fn trained_members_are_honestly_unavailable_and_weights_are_normalized() {
+    fn causal_boost_and_temporal_are_active_and_weights_are_normalized() {
         let input = samples(80, -0.01);
         let forecast = forecast_at(
             &TastyCastConfig::default(),
@@ -2198,22 +2923,203 @@ mod tests {
             input.last().unwrap().timestamp,
         )
         .unwrap();
-        for horizon in forecast.horizons {
+        for horizon in &forecast.horizons {
             let weight = horizon
                 .members
                 .iter()
                 .map(|member| member.weight)
                 .sum::<f64>();
             assert!((weight - 1.0).abs() < 1e-9);
-            assert_eq!(
+            assert_eq!(horizon.members.len(), 8);
+            assert!(
                 horizon
                     .members
                     .iter()
-                    .filter(|member| member.status == ModelStatus::Unavailable)
-                    .count(),
-                2
+                    .all(|member| member.status == ModelStatus::Active)
+            );
+            assert!(
+                horizon
+                    .members
+                    .iter()
+                    .any(|member| member.model == ForecastModel::GradientBoosted
+                        && member.model_version == "TASTYCAST_CAUSAL_STUMP_BOOST_V1")
+            );
+            assert!(
+                horizon
+                    .members
+                    .iter()
+                    .any(|member| member.model == ForecastModel::Temporal
+                        && member.model_version == "TASTYCAST_CAUSAL_HOLT_TEMPORAL_V1")
             );
         }
+    }
+
+    #[test]
+    fn quality_uses_five_minute_horizon_not_the_thirty_minute_mean() {
+        let start = DateTime::parse_from_rfc3339("2026-09-18T14:30:00Z")
+            .unwrap()
+            .to_utc();
+        let input = (0..80)
+            .map(|index| PriceSample {
+                timestamp: start + Duration::seconds(i64::from(index)),
+                price: 100.0 + 0.04 * f64::from(index),
+                snapshot_id: SnapshotId::derived(&format!("rth-trend-{index}")),
+            })
+            .collect::<Vec<_>>();
+        let forecast = forecast_at(
+            &TastyCastConfig::default(),
+            "SPY",
+            &input,
+            input.last().unwrap().timestamp,
+        )
+        .unwrap();
+        let agr_300 = forecast
+            .horizon(300)
+            .map(|item| item.direction_agreement)
+            .unwrap_or(0.0);
+        match forecast.quality {
+            ForecastQuality::High => {
+                assert!(agr_300 >= 0.78);
+                assert!(forecast.regime_confidence >= 0.65);
+            }
+            ForecastQuality::Medium => {
+                assert!(agr_300 >= 0.55);
+            }
+            ForecastQuality::Low | ForecastQuality::Abstain => {
+                assert!(agr_300 < 0.55 || forecast.regime_confidence < 0.45);
+            }
+        }
+    }
+
+    #[test]
+    fn after_hours_chop_cannot_be_high() {
+        let start = DateTime::parse_from_rfc3339("2026-09-19T18:00:00Z")
+            .unwrap()
+            .to_utc();
+        let input = (0..80)
+            .map(|index| PriceSample {
+                timestamp: start + Duration::seconds(i64::from(index)),
+                price: 100.0 + if index % 2 == 0 { 0.04 } else { -0.03 },
+                snapshot_id: SnapshotId::derived(&format!("chop-{index}")),
+            })
+            .collect::<Vec<_>>();
+        let forecast = forecast_at(
+            &TastyCastConfig::default(),
+            "SPY",
+            &input,
+            input.last().unwrap().timestamp,
+        )
+        .unwrap();
+        assert_eq!(forecast.regime, MarketRegime::Chop);
+        assert_eq!(forecast.quality, ForecastQuality::Low);
+        assert_eq!(forecast.quality_reason, "AFTER_HOURS_CHOP");
+        assert!(after_hours_chop_skip(
+            &TastyCastConfig::default(),
+            &input,
+            input.last().unwrap().timestamp,
+        ));
+    }
+
+    #[test]
+    fn us_equity_regular_hours_uses_eastern_offset() {
+        let rth_open_edt = DateTime::parse_from_rfc3339("2026-09-18T13:30:00Z")
+            .unwrap()
+            .to_utc();
+        let rth_close_edt = DateTime::parse_from_rfc3339("2026-09-18T20:00:00Z")
+            .unwrap()
+            .to_utc();
+        let rth_open_est = DateTime::parse_from_rfc3339("2026-01-16T14:30:00Z")
+            .unwrap()
+            .to_utc();
+        let after_hours = DateTime::parse_from_rfc3339("2026-09-18T21:00:00Z")
+            .unwrap()
+            .to_utc();
+        assert!(is_us_equity_regular_hours(rth_open_edt));
+        assert!(is_us_equity_regular_hours(
+            rth_open_edt + Duration::seconds(60)
+        ));
+        assert!(!is_us_equity_regular_hours(
+            rth_open_edt - Duration::seconds(60)
+        ));
+        assert!(!is_us_equity_regular_hours(rth_close_edt));
+        assert!(is_us_equity_regular_hours(
+            rth_close_edt - Duration::seconds(60)
+        ));
+        assert!(is_us_equity_regular_hours(rth_open_est));
+        assert!(!is_us_equity_regular_hours(after_hours));
+    }
+
+    #[test]
+    fn after_hours_chop_skip_is_false_in_regular_hours() {
+        let start = DateTime::parse_from_rfc3339("2026-09-18T14:30:00Z")
+            .unwrap()
+            .to_utc();
+        let input = (0..80)
+            .map(|index| PriceSample {
+                timestamp: start + Duration::seconds(i64::from(index)),
+                price: 100.0 + if index % 2 == 0 { 0.04 } else { -0.03 },
+                snapshot_id: SnapshotId::derived(&format!("rth-chop-{index}")),
+            })
+            .collect::<Vec<_>>();
+        let decision = input.last().unwrap().timestamp;
+        assert!(is_us_equity_regular_hours(decision));
+        assert!(!after_hours_chop_skip(
+            &TastyCastConfig::default(),
+            &input,
+            decision,
+        ));
+    }
+
+    #[test]
+    fn after_hours_chop_skip_is_false_for_after_hours_trend() {
+        let start = DateTime::parse_from_rfc3339("2026-09-18T21:00:00Z")
+            .unwrap()
+            .to_utc();
+        let input = (0..80)
+            .map(|index| PriceSample {
+                timestamp: start + Duration::seconds(i64::from(index)),
+                price: 100.0 + 0.05 * f64::from(index),
+                snapshot_id: SnapshotId::derived(&format!("ah-trend-{index}")),
+            })
+            .collect::<Vec<_>>();
+        let decision = input.last().unwrap().timestamp;
+        assert!(!is_us_equity_regular_hours(decision));
+        let forecast = forecast_at(&TastyCastConfig::default(), "SPY", &input, decision).unwrap();
+        assert_ne!(forecast.regime, MarketRegime::Chop);
+        assert!(!after_hours_chop_skip(
+            &TastyCastConfig::default(),
+            &input,
+            decision,
+        ));
+    }
+
+    #[test]
+    fn prior_is_excluded_from_direction_votes() {
+        let members = vec![
+            EnsembleMember {
+                model: ForecastModel::Prior,
+                model_version: ForecastModel::Prior.version().to_owned(),
+                status: ModelStatus::Active,
+                reason: None,
+                probability_up: Some(0.5),
+                expected_return: Some(0.0),
+                return_sigma: Some(0.01),
+                weight: 0.5,
+            },
+            EnsembleMember {
+                model: ForecastModel::Momentum,
+                model_version: ForecastModel::Momentum.version().to_owned(),
+                status: ModelStatus::Active,
+                reason: None,
+                probability_up: Some(0.8),
+                expected_return: Some(0.02),
+                return_sigma: Some(0.01),
+                weight: 0.5,
+            },
+        ];
+        assert_eq!(directional_voter_count(&members), 1);
+        let agreement = weighted_direction_agreement(&members, 0.01, 0.002);
+        assert!((agreement - 1.0).abs() < 1e-9);
     }
 
     #[test]
@@ -2264,6 +3170,72 @@ mod tests {
                 .reason_codes
                 .iter()
                 .any(|reason| reason == "DIRECTION_EDGE_BELOW_10_PERCENT")
+        );
+    }
+
+    #[test]
+    fn medium_quality_forecast_can_enter_sim_research() {
+        let input = samples(80, 0.02);
+        let mut forecast = forecast_at(
+            &TastyCastConfig::default(),
+            "AMD",
+            &input,
+            input.last().unwrap().timestamp,
+        )
+        .unwrap();
+        forecast.quality = ForecastQuality::Medium;
+        forecast.regime_confidence = 0.9;
+        forecast.source_age_ms = 0;
+        let horizon = forecast
+            .horizons
+            .iter_mut()
+            .find(|item| item.horizon_seconds == 300)
+            .unwrap();
+        horizon.probability_up = 0.82;
+        horizon.direction_agreement = 0.95;
+        let acceptance = assess_forecast(&forecast, 300).unwrap();
+        assert_eq!(
+            acceptance.disposition,
+            ForecastAcceptanceDisposition::AcceptedUncalibrated
+        );
+        assert!(
+            !acceptance
+                .reason_codes
+                .iter()
+                .any(|reason| reason == "FORECAST_QUALITY_BELOW_ACCEPTABLE")
+        );
+    }
+
+    #[test]
+    fn low_quality_forecast_cannot_enter_sim() {
+        let input = samples(80, 0.02);
+        let mut forecast = forecast_at(
+            &TastyCastConfig::default(),
+            "AMD",
+            &input,
+            input.last().unwrap().timestamp,
+        )
+        .unwrap();
+        forecast.quality = ForecastQuality::Low;
+        forecast.regime_confidence = 0.9;
+        forecast.source_age_ms = 0;
+        let horizon = forecast
+            .horizons
+            .iter_mut()
+            .find(|item| item.horizon_seconds == 300)
+            .unwrap();
+        horizon.probability_up = 0.82;
+        horizon.direction_agreement = 0.95;
+        let acceptance = assess_forecast(&forecast, 300).unwrap();
+        assert_eq!(
+            acceptance.disposition,
+            ForecastAcceptanceDisposition::Abstain
+        );
+        assert!(
+            acceptance
+                .reason_codes
+                .iter()
+                .any(|reason| reason == "FORECAST_QUALITY_BELOW_ACCEPTABLE")
         );
     }
 
@@ -2411,6 +3383,83 @@ mod tests {
         }
         assert_eq!(calibrator.total_observations(), 10);
         calibrator.validate().unwrap();
+    }
+
+    #[test]
+    fn direction_calibrator_maps_overconfident_probability_without_rewriting_members() {
+        let input = samples(80, 0.01);
+        let raw = forecast_at(
+            &TastyCastConfig::default(),
+            "AMD",
+            &input,
+            input.last().unwrap().timestamp,
+        )
+        .unwrap();
+        let mut source = raw.horizon(300).unwrap().clone();
+        source.probability_up = 0.90;
+        source.raw_probability_up = Some(0.90);
+        let mut calibrator = AdaptiveDirectionCalibrator::new("direction-test-v1", 10, 64).unwrap();
+        for index in 0..9 {
+            calibrator
+                .observe(&source, if index % 2 == 0 { 0.01 } else { -0.01 })
+                .unwrap();
+        }
+        let mut warming = raw.clone();
+        calibrator.apply(&mut warming).unwrap();
+        let warming_horizon = warming.horizon(300).unwrap();
+        assert_eq!(
+            warming_horizon
+                .direction_calibration
+                .as_ref()
+                .unwrap()
+                .status,
+            ConformalStatus::Warming
+        );
+        assert_eq!(
+            warming_horizon.raw_probability_up.unwrap(),
+            raw.horizon(300).unwrap().probability_up
+        );
+
+        for _ in 0..5 {
+            calibrator.observe(&source, 0.01).unwrap();
+            calibrator.observe(&source, -0.01).unwrap();
+        }
+        let mut active = raw.clone();
+        let member_before = active.horizon(300).unwrap().members.clone();
+        calibrator.apply(&mut active).unwrap();
+        let active_horizon = active.horizon(300).unwrap();
+        assert_eq!(
+            active_horizon
+                .direction_calibration
+                .as_ref()
+                .unwrap()
+                .status,
+            ConformalStatus::Active
+        );
+        assert!(active_horizon.probability_up < 0.80);
+        assert_eq!(active_horizon.members, member_before);
+
+        active.quality = ForecastQuality::High;
+        active.regime_confidence = 0.9;
+        active.source_age_ms = 0;
+        let horizon = active
+            .horizons
+            .iter_mut()
+            .find(|item| item.horizon_seconds == 300)
+            .unwrap();
+        horizon.direction_agreement = 0.95;
+        horizon.probability_up = 0.70;
+        let acceptance = assess_forecast(&active, 300).unwrap();
+        assert_eq!(
+            acceptance.disposition,
+            ForecastAcceptanceDisposition::AcceptedCalibrated
+        );
+        assert!(
+            acceptance
+                .reason_codes
+                .iter()
+                .any(|reason| reason == "DIRECTION_CALIBRATED_ONLINE")
+        );
     }
 
     #[test]

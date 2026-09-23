@@ -48,13 +48,13 @@ pub fn evaluate_spreads(
     exit_policy: &ExitPolicy,
     calibration_curve: Option<&CalibrationCurve>,
 ) -> Result<Vec<SpreadEvaluation>, EvaluationError> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
     for candidate in candidates {
         validate_candidate_lineage(candidate, scenarios)?;
     }
     validate_shared_inputs(scenarios, exit_policy, calibration_curve)?;
-    if candidates.is_empty() {
-        return Ok(Vec::new());
-    }
     let matrix = ContractScenarioMatrix::build(scenarios, candidates)?;
     candidates
         .iter()
@@ -264,9 +264,10 @@ fn evaluate_matrix_path(
     policy: &ExitPolicy,
     total_probability: f64,
 ) -> Result<ScenarioOutcome, EvaluationError> {
-    let target = policy
-        .profit_target_return_on_risk
-        .map(|value| value * analytical_micros(candidate.max_loss_micros));
+    let target = policy.profit_target_return_on_risk.map(|value| {
+        let uncapped = value * analytical_micros(candidate.max_loss_micros);
+        uncapped.min(analytical_micros(candidate.max_profit_micros))
+    });
     let stop = policy
         .stop_loss_return_on_risk
         .map(|value| -value * analytical_micros(candidate.max_loss_micros));
@@ -285,6 +286,8 @@ fn evaluate_matrix_path(
             symbol: candidate.short_leg.symbol.clone(),
         })?;
     let final_index = path.step_end.saturating_sub(1);
+    let confirm = policy.stop_confirmation_steps.max(1);
+    let mut stop_streak = 0_u32;
     for step_index in path.step_start..path.step_end {
         let long_close = matrix
             .fill(step_index, long_index, LegSide::Long)
@@ -302,16 +305,24 @@ fn evaluate_matrix_path(
             .and_then(|value| value.checked_sub(candidate.entry_fees_micros))
             .and_then(|value| value.checked_sub(candidate.exit_fees_micros))
             .ok_or(EvaluationError::ArithmeticOverflow)?;
+        let elapsed_minutes = matrix.elapsed_minutes[step_index];
+        let in_grace = elapsed_minutes.saturating_mul(60) < policy.grace_seconds;
+        let at_stop = stop.is_some_and(|threshold| analytical_micros(pnl) <= threshold);
+        if in_grace || !at_stop {
+            stop_streak = 0;
+        } else {
+            stop_streak = stop_streak.saturating_add(1);
+        }
 
         // Conservative same-step precedence is versioned by the exit policy: stop, invalidation,
-        // target, then time. A finer path grid can reduce same-step ambiguity later.
-        let reason = if stop.is_some_and(|threshold| analytical_micros(pnl) <= threshold) {
+        // target, then time. Grace and stop confirmation match live SIM marks.
+        let reason = if !in_grace && at_stop && stop_streak >= confirm {
             Some(ExitReason::StopLoss)
-        } else if invalidated(policy, matrix.underlying_price_micros[step_index]) {
+        } else if !in_grace && invalidated(policy, matrix.underlying_price_micros[step_index]) {
             Some(ExitReason::Invalidation)
         } else if target.is_some_and(|threshold| analytical_micros(pnl) >= threshold) {
             Some(ExitReason::ProfitTarget)
-        } else if matrix.elapsed_minutes[step_index] >= policy.time_stop_minutes {
+        } else if elapsed_minutes >= policy.time_stop_minutes {
             Some(ExitReason::TimeStop)
         } else if step_index == final_index {
             Some(ExitReason::Horizon)
@@ -323,7 +334,7 @@ fn evaluate_matrix_path(
                 scenario_id: path.scenario_id.clone(),
                 probability: path.probability / total_probability,
                 exit_reason,
-                exit_minute: matrix.elapsed_minutes[step_index],
+                exit_minute: elapsed_minutes,
                 pnl_micros: pnl,
             });
         }
@@ -392,6 +403,9 @@ fn calibrate(curve: &CalibrationCurve, raw_probability: f64) -> Option<Calibrati
                 || (raw_probability - 1.0).abs() <= PROBABILITY_TOLERANCE
                     && (bucket.predicted_upper_exclusive - 1.0).abs() <= PROBABILITY_TOLERANCE)
     })?;
+    if bucket.sample_size == 0 {
+        return None;
+    }
     Some(CalibrationResult {
         calibration_version: curve.calibration_version.clone(),
         raw_probability_profit: raw_probability,
@@ -452,6 +466,7 @@ fn validate_shared_inputs(
     }
     if policy.time_stop_minutes == 0
         || policy.policy_version.trim().is_empty()
+        || policy.stop_confirmation_steps == 0
         || policy
             .profit_target_return_on_risk
             .is_some_and(|value| !value.is_finite() || value <= 0.0)
@@ -502,6 +517,7 @@ fn validate_calibration(curve: &CalibrationCurve) -> Result<(), EvaluationError>
         left.predicted_lower_inclusive
             .total_cmp(&right.predicted_lower_inclusive)
     });
+    let mut sampled = false;
     for (index, bucket) in buckets.iter().enumerate() {
         if !bucket.predicted_lower_inclusive.is_finite()
             || !bucket.predicted_upper_exclusive.is_finite()
@@ -510,12 +526,15 @@ fn validate_calibration(curve: &CalibrationCurve) -> Result<(), EvaluationError>
             || bucket.predicted_upper_exclusive <= bucket.predicted_lower_inclusive
             || bucket.predicted_upper_exclusive > 1.0
             || !(0.0..=1.0).contains(&bucket.observed_success)
-            || bucket.sample_size == 0
             || index > 0
                 && buckets[index - 1].predicted_upper_exclusive > bucket.predicted_lower_inclusive
         {
             return Err(EvaluationError::InvalidCalibration);
         }
+        sampled |= bucket.sample_size > 0;
+    }
+    if !sampled {
+        return Err(EvaluationError::InvalidCalibration);
     }
     Ok(())
 }

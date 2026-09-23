@@ -12,18 +12,25 @@ use std::time::{Duration, Instant};
 use tasty6_core::{
     CURRENT_SCHEMA_VERSION, DerivedOrigin, EventEnvelope, EventId, Origin, SessionId,
 };
+use tasty6_platform::{format_accelerator_status, probe_accelerator_maybe_skipped};
 use tasty6_prediction::PriceSample;
 use tasty6_tastycast::intelligence::MARKET_STATE_VERSION;
+use tasty6_tastycast::v4::{V4_CONTRACT_VERSION, emit_model_forecast_set};
+use tasty6_tastycast::v4_skill::{
+    SKILL_MATRIX_AUTHORITY, SkillMatrixArtifact, validate_skill_matrix_artifact,
+};
 use tasty6_tastycast::{
-    AdaptiveConformalCalibrator, BarrierHazardModelArtifact, BarrierRouterArtifact, BarrierSide,
+    AdaptiveConformalCalibrator, AdaptiveDirectionCalibrator, AdaptiveFactorResidual,
+    AdaptiveModelSkill, BarrierHazardModelArtifact, BarrierRouterArtifact, BarrierSide,
     CROSS_MARKET_CONTEXT_VERSION, CausalFeature, CompetingRiskModelArtifact, CrossMarketContext,
-    CrossMarketFeature, FeatureConditionedHazardArtifact, ForecastScore, HorizonForecast,
-    JointPriceIvModelArtifact, MarketStateSnapshot, ShadowPathChallenger, TastyCastConfig,
-    TastyCastError, TastyCastForecast, assess_uncertainty, attach_barrier_hazard_challenger,
-    attach_barrier_router, attach_barrier_surface, attach_competing_risk_challenger,
-    attach_cross_market_context, attach_feature_conditioned_hazard,
-    attach_joint_price_iv_challenger, attach_market_state, attach_shadow_path_challenger,
-    forecast_at, score_horizon,
+    CrossMarketFeature, FACTOR_RESIDUAL_VERSION, FactorSnapshot, FeatureConditionedHazardArtifact,
+    ForecastScore, HorizonForecast, JointPriceIvModelArtifact, MODEL_SKILL_VERSION,
+    MarketStateSnapshot, ShadowPathChallenger, TastyCastConfig, TastyCastError, TastyCastForecast,
+    after_hours_chop_skip, apply_factor_residual, assess_uncertainty,
+    attach_barrier_hazard_challenger, attach_barrier_router, attach_barrier_surface,
+    attach_competing_risk_challenger, attach_cross_market_context,
+    attach_feature_conditioned_hazard, attach_joint_price_iv_challenger, attach_market_state,
+    attach_shadow_path_challenger, forecast_at_with_skill, score_horizon,
 };
 
 const MAX_SAMPLES_PER_SYMBOL: usize = 2_100;
@@ -31,6 +38,11 @@ const MAX_RECORDS_PER_SLICE: u64 = 2_000;
 const CONFORMAL_VERSION: &str = "TASTYCAST_ADAPTIVE_CONFORMAL_V2";
 const MINIMUM_CONFORMAL_SAMPLES: usize = 30;
 const MAXIMUM_CONFORMAL_SAMPLES_PER_HORIZON: usize = 512;
+const DIRECTION_CALIBRATION_VERSION: &str = "TASTYCAST_DIRECTION_CALIBRATION_V1";
+const MINIMUM_DIRECTION_SAMPLES: usize = 30;
+const MAXIMUM_DIRECTION_SAMPLES_PER_HORIZON: usize = 512;
+const MINIMUM_MODEL_SKILL_SAMPLES: usize = 30;
+const MAXIMUM_MODEL_SKILL_SAMPLES: usize = 512;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -62,6 +74,9 @@ struct Arguments {
     /// Optional V3.5 joint price/IV shadow artifact. Missing required IV features fail closed.
     #[arg(long)]
     joint_price_iv_model: Option<PathBuf>,
+    /// Optional prior-day V4 skill matrix. Research evidence only; it cannot route or prune.
+    #[arg(long)]
+    skill_matrix: Option<PathBuf>,
     /// Optional bounded handoff directory written by temporal/TimesFM/Chronos shadow workers.
     /// Each `<SYMBOL>.json` file contains challenger outputs for one exact decision boundary.
     #[arg(long)]
@@ -91,6 +106,9 @@ struct Arguments {
     /// Zero means run until interrupted.
     #[arg(long, default_value_t = 0)]
     duration_seconds: u64,
+    /// Skip Vulkan/wgpu probe. Research sidecar probes by default when built with `--features gpu`.
+    #[arg(long, default_value_t = false)]
+    skip_gpu_probe: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -102,7 +120,9 @@ struct SidecarStatus {
     source_records: u64,
     market_samples: u64,
     forecasts_published: u64,
+    model_forecasts_published: u64,
     outcomes_published: u64,
+    v4_contract_version: String,
     calibration_observations: usize,
     symbols_with_state: usize,
     symbols_with_forecast: usize,
@@ -120,6 +140,8 @@ struct SidecarStatus {
     barrier_router_version: Option<String>,
     joint_price_iv_version: Option<String>,
     path_challenger_handoff_enabled: bool,
+    skill_matrix_version: Option<String>,
+    skill_matrix_authority: Option<String>,
 }
 
 struct Sidecar {
@@ -136,14 +158,19 @@ struct Sidecar {
     latest: BTreeMap<String, TastyCastForecast>,
     journal: JournalWriter,
     outcome_journal: JournalWriter,
+    model_forecast_journal: JournalWriter,
     calibration_state_dir: PathBuf,
     pending: BTreeMap<String, VecDeque<PendingHorizon>>,
     conformal: AdaptiveConformalCalibrator,
+    direction: AdaptiveDirectionCalibrator,
+    skill: AdaptiveModelSkill,
+    residual: AdaptiveFactorResidual,
     barrier_hazard_model: Option<BarrierHazardModelArtifact>,
     conditional_hazard_model: Option<FeatureConditionedHazardArtifact>,
     competing_risk_model: Option<CompetingRiskModelArtifact>,
     barrier_router: Option<BarrierRouterArtifact>,
     joint_price_iv_model: Option<JointPriceIvModelArtifact>,
+    skill_matrix: Option<SkillMatrixArtifact>,
     path_challenger_dir: Option<PathBuf>,
     session_id: Option<SessionId>,
     code_version: String,
@@ -151,6 +178,7 @@ struct Sidecar {
     source_records: u64,
     market_samples: u64,
     forecasts_published: u64,
+    model_forecasts_published: u64,
     outcomes_published: u64,
     last_market_event_at: Option<DateTime<Utc>>,
     last_forecast_at: Option<DateTime<Utc>>,
@@ -178,6 +206,8 @@ struct PendingHorizon {
     source_iv_skew: Option<f64>,
     horizon: HorizonForecast,
     path: PendingPathState,
+    factor_snapshot: FactorSnapshot,
+    raw_expected: f64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -462,6 +492,9 @@ impl Sidecar {
             .unwrap_or_else(|| arguments.state_dir.clone());
         fs::create_dir_all(&calibration_state_dir)?;
         let conformal = load_conformal_calibrator(&calibration_state_dir)?;
+        let direction = load_direction_calibrator(&calibration_state_dir)?;
+        let skill = load_model_skill(&calibration_state_dir)?;
+        let residual = load_factor_residual(&calibration_state_dir)?;
         let barrier_hazard_model =
             load_barrier_hazard_model(arguments.barrier_hazard_model.as_deref())?;
         let conditional_hazard_model =
@@ -471,6 +504,7 @@ impl Sidecar {
         let barrier_router = load_barrier_router(arguments.barrier_router.as_deref())?;
         let joint_price_iv_model =
             load_joint_price_iv_model(arguments.joint_price_iv_model.as_deref())?;
+        let skill_matrix = load_skill_matrix(arguments.skill_matrix.as_deref())?;
         let primary_symbol = arguments.primary_symbol.trim().to_ascii_uppercase();
         if !allowlist.contains(&primary_symbol) {
             bail!("primary symbol is not in the allowlist")
@@ -504,14 +538,21 @@ impl Sidecar {
             outcome_journal: JournalWriter::open_append_only(
                 arguments.state_dir.join("forecast-outcomes.t6j"),
             )?,
+            model_forecast_journal: JournalWriter::open_append_only(
+                arguments.state_dir.join("model-forecasts.t6j"),
+            )?,
             calibration_state_dir,
             pending: BTreeMap::new(),
             conformal,
+            direction,
+            skill,
+            residual,
             barrier_hazard_model,
             conditional_hazard_model,
             competing_risk_model,
             barrier_router,
             joint_price_iv_model,
+            skill_matrix,
             path_challenger_dir: arguments.path_challenger_dir.clone(),
             session_id: None,
             code_version: executable_code_version(),
@@ -519,6 +560,7 @@ impl Sidecar {
             source_records: 0,
             market_samples: 0,
             forecasts_published: 0,
+            model_forecasts_published: 0,
             outcomes_published: 0,
             last_market_event_at: None,
             last_forecast_at: None,
@@ -612,7 +654,16 @@ impl Sidecar {
             .flatten()
             .cloned()
             .collect::<Vec<_>>();
-        match forecast_at(&self.config, &symbol, &contiguous, decision) {
+        if after_hours_chop_skip(&self.config, &contiguous, decision) {
+            return Ok(());
+        }
+        match forecast_at_with_skill(
+            &self.config,
+            &symbol,
+            &contiguous,
+            decision,
+            Some(&self.skill),
+        ) {
             Ok(mut forecast) => {
                 let context = cross_market_context(
                     &self.samples,
@@ -630,8 +681,22 @@ impl Sidecar {
                     iv_state,
                     self.mover_context.get(&forecast.symbol),
                 );
-                attach_market_state(&mut forecast, market_state)?;
+                if let Err(error) = attach_market_state(&mut forecast, market_state) {
+                    eprintln!("TASTYCAST_MARKET_STATE_SKIPPED {error}");
+                }
                 self.conformal.apply(&mut forecast)?;
+                self.direction.apply(&mut forecast)?;
+                let own = trailing_return(&contiguous.iter().collect::<Vec<_>>(), decision, 300);
+                let spy_samples = self
+                    .samples
+                    .get("SPY")
+                    .into_iter()
+                    .flatten()
+                    .filter(|sample| sample.timestamp <= decision)
+                    .collect::<Vec<_>>();
+                let spy = trailing_return(&spy_samples, decision, 300);
+                let snapshot = FactorSnapshot::from_forecast(&forecast, own, spy);
+                apply_factor_residual(&mut forecast, &self.residual, &snapshot)?;
                 attach_barrier_surface(&mut forecast)?;
                 if let Some(model) = self.barrier_hazard_model.as_ref() {
                     // A same-day or future artifact is deliberately ignored. The analytical
@@ -860,6 +925,7 @@ impl Sidecar {
         };
         self.journal
             .append(&JournalRecord::from_event(&envelope)?)?;
+        self.publish_model_forecasts(&forecast, cause, session_id)?;
         atomic_json(
             &state_dir
                 .join("latest")
@@ -868,6 +934,29 @@ impl Sidecar {
         )?;
         self.last_forecast_at = Some(forecast.decision_timestamp);
         self.forecasts_published = self.forecasts_published.saturating_add(1);
+        let own = trailing_return(
+            &self
+                .samples
+                .get(&forecast.symbol)
+                .into_iter()
+                .flatten()
+                .filter(|sample| sample.timestamp <= forecast.decision_timestamp)
+                .collect::<Vec<_>>(),
+            forecast.decision_timestamp,
+            300,
+        );
+        let spy = trailing_return(
+            &self
+                .samples
+                .get("SPY")
+                .into_iter()
+                .flatten()
+                .filter(|sample| sample.timestamp <= forecast.decision_timestamp)
+                .collect::<Vec<_>>(),
+            forecast.decision_timestamp,
+            300,
+        );
+        let snapshot = FactorSnapshot::from_forecast(&forecast, own, spy);
         let pending = self.pending.entry(forecast.symbol.clone()).or_default();
         for horizon in &forecast.horizons {
             pending.push_back(PendingHorizon {
@@ -891,6 +980,8 @@ impl Sidecar {
                     horizon,
                     forecast.barrier_surface.as_ref(),
                 ),
+                factor_snapshot: snapshot.clone(),
+                raw_expected: horizon.expected_return,
             });
         }
         self.latest.insert(forecast.symbol.clone(), forecast);
@@ -971,6 +1062,10 @@ impl Sidecar {
             self.outcome_journal
                 .append(&JournalRecord::from_event(&envelope)?)?;
             self.conformal.observe(&item.horizon, realized_return)?;
+            self.direction.observe(&item.horizon, realized_return)?;
+            self.skill.observe(&item.horizon, realized_return)?;
+            self.residual
+                .observe(&item.factor_snapshot, realized_return - item.raw_expected);
             calibration_changed = true;
             self.outcomes_published = self.outcomes_published.saturating_add(1);
         }
@@ -981,7 +1076,54 @@ impl Sidecar {
                     .join("adaptive-conformal-state.json"),
                 &self.conformal,
             )?;
+            atomic_json(
+                &self
+                    .calibration_state_dir
+                    .join("adaptive-direction-state.json"),
+                &self.direction,
+            )?;
+            atomic_json(
+                &self.calibration_state_dir.join("adaptive-model-skill.json"),
+                &self.skill,
+            )?;
+            atomic_json(
+                &self.calibration_state_dir.join("factor-residual-v1.json"),
+                &self.residual,
+            )?;
         }
+        Ok(())
+    }
+
+    fn publish_model_forecasts(
+        &mut self,
+        forecast: &TastyCastForecast,
+        cause: EventId,
+        session_id: SessionId,
+    ) -> Result<()> {
+        let set = emit_model_forecast_set(forecast)?;
+        self.producer_sequence = self.producer_sequence.saturating_add(1);
+        let event_id = EventId::derived(&format!("tastycast-v4/{}", forecast.forecast_id));
+        let envelope = EventEnvelope {
+            event_id,
+            event_type: "TASTYCAST_MODEL_FORECAST".to_owned(),
+            schema_version: CURRENT_SCHEMA_VERSION,
+            session_id,
+            causation_id: Some(cause),
+            correlation_id: event_id,
+            origin: Origin::Derived(DerivedOrigin {
+                producer_component: "tasty6-forecast-sidecar".to_owned(),
+                producer_sequence: self.producer_sequence,
+            }),
+            decision_timestamp: forecast.decision_timestamp,
+            config_hash: forecast.config_hash.clone(),
+            code_version: self.code_version.clone(),
+            payload: serde_json::to_value(&set)?,
+        };
+        self.model_forecast_journal
+            .append(&JournalRecord::from_event(&envelope)?)?;
+        self.model_forecasts_published = self
+            .model_forecasts_published
+            .saturating_add(u64::try_from(set.forecasts.len()).unwrap_or(0));
         Ok(())
     }
 
@@ -993,7 +1135,9 @@ impl Sidecar {
             source_records: self.source_records,
             market_samples: self.market_samples,
             forecasts_published: self.forecasts_published,
+            model_forecasts_published: self.model_forecasts_published,
             outcomes_published: self.outcomes_published,
+            v4_contract_version: V4_CONTRACT_VERSION.to_owned(),
             calibration_observations: self.conformal.total_observations(),
             symbols_with_state: self.samples.len(),
             symbols_with_forecast: self.latest.len(),
@@ -1029,6 +1173,14 @@ impl Sidecar {
                 .as_ref()
                 .map(|model| model.model_version.clone()),
             path_challenger_handoff_enabled: self.path_challenger_dir.is_some(),
+            skill_matrix_version: self
+                .skill_matrix
+                .as_ref()
+                .map(|artifact| artifact.version.clone()),
+            skill_matrix_authority: self
+                .skill_matrix
+                .as_ref()
+                .map(|artifact| artifact.authority.clone()),
         }
     }
 
@@ -1109,6 +1261,8 @@ async fn main() -> Result<()> {
     let started = Instant::now();
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
+    let accelerator = probe_accelerator_maybe_skipped(arguments.skip_gpu_probe);
+    println!("{}", format_accelerator_status(&accelerator));
     println!("TASTYCAST        LIVE_READ_ONLY");
     println!(
         "SOURCE           {}",
@@ -1192,6 +1346,82 @@ fn load_conformal_calibrator(state_dir: &Path) -> Result<AdaptiveConformalCalibr
     Ok(calibrator)
 }
 
+fn load_direction_calibrator(state_dir: &Path) -> Result<AdaptiveDirectionCalibrator> {
+    let path = state_dir.join("adaptive-direction-state.json");
+    if !path.exists() {
+        return AdaptiveDirectionCalibrator::new(
+            DIRECTION_CALIBRATION_VERSION,
+            MINIMUM_DIRECTION_SAMPLES,
+            MAXIMUM_DIRECTION_SAMPLES_PER_HORIZON,
+        )
+        .map_err(Into::into);
+    }
+    let calibrator: AdaptiveDirectionCalibrator = serde_json::from_slice(
+        &fs::read(&path)
+            .with_context(|| format!("could not read direction state {}", path.display()))?,
+    )
+    .with_context(|| format!("invalid direction state {}", path.display()))?;
+    calibrator.validate()?;
+    if calibrator.version != DIRECTION_CALIBRATION_VERSION
+        || calibrator.minimum_samples != MINIMUM_DIRECTION_SAMPLES
+        || calibrator.maximum_samples_per_horizon != MAXIMUM_DIRECTION_SAMPLES_PER_HORIZON
+    {
+        return AdaptiveDirectionCalibrator::new(
+            DIRECTION_CALIBRATION_VERSION,
+            MINIMUM_DIRECTION_SAMPLES,
+            MAXIMUM_DIRECTION_SAMPLES_PER_HORIZON,
+        )
+        .map_err(Into::into);
+    }
+    Ok(calibrator)
+}
+
+fn load_model_skill(state_dir: &Path) -> Result<AdaptiveModelSkill> {
+    let path = state_dir.join("adaptive-model-skill.json");
+    if !path.exists() {
+        return AdaptiveModelSkill::new(
+            MODEL_SKILL_VERSION,
+            MINIMUM_MODEL_SKILL_SAMPLES,
+            MAXIMUM_MODEL_SKILL_SAMPLES,
+        )
+        .map_err(Into::into);
+    }
+    let skill: AdaptiveModelSkill = serde_json::from_slice(
+        &fs::read(&path)
+            .with_context(|| format!("could not read model skill {}", path.display()))?,
+    )
+    .with_context(|| format!("invalid model skill {}", path.display()))?;
+    skill.validate()?;
+    if skill.version != MODEL_SKILL_VERSION
+        || skill.minimum_samples != MINIMUM_MODEL_SKILL_SAMPLES
+        || skill.maximum_samples_per_key != MAXIMUM_MODEL_SKILL_SAMPLES
+    {
+        return AdaptiveModelSkill::new(
+            MODEL_SKILL_VERSION,
+            MINIMUM_MODEL_SKILL_SAMPLES,
+            MAXIMUM_MODEL_SKILL_SAMPLES,
+        )
+        .map_err(Into::into);
+    }
+    Ok(skill)
+}
+
+fn load_factor_residual(state_dir: &Path) -> Result<AdaptiveFactorResidual> {
+    let path = state_dir.join("factor-residual-v1.json");
+    if !path.exists() {
+        return Ok(AdaptiveFactorResidual::new());
+    }
+    let residual: AdaptiveFactorResidual = serde_json::from_slice(
+        &fs::read(&path)
+            .with_context(|| format!("could not read factor residual {}", path.display()))?,
+    )
+    .with_context(|| format!("invalid factor residual {}", path.display()))?;
+    if residual.version != FACTOR_RESIDUAL_VERSION {
+        return Ok(AdaptiveFactorResidual::new());
+    }
+    Ok(residual)
+}
+
 fn load_barrier_hazard_model(path: Option<&Path>) -> Result<Option<BarrierHazardModelArtifact>> {
     let Some(path) = path.filter(|path| path.is_file()) else {
         return Ok(None);
@@ -1257,6 +1487,25 @@ fn load_joint_price_iv_model(path: Option<&Path>) -> Result<Option<JointPriceIvM
     let model = serde_json::from_slice(&fs::read(path)?)
         .with_context(|| format!("invalid joint price/IV model {}", path.display()))?;
     Ok(Some(model))
+}
+
+fn load_skill_matrix(path: Option<&Path>) -> Result<Option<SkillMatrixArtifact>> {
+    let Some(path) = path.filter(|path| path.is_file()) else {
+        return Ok(None);
+    };
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
+        bail!("skill matrix is not a bounded regular file")
+    }
+    let artifact: SkillMatrixArtifact = serde_json::from_slice(&fs::read(path)?)
+        .with_context(|| format!("invalid skill matrix {}", path.display()))?;
+    if artifact.authority != SKILL_MATRIX_AUTHORITY || artifact.status != "RESEARCH_ONLY" {
+        bail!("skill matrix is not research-only and cannot be loaded")
+    }
+    if validate_skill_matrix_artifact(&artifact, Utc::now().date_naive()).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(artifact))
 }
 
 fn load_path_challengers(directory: &Path, symbol: &str) -> Result<Vec<ShadowPathChallenger>> {
@@ -1749,6 +1998,8 @@ mod tests {
             raw_return_quantiles: None,
             raw_price_quantiles: None,
             calibration: None,
+            raw_probability_up: None,
+            direction_calibration: None,
             direction_agreement: 0.8,
             forecast_dispersion: 0.001,
             members: Vec::new(),

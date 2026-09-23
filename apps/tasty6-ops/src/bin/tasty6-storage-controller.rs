@@ -14,6 +14,7 @@ const TRANSIENT_CURRENT_SESSION_PATHS: &[&str] = &[
     "engine/runtime-checkpoint.bin",
     "tastycast/forecasts.t6j",
     "tastycast/forecast-outcomes.t6j",
+    "tastycast/model-forecasts.t6j",
     "tastycast/outcomes.t6j",
     "tastycast/latest",
     "ui/views",

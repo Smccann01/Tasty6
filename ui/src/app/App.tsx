@@ -1,4 +1,4 @@
-import { useEffect, useReducer, useState } from 'react'
+import { useCallback, useDeferredValue, useEffect, useMemo, useReducer, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { authoritativeAdapter, parseAuthoritativeView } from '../adapters/authoritativeAdapter'
 import { MoverRail } from '../components/MoverRail'
@@ -12,13 +12,16 @@ import { OperatingContextControl } from '../components/OperatingContextControl'
 import { PositionMonitor } from '../components/PositionMonitor'
 import { ResearchDashboard } from '../components/ResearchDashboard'
 import { TastyCastPanel } from '../components/TastyCastPanel'
+import { ForecastModels, ensembleModelCount } from '../components/ForecastModels'
 import { StrategyRibbon } from '../components/StrategyRibbon'
 import { WorkspaceDock } from '../components/WorkspaceDock'
 import { DecisionRail } from '../components/DecisionRail'
 import { SessionStrip } from '../components/SessionStrip'
 import { ThemeToggle } from '../components/ThemeToggle'
 import { ForecastAcceptanceBar } from '../components/ForecastAcceptanceBar'
-import { OperatorConsole } from '../components/OperatorConsole'
+import { Cockpit, CockpitDockHint } from '../components/Cockpit'
+import { TickerSearch, searchUniverse } from '../components/TickerSearch'
+import { ForecastProposalDialog } from '../components/ForecastProposalDialog'
 import { contractPairs, optionReferencePairs } from '../domain/contractPairs'
 import { initialScanState, reduceScan } from '../state/scanMachine'
 import type { OperatingContextSelection, PositionView, PredictiveTradeView, StrategyOpportunityView } from '../domain/view'
@@ -28,31 +31,41 @@ const price = (value: number) => `$${value.toFixed(2)}`
 export function App() {
   const [requestedContext, setRequestedContext] = useState<OperatingContextSelection | null>(null)
   const [requestedSymbol, setRequestedSymbol] = useState<string | null>(null)
+  const [proposalSymbol, setProposalSymbol] = useState<string | null>(null)
+  const [forecastStatus, setForecastStatus] = useState<string | null>(null)
   const source = projectionSource(requestedContext, requestedSymbol)
   const [view, setView] = useState<PredictiveTradeView | null>(null)
   const [error, setError] = useState<string | null>(source.error)
+  const lastProjectionDigest = useRef<string | null>(null)
+  const viewRef = useRef<PredictiveTradeView | null>(null)
 
   useEffect(() => {
     if (!source.url) return
     let active = true
+    lastProjectionDigest.current = null
     const load = async () => {
       try {
-        const loaded = await authoritativeAdapter(source.url as string).load()
-        if (active) {
-          if (requestedSymbol === loaded.symbol
-            && !loaded.movers.some((mover) => mover.symbol === requestedSymbol)
-            && !loaded.positions.some((position) => position.symbol === requestedSymbol && position.status !== 'CLOSED')) {
-            setRequestedSymbol(null)
-          }
-          setView(loaded)
-          setError(null)
+        const loaded = await loadAuthoritativeProjection(source.url as string, requestedSymbol)
+        if (!active) return
+        if (requestedSymbol && loaded.view.symbol !== requestedSymbol) {
+          setForecastStatus(`No published forecast for ${requestedSymbol} in this session`)
+          setRequestedSymbol(null)
+          return
+        }
+        setView((current) => samePaintedView(current, loaded.view) ? current : loaded.view)
+        viewRef.current = loaded.view
+        setError(null)
+        if (requestedSymbol) {
+          setForecastStatus(loaded.recordedFallback
+            ? `Recorded forecast for ${loaded.view.symbol} · no live session view published`
+            : null)
         }
       } catch (reason: unknown) {
         if (!active) return
         if (requestedSymbol) {
-          // Symbol projections are ephemeral. If a mover rotates out, its manifest entry is no
-          // longer authoritative even when an old file remains. Return to the healthy base view
-          // instead of replacing the entire application with a symbol-level 404.
+          // A searched ticker is not authority to invent a forecast. Keep the last healthy
+          // view and say the session has not published one.
+          setForecastStatus(`No published forecast for ${requestedSymbol} in this session`)
           setRequestedSymbol(null)
           setError(null)
           return
@@ -64,6 +77,7 @@ export function App() {
           setRequestedContext(null)
           return
         }
+        if (viewRef.current) return
         setError(reason instanceof Error ? reason.message : 'Authoritative projection unavailable')
       }
     }
@@ -73,17 +87,18 @@ export function App() {
       : null
     const onProjection = (event: MessageEvent<string>) => {
       if (!active) return
+      const digest = event.lastEventId || null
+      if (digest && digest === lastProjectionDigest.current) return
       try {
         const loaded = parseAuthoritativeView(JSON.parse(event.data) as unknown)
-        if (requestedSymbol === loaded.symbol
-          && !loaded.movers.some((mover) => mover.symbol === requestedSymbol)
-          && !loaded.positions.some((position) => position.symbol === requestedSymbol && position.status !== 'CLOSED')) {
-          setRequestedSymbol(null)
-        }
-        setView(loaded)
+        if (requestedSymbol && loaded.symbol !== requestedSymbol) return
+        lastProjectionDigest.current = digest
+        setView((current) => samePaintedView(current, loaded) ? current : loaded)
+        viewRef.current = loaded
         setError(null)
-      } catch (reason: unknown) {
-        setError(reason instanceof Error ? reason.message : 'Authoritative projection failed its runtime contract')
+        setForecastStatus(null)
+      } catch {
+        // Keep the last healthy view. A single bad SSE payload is not authority to blank the lab.
       }
     }
     const onStreamFailure = () => {
@@ -92,12 +107,9 @@ export function App() {
     }
     const onAuthorityError = () => {
       if (!active) return
-      if (requestedSymbol) {
-        setRequestedSymbol(null)
-        setError(null)
-      } else if (requestedContext) {
-        setRequestedContext(null)
-      }
+      // Missing per-symbol live views are handled by load(). Do not unpin a search
+      // because the stream has nothing to add; keep the last healthy forecast.
+      if (!requestedSymbol && requestedContext) setRequestedContext(null)
     }
     stream?.addEventListener('projection', onProjection as EventListener)
     stream?.addEventListener('authority-error', onAuthorityError)
@@ -111,6 +123,16 @@ export function App() {
     }
   }, [requestedContext, requestedSymbol, source.url, source.streamUrl])
 
+  const pinSymbol = useCallback((symbol: string) => {
+    setForecastStatus(null)
+    setRequestedSymbol(symbol)
+  }, [])
+  const requestForecast = useCallback((symbol: string) => {
+    setForecastStatus(null)
+    setProposalSymbol(symbol)
+    setRequestedSymbol(symbol)
+  }, [])
+
   if (error) return <LoadState title="Market data unavailable" detail={error} />
   if (!view) return <LoadState title="Loading market data" detail="Waiting for an authoritative projection…" />
   const contextProps = {
@@ -120,7 +142,11 @@ export function App() {
   }
   const moverProps = {
     moverSelected: view.symbol,
-    onMoverSelect: setRequestedSymbol,
+    onMoverSelect: pinSymbol,
+    forecastStatus,
+    onTickerSelect: requestForecast,
+    proposalSymbol,
+    onProposalClose: () => setProposalSymbol(null),
   }
   return contractPairs(view.contracts, view.underlyingPrice).length > 0
     ? <ContractApplication key={view.symbol} view={view} {...contextProps} {...moverProps} />
@@ -149,6 +175,41 @@ function projectionSource(selection: OperatingContextSelection | null, symbol: s
   return { url: resolved.toString(), streamUrl: stream?.toString() ?? null, error: null }
 }
 
+async function loadAuthoritativeProjection(
+  url: string,
+  symbol: string | null,
+): Promise<{ view: PredictiveTradeView; recordedFallback: boolean }> {
+  try {
+    return { view: await authoritativeAdapter(url).load(), recordedFallback: false }
+  } catch (reason: unknown) {
+    if (!symbol || !projectionUnavailable(reason)) throw reason
+    const fallback = new URL(`/views/${encodeURIComponent(symbol)}.json`, window.location.href)
+    if (fallback.origin !== window.location.origin) throw reason
+    const view = await authoritativeAdapter(fallback.toString()).load()
+    if (view.symbol !== symbol) throw reason
+    return { view, recordedFallback: true }
+  }
+}
+
+function projectionUnavailable(reason: unknown): boolean {
+  return reason instanceof Error && /unavailable \(\d{3}\)/.test(reason.message)
+}
+
+function samePaintedView(current: PredictiveTradeView | null, next: PredictiveTradeView): boolean {
+  return current !== null
+    && current.symbol === next.symbol
+    && current.snapshotId === next.snapshotId
+    && current.decisionTimestamp === next.decisionTimestamp
+    && current.underlyingPrice === next.underlyingPrice
+    && current.freshnessMs === next.freshnessMs
+    && current.modelUpProbability === next.modelUpProbability
+    && current.provenance.dataState === next.provenance.dataState
+    && current.actual.length === next.actual.length
+    && current.actual.at(-1)?.price === next.actual.at(-1)?.price
+    && current.tastycast?.forecastId === next.tastycast?.forecastId
+    && current.tastycast?.horizons[0]?.probabilityUp === next.tastycast?.horizons[0]?.probabilityUp
+}
+
 interface ContextControlProps {
   requestedContext: OperatingContextSelection | null
   onContextRequest: (selection: OperatingContextSelection) => void
@@ -158,10 +219,19 @@ interface ContextControlProps {
 interface MoverSelectionProps {
   moverSelected: string
   onMoverSelect: (symbol: string) => void
+  forecastStatus: string | null
+  onTickerSelect: (symbol: string) => void
+  proposalSymbol: string | null
+  onProposalClose: () => void
 }
 
-function ContractApplication({ view, moverSelected, onMoverSelect, ...context }: { view: PredictiveTradeView } & ContextControlProps & MoverSelectionProps) {
-  const pairs = contractPairs(view.contracts, view.underlyingPrice)
+function ContractApplication({ view, moverSelected, onMoverSelect, forecastStatus, onTickerSelect, proposalSymbol, onProposalClose, ...context }: { view: PredictiveTradeView } & ContextControlProps & MoverSelectionProps) {
+  const dockView = useDeferredValue(view)
+  const [cockpitOpen, setCockpitOpen] = useState(false)
+  const pairs = useMemo(
+    () => contractPairs(view.contracts, view.underlyingPrice),
+    [view.contracts, view.underlyingPrice],
+  )
   const [scan, dispatch] = useReducer(
     (state: ReturnType<typeof initialScanState>, event: Parameters<typeof reduceScan>[1]) =>
       reduceScan(state, event, pairs),
@@ -179,7 +249,7 @@ function ContractApplication({ view, moverSelected, onMoverSelect, ...context }:
   const selectedStrategyKey = requestedStrategyKey
     && opportunities.some((item) => item.strategyKey === requestedStrategyKey)
     ? requestedStrategyKey
-    : defaultStrategyKey(opportunities)
+    : defaultStrategyKey(opportunities, view.structureAdvice?.advisedKind)
   const selectedOpportunity = opportunities.find((item) => item.strategyKey === selectedStrategyKey)
 
   useEffect(() => {
@@ -205,7 +275,7 @@ function ContractApplication({ view, moverSelected, onMoverSelect, ...context }:
   }
 
   return (
-    <ApplicationShell view={view} {...context} actions={(
+    <ApplicationShell view={view} forecastStatus={forecastStatus} onTickerSelect={onTickerSelect} proposalSymbol={proposalSymbol} onProposalClose={onProposalClose} {...context} actions={(
       <>
         <AnalysisHorizonControl view={view} value={analysisHorizon} onChange={setAnalysisHorizon} />
         <label className="pair-select">
@@ -224,8 +294,11 @@ function ContractApplication({ view, moverSelected, onMoverSelect, ...context }:
           onClick={() => dispatch({ type: scan.mode === 'AUTO' ? 'LOCK' : 'AUTO' })}
         >{scan.mode === 'AUTO' ? 'Stop cycling' : 'Cycle pairs'}</button>
       </>
-    )}>
+    )} cockpitOpen={cockpitOpen} onCockpitToggle={() => setCockpitOpen((open) => !open)}>
       <MoverRail movers={view.movers} positions={view.positions} selected={moverSelected} onSelect={onMoverSelect} availability={view.availability.movers} />
+      {cockpitOpen ? (
+        <Cockpit control={dockView.controlPlane} positions={dockView.positions} onClose={() => setCockpitOpen(false)} />
+      ) : (
       <div className="primary-workspace">
         <PredictiveChart
           key={`${view.symbol}:${selectedPosition?.positionId ?? `${selected.call.contractId}:${selected.put.contractId}`}`}
@@ -241,37 +314,46 @@ function ContractApplication({ view, moverSelected, onMoverSelect, ...context }:
           {
             id: 'OVERVIEW',
             label: 'Overview',
-            content: <div className="workspace-overview"><MetricCards view={view} pair={selected} /><TastyCastPanel forecast={view.tastycast} /></div>,
+            content: <div className="workspace-overview"><MetricCards view={dockView} pair={selected} /><TastyCastPanel forecast={dockView.tastycast} /></div>,
+          },
+          {
+            id: 'MODELS',
+            label: 'Models',
+            count: ensembleModelCount(dockView),
+            content: <ForecastModels view={dockView} />,
           },
           {
             id: 'STRATEGIES',
             label: 'Expressions',
             count: opportunities.length,
-            content: <StrategyRibbon opportunities={opportunities} selectedStrategyKey={selectedStrategyKey} forecastAcceptance={view.forecastAcceptance} forecastCompatibility={view.forecastCompatibility} onSelect={selectStrategy} />,
+            content: <StrategyRibbon opportunities={opportunities} selectedStrategyKey={selectedStrategyKey} forecastAcceptance={dockView.forecastAcceptance} forecastCompatibility={dockView.forecastCompatibility} structureAdvice={dockView.structureAdvice} onSelect={selectStrategy} />,
           },
-          { id: 'SPREADS', label: 'Spreads', count: expressionView.spreads.length, content: <SpreadLab view={expressionView} /> },
+          { id: 'SPREADS', label: 'Spreads', count: expressionView.spreads.length, content: <SpreadLab view={forecastAccepted ? dockView : { ...dockView, spreads: [] }} /> },
           {
             id: 'POSITIONS',
             label: 'Positions',
-            count: view.positions.filter((position) => position.status !== 'CLOSED').length,
-            content: <PositionMonitor view={view} selectedPositionId={selectedPosition?.positionId} onPositionSelect={selectMonitoredPosition} />,
+            count: dockView.positions.filter((position) => position.status !== 'CLOSED').length,
+            content: <PositionMonitor view={dockView} selectedPositionId={selectedPosition?.positionId} onPositionSelect={selectMonitoredPosition} />,
           },
           {
             id: 'PAIRS',
             label: 'Pairs',
             count: pairs.length,
-            content: <StrikeLadder pairs={pairs} selectedPairId={scan.selectedPairId} onSelect={(pairId) => dispatch({ type: 'SELECT', pairId })} references={view.optionChain} />,
+            content: <StrikeLadder pairs={pairs} selectedPairId={scan.selectedPairId} onSelect={(pairId) => dispatch({ type: 'SELECT', pairId })} references={dockView.optionChain} />,
           },
-          { id: 'RESEARCH', label: 'Research', content: <ResearchDashboard view={view} /> },
-          { id: 'OPERATIONS', label: 'Operations', content: <OperatorConsole control={view.controlPlane} positions={view.positions} /> },
+          { id: 'RESEARCH', label: 'Research', content: <ResearchDashboard view={dockView} /> },
+          { id: 'OPERATIONS', label: 'Operations', content: <CockpitDockHint control={dockView.controlPlane} onOpen={() => setCockpitOpen(true)} /> },
         ]} />
       </div>
+      )}
       <DecisionRail view={view} pair={selected} opportunity={selectedOpportunity} position={selectedPosition} />
     </ApplicationShell>
   )
 }
 
-function ReplayApplication({ view, moverSelected, onMoverSelect, ...context }: { view: PredictiveTradeView } & ContextControlProps & MoverSelectionProps) {
+function ReplayApplication({ view, moverSelected, onMoverSelect, forecastStatus, onTickerSelect, proposalSymbol, onProposalClose, ...context }: { view: PredictiveTradeView } & ContextControlProps & MoverSelectionProps) {
+  const dockView = useDeferredValue(view)
+  const [cockpitOpen, setCockpitOpen] = useState(false)
   const [selectedPosition, selectPosition] = useSelectedPosition(view)
   const [analysisHorizon, setAnalysisHorizon] = useState((view.horizonMinutes ?? 5) * 60)
   const chartView = analysisHorizonView(view, analysisHorizon)
@@ -290,7 +372,7 @@ function ReplayApplication({ view, moverSelected, onMoverSelect, ...context }: {
   const selectedStrategyKey = requestedStrategyKey
     && opportunities.some((item) => item.strategyKey === requestedStrategyKey)
     ? requestedStrategyKey
-    : defaultStrategyKey(opportunities)
+    : defaultStrategyKey(opportunities, view.structureAdvice?.advisedKind)
   const selectedOpportunity = opportunities.find((item) => item.strategyKey === selectedStrategyKey)
   const selectMonitoredPosition = (positionId: string) => {
     const position = view.positions.find((candidate) => candidate.positionId === positionId)
@@ -308,7 +390,7 @@ function ReplayApplication({ view, moverSelected, onMoverSelect, ...context }: {
   }, [pairs.length])
 
   return (
-    <ApplicationShell view={view} {...context} actions={(
+    <ApplicationShell view={view} forecastStatus={forecastStatus} onTickerSelect={onTickerSelect} proposalSymbol={proposalSymbol} onProposalClose={onProposalClose} {...context} actions={(
       <>
         <AnalysisHorizonControl view={view} value={analysisHorizon} onChange={setAnalysisHorizon} />
         <label className="pair-select">
@@ -333,8 +415,11 @@ function ReplayApplication({ view, moverSelected, onMoverSelect, ...context }: {
           onClick={() => dispatch({ type: scan.mode === 'AUTO' ? 'LOCK' : 'AUTO' })}
         >{scan.mode === 'AUTO' ? 'Stop cycling' : 'Cycle pairs'}</button>
       </>
-    )}>
+    )} cockpitOpen={cockpitOpen} onCockpitToggle={() => setCockpitOpen((open) => !open)}>
       <MoverRail movers={view.movers} positions={view.positions} selected={moverSelected} onSelect={onMoverSelect} availability={view.availability.movers} />
+      {cockpitOpen ? (
+        <Cockpit control={dockView.controlPlane} positions={dockView.positions} onClose={() => setCockpitOpen(false)} />
+      ) : (
       <div className="primary-workspace">
         <PredictiveChart
           key={`${view.symbol}:${selectedPosition?.positionId ?? `${selected?.call.contractId ?? 'underlying'}:${selected?.put.contractId ?? ''}`}`}
@@ -350,20 +435,26 @@ function ReplayApplication({ view, moverSelected, onMoverSelect, ...context }: {
           {
             id: 'OVERVIEW',
             label: 'Overview',
-            content: <div className="workspace-overview"><MetricCards view={view} /><TastyCastPanel forecast={view.tastycast} /></div>,
+            content: <div className="workspace-overview"><MetricCards view={dockView} /><TastyCastPanel forecast={dockView.tastycast} /></div>,
+          },
+          {
+            id: 'MODELS',
+            label: 'Models',
+            count: ensembleModelCount(dockView),
+            content: <ForecastModels view={dockView} />,
           },
           {
             id: 'STRATEGIES',
             label: 'Expressions',
             count: opportunities.length,
-            content: <StrategyRibbon opportunities={opportunities} selectedStrategyKey={selectedStrategyKey} forecastAcceptance={view.forecastAcceptance} forecastCompatibility={view.forecastCompatibility} onSelect={(opportunity) => setRequestedStrategyKey(opportunity.strategyKey)} />,
+            content: <StrategyRibbon opportunities={opportunities} selectedStrategyKey={selectedStrategyKey} forecastAcceptance={dockView.forecastAcceptance} forecastCompatibility={dockView.forecastCompatibility} structureAdvice={dockView.structureAdvice} onSelect={(opportunity) => setRequestedStrategyKey(opportunity.strategyKey)} />,
           },
-          { id: 'SPREADS', label: 'Spreads', count: expressionView.spreads.length, content: <SpreadLab view={expressionView} /> },
+          { id: 'SPREADS', label: 'Spreads', count: expressionView.spreads.length, content: <SpreadLab view={forecastAccepted ? dockView : { ...dockView, spreads: [] }} /> },
           {
             id: 'POSITIONS',
             label: 'Positions',
-            count: view.positions.filter((position) => position.status !== 'CLOSED').length,
-            content: <PositionMonitor view={view} selectedPositionId={selectedPosition?.positionId} onPositionSelect={selectMonitoredPosition} />,
+            count: dockView.positions.filter((position) => position.status !== 'CLOSED').length,
+            content: <PositionMonitor view={dockView} selectedPositionId={selectedPosition?.positionId} onPositionSelect={selectMonitoredPosition} />,
           },
           {
             id: 'PAIRS',
@@ -374,17 +465,18 @@ function ReplayApplication({ view, moverSelected, onMoverSelect, ...context }: {
                 pairs={[]}
                 selectedPairId=""
                 onSelect={() => undefined}
-                references={view.optionChain}
+                references={dockView.optionChain}
                 referencePairs={pairs}
                 selectedReferencePairId={scan.selectedPairId}
                 onReferenceSelect={(pairId) => dispatch({ type: 'SELECT', pairId })}
               />
             ),
           },
-          { id: 'RESEARCH', label: 'Research', content: <ResearchDashboard view={view} /> },
-          { id: 'OPERATIONS', label: 'Operations', content: <OperatorConsole control={view.controlPlane} positions={view.positions} /> },
+          { id: 'RESEARCH', label: 'Research', content: <ResearchDashboard view={dockView} /> },
+          { id: 'OPERATIONS', label: 'Operations', content: <CockpitDockHint control={dockView.controlPlane} onOpen={() => setCockpitOpen(true)} /> },
         ]} />
       </div>
+      )}
       <DecisionRail view={view} opportunity={selectedOpportunity} position={selectedPosition} />
     </ApplicationShell>
   )
@@ -407,7 +499,11 @@ function positionPriority(position: PositionView): number {
   return 2
 }
 
-function defaultStrategyKey(opportunities: StrategyOpportunityView[]): string | null {
+function defaultStrategyKey(opportunities: StrategyOpportunityView[], advisedKind?: string): string | null {
+  if (advisedKind && advisedKind !== 'NONE') {
+    const advised = opportunities.find((item) => item.kind === advisedKind)
+    if (advised) return advised.strategyKey
+  }
   return opportunities.find((item) => item.rankingLabels.includes('BEST_BALANCED'))?.strategyKey
     ?? opportunities[0]?.strategyKey
     ?? null
@@ -451,14 +547,26 @@ function ApplicationShell({
   requestedContext,
   onContextRequest,
   onContextReset,
+  forecastStatus,
+  onTickerSelect,
+  proposalSymbol,
+  onProposalClose,
   actions,
+  cockpitOpen,
+  onCockpitToggle,
   children,
 }: {
   view: PredictiveTradeView
   requestedContext: OperatingContextSelection | null
   onContextRequest: (selection: OperatingContextSelection) => void
   onContextReset: () => void
+  forecastStatus: string | null
+  onTickerSelect: (symbol: string) => void
+  proposalSymbol: string | null
+  onProposalClose: () => void
   actions: ReactNode
+  cockpitOpen: boolean
+  onCockpitToggle: () => void
   children: ReactNode
 }) {
   const state = view.provenance.dataState
@@ -483,14 +591,29 @@ function ApplicationShell({
         ? 'authoritative underlying price'
         : 'recorded underlying price'
   const simulation = simulationStatus(view)
+  const universe = useMemo(
+    () => searchUniverse(
+      [view.symbol, ...view.movers.map((mover) => mover.symbol), ...view.positions.map((position) => position.symbol)],
+      view.discoveryUniverse ?? [],
+    ),
+    [view.symbol, view.movers, view.positions, view.discoveryUniverse],
+  )
   return (
     <div className="app-shell">
       <header className="topbar">
         <div className="brand-mark"><span>T6</span></div>
         <div className="brand-copy"><strong>Tasty 6</strong><span>Predictive trading laboratory</span></div>
-        <div className="authority-banner" role="status"><i /> {authorityLabel}</div>
-        <div className={`simulation-banner simulation-${simulation.tone}`} role="status" title={simulation.detail}>
-          <i /> <span><strong>{simulation.label}</strong><small>{simulation.detail}</small></span>
+        <div className="status-cluster">
+          <div className={`authority-banner authority-${state.toLowerCase()}`} role="status"><i /> {authorityLabel}</div>
+          <div className={`simulation-banner simulation-${simulation.tone}`} role="status" title={simulation.detail}>
+            <i /> <span><strong>{simulation.label}</strong><small>{simulation.detail}</small></span>
+          </div>
+          <button
+            type="button"
+            className={`cockpit-toggle${cockpitOpen ? ' active' : ''}`}
+            aria-pressed={cockpitOpen}
+            onClick={onCockpitToggle}
+          >{cockpitOpen ? 'Close cockpit' : 'Cockpit'}</button>
         </div>
         <OperatingContextControl
           active={view.operatingContext}
@@ -508,9 +631,16 @@ function ApplicationShell({
       <main>
         <section className="market-hero">
           <div>
-            <p className="eyebrow">Selected market · snapshot pinned</p>
+            <p className="eyebrow">Selected market · search and forecast</p>
             <div className="symbol-line"><h1>{view.symbol}</h1><span>{view.marketState ?? 'Replay'}</span></div>
             <p className="lineage">{view.snapshotId} · {view.predictionId ?? 'prediction unavailable'}</p>
+            <TickerSearch
+              key={view.symbol}
+              current={view.symbol}
+              universe={universe}
+              status={forecastStatus}
+              onSelect={onTickerSelect}
+            />
           </div>
           <MarketDecisionSummary view={view} />
           <div className="hero-price"><AnimatedNumber value={view.underlyingPrice} format={price} /><small>{priceLabel}</small></div>
@@ -526,6 +656,15 @@ function ApplicationShell({
         <span>{view.provenance.label}</span>
         <span>Broker write capability: {view.liveControl.brokerWriteCapability}</span>
       </footer>
+      {proposalSymbol && (
+        <ForecastProposalDialog
+          key={proposalSymbol}
+          symbol={proposalSymbol}
+          view={view}
+          status={forecastStatus}
+          onClose={onProposalClose}
+        />
+      )}
     </div>
   )
 }

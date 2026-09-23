@@ -15,17 +15,26 @@ use tasty6_tastycast::intelligence::{
     COMPETING_RISK_AUTHORITY, CONDITIONAL_HAZARD_AUTHORITY, CONDITIONAL_HAZARD_SCHEMA_VERSION,
     CompetingRiskBin, DecisionStump, JOINT_PRICE_IV_AUTHORITY, MARKET_STATE_VERSION,
 };
+use tasty6_tastycast::v4_campaign::{
+    CampaignComplexitySnapshot, CampaignSafetySnapshot, V4_CAMPAIGN_STATE_AUTHORITY,
+    campaign_state_from_evaluation, evaluate_v4_campaign, parse_v4_campaign_manifest,
+};
+use tasty6_tastycast::v4_skill::{
+    SKILL_MATRIX_AUTHORITY, SkillObservation, build_residual_correlation, build_skill_matrix,
+    residual_correlation_artifact, skill_matrix_artifact,
+};
 use tasty6_tastycast::{
-    AdaptiveConformalCalibrator, BARRIER_HAZARD_AUTHORITY, BARRIER_HAZARD_MODEL_SCHEMA_VERSION,
-    BARRIER_HAZARD_MODEL_VERSION, BARRIER_TIME_GRID_SECONDS, BarrierHazardBin,
-    BarrierHazardInterval, BarrierHazardModelArtifact, BarrierRouterArtifact, BarrierSide,
-    CompetingRiskModelArtifact, FeatureConditionedHazardArtifact, JointPriceIvModelArtifact,
-    ReturnQuantiles,
+    AdaptiveConformalCalibrator, AdaptiveDirectionCalibrator, BARRIER_HAZARD_AUTHORITY,
+    BARRIER_HAZARD_MODEL_SCHEMA_VERSION, BARRIER_HAZARD_MODEL_VERSION, BARRIER_TIME_GRID_SECONDS,
+    BarrierHazardBin, BarrierHazardInterval, BarrierHazardModelArtifact, BarrierRouterArtifact,
+    BarrierSide, CompetingRiskModelArtifact, FeatureConditionedHazardArtifact,
+    JointPriceIvModelArtifact, ReturnQuantiles,
 };
 
-const LEARNING_SCHEMA_VERSION: u16 = 7;
+const LEARNING_SCHEMA_VERSION: u16 = 9;
 const MAX_FORECAST_EXAMPLES: i64 = 250_000;
 const MAX_FORECAST_EXAMPLES_PER_BUCKET: i64 = 5_000;
+const MAX_MODEL_FORECAST_EXAMPLES: i64 = 250_000;
 const MAX_BARRIER_EXAMPLES: i64 = 100_000;
 const MAX_BARRIER_EXAMPLES_PER_BUCKET: i64 = 2_000;
 const MAX_TRADE_EXAMPLES: i64 = 100_000;
@@ -38,6 +47,9 @@ const MAX_DAILY_REPORTS: usize = 366;
 const CONFORMAL_VERSION: &str = "TASTYCAST_ADAPTIVE_CONFORMAL_V2";
 const MINIMUM_CONFORMAL_SAMPLES: usize = 30;
 const MAXIMUM_CONFORMAL_SAMPLES_PER_HORIZON: usize = 512;
+const DIRECTION_CALIBRATION_VERSION: &str = "TASTYCAST_DIRECTION_CALIBRATION_V1";
+const MINIMUM_DIRECTION_SAMPLES: usize = 30;
+const MAXIMUM_DIRECTION_SAMPLES_PER_HORIZON: usize = 512;
 const HAZARD_THINNING_POLICY_VERSION: &str = "SYMBOL_SIDE_DISTANCE_60_SECOND_BUCKET_V1";
 const CONDITIONAL_HAZARD_MODEL_VERSION: &str = "TASTYCAST_FEATURE_CONDITIONED_STUMP_HAZARD_V1";
 const CONDITIONAL_HAZARD_MINIMUM_ROWS: usize = 100;
@@ -64,6 +76,9 @@ struct Arguments {
     /// Immutable V3.1 campaign definition. Evidence reports are refused without a valid manifest.
     #[arg(long)]
     strike_campaign_manifest: PathBuf,
+    /// Optional V4 campaign manifest. Evaluation is research-only and cannot self-promote.
+    #[arg(long)]
+    v4_campaign_manifest: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -167,6 +182,7 @@ fn main() -> Result<()> {
     })?;
     let forecast_journal = session_root.join("tastycast/forecasts.t6j");
     let outcome_journal = session_root.join("tastycast/forecast-outcomes.t6j");
+    let model_forecast_journal = session_root.join("tastycast/model-forecasts.t6j");
     let storage_report = session_root.join("session-storage-report.json");
     validate_input(&forecast_journal)?;
     validate_input(&outcome_journal)?;
@@ -179,6 +195,14 @@ fn main() -> Result<()> {
     initialize_schema(&connection)?;
     let transaction = connection.transaction()?;
     let forecasts = import_forecasts(&transaction, &forecast_journal, &arguments.trading_date)?;
+    if model_forecast_journal.is_file() {
+        validate_input(&model_forecast_journal)?;
+        import_model_forecasts(
+            &transaction,
+            &model_forecast_journal,
+            &arguments.trading_date,
+        )?;
+    }
     let (outcomes, unmatched_outcomes) = import_outcomes(&transaction, &outcome_journal)?;
     if unmatched_outcomes > 0 {
         bail!("{unmatched_outcomes} forecast outcomes have no causal forecast example")
@@ -197,9 +221,11 @@ fn main() -> Result<()> {
     let counterfactual_trades = import_counterfactual_journals(&transaction, &session_root)?;
     prune_learning_store(&transaction)?;
     rebuild_skill_maps(&transaction)?;
+    rebuild_skill_matrix_v4(&transaction)?;
     transaction.commit()?;
     connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA incremental_vacuum;")?;
     rebuild_conformal_state(&connection, &arguments.learning_root)?;
+    rebuild_direction_state(&connection, &arguments.learning_root)?;
     rebuild_barrier_hazard_model(&connection, &arguments.learning_root, &database)?;
     rebuild_conditional_hazard_model(&connection, &arguments.learning_root, &database)?;
     rebuild_competing_risk_model(&connection, &arguments.learning_root, &database)?;
@@ -209,6 +235,12 @@ fn main() -> Result<()> {
     atomic_json(
         &arguments.learning_root.join("strike-model-evidence.json"),
         &strike_evidence,
+    )?;
+    publish_v4_skill_artifacts(&connection, &arguments.learning_root)?;
+    publish_v4_campaign_state(
+        &connection,
+        &arguments.learning_root,
+        arguments.v4_campaign_manifest.as_deref(),
     )?;
 
     let retained_forecasts = count_rows(&connection, "forecast_examples")?;
@@ -506,7 +538,57 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
            rejected_positive_modeled_ev_count INTEGER NOT NULL,
            estimated_evaluations_saved INTEGER NOT NULL,
            PRIMARY KEY(structure_kind, objective)
-         );",
+         );
+         CREATE TABLE IF NOT EXISTS skill_matrix_v4 (
+           model_id TEXT NOT NULL,
+           hierarchy_level TEXT NOT NULL,
+           horizon_seconds INTEGER NOT NULL DEFAULT 0,
+           regime TEXT NOT NULL DEFAULT '',
+           side TEXT NOT NULL DEFAULT '',
+           distance_label TEXT NOT NULL DEFAULT '',
+           session_phase TEXT NOT NULL DEFAULT '',
+           sample_count INTEGER NOT NULL,
+           unique_days INTEGER NOT NULL,
+           mean_brier REAL NOT NULL,
+           mean_log_loss REAL NOT NULL,
+           calibration_error REAL NOT NULL,
+           touch_time_mae_seconds REAL,
+           best_incumbent_model_id TEXT NOT NULL,
+           brier_skill_vs_best_incumbent REAL,
+           brier_delta_vs_best_ci95_lower REAL,
+           brier_delta_vs_best_ci95_upper REAL,
+           status TEXT NOT NULL,
+           PRIMARY KEY(
+             model_id, hierarchy_level, horizon_seconds, regime, side,
+             distance_label, session_phase
+           )
+         );
+         CREATE TABLE IF NOT EXISTS residual_correlation_v4 (
+           model_id_left TEXT NOT NULL,
+           model_id_right TEXT NOT NULL,
+           sample_count INTEGER NOT NULL,
+           unique_days INTEGER NOT NULL,
+           residual_correlation REAL NOT NULL,
+           PRIMARY KEY(model_id_left, model_id_right)
+         );
+         CREATE TABLE IF NOT EXISTS model_forecast_examples (
+           parent_forecast_id TEXT NOT NULL,
+           model_id TEXT NOT NULL,
+           horizon_seconds INTEGER NOT NULL,
+           trading_date TEXT NOT NULL,
+           symbol TEXT NOT NULL,
+           decision_timestamp TEXT NOT NULL,
+           model_status TEXT NOT NULL,
+           probability_touch REAL,
+           probability_target_first REAL,
+           predicted_iv_change_points REAL,
+           predicted_skew_change REAL,
+           sample_rank INTEGER NOT NULL,
+           payload_zstd BLOB NOT NULL,
+           PRIMARY KEY(parent_forecast_id, model_id, horizon_seconds)
+         );
+         CREATE INDEX IF NOT EXISTS model_forecast_examples_date_idx
+           ON model_forecast_examples(trading_date, model_id, horizon_seconds);",
     )?;
     let mut schema: String = connection.query_row(
         "SELECT value FROM metadata WHERE key='schema_version'",
@@ -641,6 +723,68 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
         )?;
         "7".clone_into(&mut schema);
     }
+    if schema == "7" {
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS skill_matrix_v4 (
+               model_id TEXT NOT NULL,
+               hierarchy_level TEXT NOT NULL,
+               horizon_seconds INTEGER NOT NULL DEFAULT 0,
+               regime TEXT NOT NULL DEFAULT '',
+               side TEXT NOT NULL DEFAULT '',
+               distance_label TEXT NOT NULL DEFAULT '',
+               session_phase TEXT NOT NULL DEFAULT '',
+               sample_count INTEGER NOT NULL,
+               unique_days INTEGER NOT NULL,
+               mean_brier REAL NOT NULL,
+               mean_log_loss REAL NOT NULL,
+               calibration_error REAL NOT NULL,
+               touch_time_mae_seconds REAL,
+               best_incumbent_model_id TEXT NOT NULL,
+               brier_skill_vs_best_incumbent REAL,
+               brier_delta_vs_best_ci95_lower REAL,
+               brier_delta_vs_best_ci95_upper REAL,
+               status TEXT NOT NULL,
+               PRIMARY KEY(
+                 model_id, hierarchy_level, horizon_seconds, regime, side,
+                 distance_label, session_phase
+               )
+             );
+             CREATE TABLE IF NOT EXISTS residual_correlation_v4 (
+               model_id_left TEXT NOT NULL,
+               model_id_right TEXT NOT NULL,
+               sample_count INTEGER NOT NULL,
+               unique_days INTEGER NOT NULL,
+               residual_correlation REAL NOT NULL,
+               PRIMARY KEY(model_id_left, model_id_right)
+             );
+             UPDATE metadata SET value='8' WHERE key='schema_version';",
+        )?;
+        "8".clone_into(&mut schema);
+    }
+    if schema == "8" {
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS model_forecast_examples (
+               parent_forecast_id TEXT NOT NULL,
+               model_id TEXT NOT NULL,
+               horizon_seconds INTEGER NOT NULL,
+               trading_date TEXT NOT NULL,
+               symbol TEXT NOT NULL,
+               decision_timestamp TEXT NOT NULL,
+               model_status TEXT NOT NULL,
+               probability_touch REAL,
+               probability_target_first REAL,
+               predicted_iv_change_points REAL,
+               predicted_skew_change REAL,
+               sample_rank INTEGER NOT NULL,
+               payload_zstd BLOB NOT NULL,
+               PRIMARY KEY(parent_forecast_id, model_id, horizon_seconds)
+             );
+             CREATE INDEX IF NOT EXISTS model_forecast_examples_date_idx
+               ON model_forecast_examples(trading_date, model_id, horizon_seconds);
+             UPDATE metadata SET value='9' WHERE key='schema_version';",
+        )?;
+        "9".clone_into(&mut schema);
+    }
     if schema != LEARNING_SCHEMA_VERSION.to_string() {
         bail!("learning database schema {schema} is unsupported")
     }
@@ -759,6 +903,103 @@ fn import_forecasts(connection: &Connection, path: &Path, trading_date: &str) ->
         }
     }
     Ok(count)
+}
+
+fn import_model_forecasts(connection: &Connection, path: &Path, trading_date: &str) -> Result<u64> {
+    let mut reader = JournalReader::open(path)?;
+    let mut count = 0_u64;
+    while let Some(record) = reader.read_next()? {
+        let event = record.to_event()?;
+        if event.event_type != "TASTYCAST_MODEL_FORECAST" {
+            continue;
+        }
+        let payload = &event.payload;
+        let parent_forecast_id = required_string(payload, "parentForecastId")?;
+        let symbol = required_string(payload, "symbol")?;
+        let decision_timestamp = required_string(payload, "decisionTimestamp")?;
+        let forecasts = payload
+            .get("forecasts")
+            .and_then(Value::as_array)
+            .context("model forecast set has no forecasts")?;
+        for forecast in forecasts {
+            let identity = forecast
+                .get("identity")
+                .context("model forecast has no identity")?;
+            let context = forecast
+                .get("context")
+                .context("model forecast has no context")?;
+            let model_id = required_string(identity, "modelId")?;
+            let horizon_seconds = required_i64(context, "horizonSeconds")?;
+            let model_status = forecast
+                .get("uncertainty")
+                .and_then(|value| value.get("modelStatus"))
+                .and_then(Value::as_str)
+                .unwrap_or("UNAVAILABLE");
+            if model_status != "AVAILABLE" {
+                continue;
+            }
+            let raw = forecast.get("raw").unwrap_or(forecast);
+            connection.execute(
+                "INSERT INTO model_forecast_examples(
+                   parent_forecast_id,model_id,horizon_seconds,trading_date,symbol,
+                   decision_timestamp,model_status,probability_touch,probability_target_first,
+                   predicted_iv_change_points,predicted_skew_change,sample_rank,payload_zstd
+                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 ON CONFLICT(parent_forecast_id,model_id,horizon_seconds) DO UPDATE SET
+                   trading_date=excluded.trading_date,
+                   symbol=excluded.symbol,
+                   decision_timestamp=excluded.decision_timestamp,
+                   model_status=excluded.model_status,
+                   probability_touch=excluded.probability_touch,
+                   probability_target_first=excluded.probability_target_first,
+                   predicted_iv_change_points=excluded.predicted_iv_change_points,
+                   predicted_skew_change=excluded.predicted_skew_change,
+                   payload_zstd=excluded.payload_zstd",
+                params![
+                    parent_forecast_id,
+                    model_id,
+                    horizon_seconds,
+                    trading_date,
+                    symbol,
+                    decision_timestamp,
+                    model_status,
+                    barrier_touch_probability(raw),
+                    competing_risk_target_probability(raw),
+                    nested_optional_f64(raw.get("ivForecast"), "atmIvChange")?,
+                    nested_optional_f64(raw.get("ivForecast"), "skewChange")?,
+                    sample_rank(&format!(
+                        "{parent_forecast_id}/{model_id}/{horizon_seconds}"
+                    )),
+                    zstd_json(forecast)?,
+                ],
+            )?;
+            count = count.saturating_add(1);
+        }
+    }
+    Ok(count)
+}
+
+fn barrier_touch_probability(raw: &Value) -> Option<f64> {
+    raw.get("barrierSurface")
+        .and_then(|surface| surface.get("points"))
+        .and_then(Value::as_array)
+        .and_then(|points| {
+            points.iter().find(|point| {
+                point.get("side").and_then(Value::as_str) == Some("UPSIDE")
+                    && point
+                        .get("normalizedDistance")
+                        .and_then(Value::as_f64)
+                        .is_some_and(|distance| (distance - 1.0).abs() <= 1e-9)
+            })
+        })
+        .and_then(|point| point.get("probabilityTouch"))
+        .and_then(Value::as_f64)
+}
+
+fn competing_risk_target_probability(raw: &Value) -> Option<f64> {
+    raw.get("competingRisk")
+        .and_then(|value| value.get("targetFirst"))
+        .and_then(Value::as_f64)
 }
 
 fn import_outcomes(connection: &Connection, path: &Path) -> Result<(u64, u64)> {
@@ -1531,6 +1772,13 @@ fn prune_learning_store(connection: &Connection) -> Result<()> {
         [MAX_FORECAST_EXAMPLES],
     )?;
     connection.execute(
+        "DELETE FROM model_forecast_examples WHERE rowid IN (
+           SELECT rowid FROM model_forecast_examples
+           ORDER BY sample_rank DESC LIMIT MAX(0, (SELECT COUNT(*) FROM model_forecast_examples) - ?)
+         )",
+        [MAX_MODEL_FORECAST_EXAMPLES],
+    )?;
+    connection.execute(
         "DELETE FROM trade_examples WHERE rowid IN (
            SELECT rowid FROM trade_examples
            ORDER BY sample_rank DESC LIMIT MAX(0, (SELECT COUNT(*) FROM trade_examples) - ?)
@@ -1582,6 +1830,37 @@ fn rebuild_conformal_state(connection: &Connection, learning_root: &Path) -> Res
         &learning_root
             .join("calibration")
             .join("adaptive-conformal-state.json"),
+        &calibrator,
+    )
+}
+
+fn rebuild_direction_state(connection: &Connection, learning_root: &Path) -> Result<()> {
+    let mut calibrator = AdaptiveDirectionCalibrator::new(
+        DIRECTION_CALIBRATION_VERSION,
+        MINIMUM_DIRECTION_SAMPLES,
+        MAXIMUM_DIRECTION_SAMPLES_PER_HORIZON,
+    )?;
+    let mut statement = connection.prepare(
+        "SELECT horizon_seconds,probability_up,realized_return
+         FROM forecast_examples
+         WHERE realized_return IS NOT NULL
+         ORDER BY outcome_timestamp,forecast_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, f64>(1)?,
+            row.get::<_, f64>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (horizon, probability_up, realized_return) = row?;
+        calibrator.observe_probability(u32::try_from(horizon)?, probability_up, realized_return)?;
+    }
+    atomic_json(
+        &learning_root
+            .join("calibration")
+            .join("adaptive-direction-state.json"),
         &calibrator,
     )
 }
@@ -2547,6 +2826,576 @@ fn rebuild_skill_maps(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
+fn collect_skill_observations(connection: &Connection) -> Result<Vec<SkillObservation>> {
+    let mut statement = connection.prepare(
+        "SELECT b.forecast_id,b.trading_date,f.regime,f.decision_timestamp,
+                b.horizon_seconds,b.side,b.normalized_distance,b.touched,
+                b.first_touch_seconds,b.probability_touch,b.modeled_touch_time_p50_seconds,
+                b.challenger_probability_touch,b.challenger_touch_time_p50_seconds,
+                b.conditional_probability_touch,b.routed_probability_touch
+         FROM barrier_examples b
+         JOIN forecast_examples f
+           ON f.forecast_id=b.forecast_id AND f.horizon_seconds=b.horizon_seconds",
+    )?;
+    let mut observations = Vec::new();
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            u32::try_from(row.get::<_, i64>(4)?).unwrap_or_default(),
+            row.get::<_, String>(5)?,
+            row.get::<_, f64>(6)?,
+            row.get::<_, i64>(7)? != 0,
+            row.get::<_, Option<f64>>(8)?,
+            row.get::<_, f64>(9)?,
+            row.get::<_, Option<f64>>(10)?,
+            row.get::<_, Option<f64>>(11)?,
+            row.get::<_, Option<f64>>(12)?,
+            row.get::<_, Option<f64>>(13)?,
+            row.get::<_, Option<f64>>(14)?,
+        ))
+    })?;
+    for row in rows {
+        let (
+            forecast_id,
+            trading_date,
+            regime,
+            decision_timestamp,
+            horizon_seconds,
+            side,
+            normalized_distance,
+            touched,
+            first_touch_seconds,
+            analytical,
+            analytical_touch,
+            empirical,
+            empirical_touch,
+            conditional,
+            routed,
+        ) = row?;
+        let outcome = if touched { 1.0 } else { 0.0 };
+        let session_phase = market_session_phase(&decision_timestamp);
+        let mut push = |model_id: &str, probability: Option<f64>, touch_time: Option<f64>| {
+            let Some(probability) = probability else {
+                return;
+            };
+            observations.push(SkillObservation {
+                forecast_id: forecast_id.clone(),
+                model_id: model_id.to_owned(),
+                trading_date: trading_date.clone(),
+                horizon_seconds,
+                regime: regime.clone(),
+                side: side.clone(),
+                normalized_distance,
+                session_phase: session_phase.clone(),
+                probability,
+                outcome,
+                predicted_touch_time_seconds: touch_time,
+                realized_touch_time_seconds: first_touch_seconds,
+            });
+        };
+        push("A0", Some(analytical), analytical_touch);
+        push("A1", empirical, empirical_touch);
+        push("A2", conditional, None);
+        push("A3", routed, None);
+    }
+    observations.extend(collect_competing_risk_observations(connection)?);
+    observations.extend(collect_joint_iv_observations(connection)?);
+    observations.extend(collect_extra_model_barrier_observations(connection)?);
+    Ok(observations)
+}
+
+fn collect_competing_risk_observations(connection: &Connection) -> Result<Vec<SkillObservation>> {
+    let mut statement = connection.prepare(
+        "SELECT u.forecast_id,u.trading_date,f.regime,f.decision_timestamp,u.horizon_seconds,
+                u.normalized_distance,u.first_touch_seconds,d.first_touch_seconds,
+                m.probability_target_first,f.forecast_payload_zstd
+         FROM barrier_examples u
+         JOIN barrier_examples d
+           ON d.forecast_id=u.forecast_id
+          AND d.horizon_seconds=u.horizon_seconds
+          AND d.normalized_distance=u.normalized_distance
+          AND d.side='DOWNSIDE'
+         JOIN forecast_examples f
+           ON f.forecast_id=u.forecast_id AND f.horizon_seconds=u.horizon_seconds
+         LEFT JOIN model_forecast_examples m
+           ON m.parent_forecast_id=u.forecast_id
+          AND m.model_id='A4'
+          AND m.horizon_seconds=u.horizon_seconds
+         WHERE u.side='UPSIDE' AND ABS(u.normalized_distance - 1.0) <= 1e-9",
+    )?;
+    let mut observations = Vec::new();
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            u32::try_from(row.get::<_, i64>(4)?).unwrap_or_default(),
+            row.get::<_, f64>(5)?,
+            row.get::<_, Option<f64>>(6)?,
+            row.get::<_, Option<f64>>(7)?,
+            row.get::<_, Option<f64>>(8)?,
+            row.get::<_, Vec<u8>>(9)?,
+        ))
+    })?;
+    for row in rows {
+        let (
+            forecast_id,
+            trading_date,
+            regime,
+            decision_timestamp,
+            horizon_seconds,
+            normalized_distance,
+            upside_touch,
+            downside_touch,
+            stored_probability,
+            payload,
+        ) = row?;
+        let Some(outcome) = competing_risk_target_first_outcome(upside_touch, downside_touch)
+        else {
+            continue;
+        };
+        let probability = stored_probability
+            .or_else(|| competing_risk_probability_from_payload(&payload, horizon_seconds));
+        let Some(probability) = probability.filter(|value| value.is_finite()) else {
+            continue;
+        };
+        observations.push(SkillObservation {
+            forecast_id,
+            model_id: "A4".to_owned(),
+            trading_date,
+            horizon_seconds,
+            regime,
+            side: "UPSIDE".to_owned(),
+            normalized_distance,
+            session_phase: market_session_phase(&decision_timestamp),
+            probability,
+            outcome,
+            predicted_touch_time_seconds: None,
+            realized_touch_time_seconds: upside_touch,
+        });
+    }
+    Ok(observations)
+}
+
+fn collect_joint_iv_observations(connection: &Connection) -> Result<Vec<SkillObservation>> {
+    let mut statement = connection.prepare(
+        "SELECT f.forecast_id,f.trading_date,f.regime,f.decision_timestamp,f.horizon_seconds,
+                f.realized_iv_change_points,m.predicted_iv_change_points,f.forecast_payload_zstd
+         FROM forecast_examples f
+         LEFT JOIN model_forecast_examples m
+           ON m.parent_forecast_id=f.forecast_id
+          AND m.model_id='A5'
+          AND m.horizon_seconds=f.horizon_seconds
+         WHERE f.realized_iv_change_points IS NOT NULL",
+    )?;
+    let mut observations = Vec::new();
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            u32::try_from(row.get::<_, i64>(4)?).unwrap_or_default(),
+            row.get::<_, f64>(5)?,
+            row.get::<_, Option<f64>>(6)?,
+            row.get::<_, Vec<u8>>(7)?,
+        ))
+    })?;
+    for row in rows {
+        let (
+            forecast_id,
+            trading_date,
+            regime,
+            decision_timestamp,
+            horizon_seconds,
+            realized,
+            stored_prediction,
+            payload,
+        ) = row?;
+        let predicted =
+            stored_prediction.or_else(|| iv_change_from_payload(&payload, horizon_seconds));
+        let Some(predicted) = predicted.filter(|value| value.is_finite()) else {
+            continue;
+        };
+        observations.push(SkillObservation {
+            forecast_id,
+            model_id: "A5".to_owned(),
+            trading_date,
+            horizon_seconds,
+            regime,
+            side: "IV_CHANGE".to_owned(),
+            normalized_distance: 0.0,
+            session_phase: market_session_phase(&decision_timestamp),
+            probability: iv_direction_probability(predicted),
+            outcome: if realized > 0.0 { 1.0 } else { 0.0 },
+            predicted_touch_time_seconds: None,
+            realized_touch_time_seconds: None,
+        });
+    }
+    Ok(observations)
+}
+
+#[allow(clippy::too_many_lines)]
+fn collect_extra_model_barrier_observations(
+    connection: &Connection,
+) -> Result<Vec<SkillObservation>> {
+    let mut labels = BTreeMap::<(String, u32, String, String), (bool, Option<f64>)>::new();
+    let mut meta = BTreeMap::<(String, u32), (String, String, String)>::new();
+    {
+        let mut statement = connection.prepare(
+            "SELECT b.forecast_id,b.horizon_seconds,b.side,b.normalized_distance,b.touched,
+                    b.first_touch_seconds,f.trading_date,f.regime,f.decision_timestamp
+             FROM barrier_examples b
+             JOIN forecast_examples f
+               ON f.forecast_id=b.forecast_id AND f.horizon_seconds=b.horizon_seconds",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                u32::try_from(row.get::<_, i64>(1)?).unwrap_or_default(),
+                row.get::<_, String>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, i64>(4)? != 0,
+                row.get::<_, Option<f64>>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+            ))
+        })?;
+        for row in rows {
+            let (
+                forecast_id,
+                horizon,
+                side,
+                distance,
+                touched,
+                first_touch,
+                trading_date,
+                regime,
+                decision_timestamp,
+            ) = row?;
+            labels.insert(
+                (forecast_id.clone(), horizon, side, format!("{distance:.1}")),
+                (touched, first_touch),
+            );
+            meta.entry((forecast_id, horizon)).or_insert((
+                trading_date,
+                regime,
+                decision_timestamp,
+            ));
+        }
+    }
+    let mut statement = connection.prepare(
+        "SELECT parent_forecast_id,model_id,horizon_seconds,payload_zstd
+         FROM model_forecast_examples
+         WHERE model_status='AVAILABLE'
+           AND model_id NOT IN ('A0','A1','A2','A3','A4','A5')",
+    )?;
+    let mut observations = Vec::new();
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            u32::try_from(row.get::<_, i64>(2)?).unwrap_or_default(),
+            row.get::<_, Vec<u8>>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (parent_forecast_id, model_id, horizon_seconds, payload) = row?;
+        let Ok(bytes) = zstd::stream::decode_all(payload.as_slice()) else {
+            continue;
+        };
+        let Ok(forecast) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let Some(points) = forecast
+            .get("raw")
+            .and_then(|raw| raw.get("barrierSurface"))
+            .and_then(|surface| surface.get("points"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let Some((trading_date, regime, decision_timestamp)) =
+            meta.get(&(parent_forecast_id.clone(), horizon_seconds))
+        else {
+            continue;
+        };
+        for point in points {
+            let Some(side) = point.get("side").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(distance) = point.get("normalizedDistance").and_then(Value::as_f64) else {
+                continue;
+            };
+            let Some(probability) = point.get("probabilityTouch").and_then(Value::as_f64) else {
+                continue;
+            };
+            let Some((touched, first_touch)) = labels.get(&(
+                parent_forecast_id.clone(),
+                horizon_seconds,
+                side.to_owned(),
+                format!("{distance:.1}"),
+            )) else {
+                continue;
+            };
+            observations.push(SkillObservation {
+                forecast_id: parent_forecast_id.clone(),
+                model_id: model_id.clone(),
+                trading_date: trading_date.clone(),
+                horizon_seconds,
+                regime: regime.clone(),
+                side: side.to_owned(),
+                normalized_distance: distance,
+                session_phase: market_session_phase(decision_timestamp),
+                probability,
+                outcome: if *touched { 1.0 } else { 0.0 },
+                predicted_touch_time_seconds: point
+                    .get("touchTimeP50Seconds")
+                    .and_then(Value::as_f64),
+                realized_touch_time_seconds: *first_touch,
+            });
+        }
+    }
+    Ok(observations)
+}
+
+fn competing_risk_target_first_outcome(
+    target_touch: Option<f64>,
+    stop_touch: Option<f64>,
+) -> Option<f64> {
+    if target_touch
+        .zip(stop_touch)
+        .is_some_and(|(target, stop)| (target - stop).abs() <= f64::EPSILON)
+    {
+        return None;
+    }
+    Some(match (target_touch, stop_touch) {
+        (Some(target), Some(stop)) if target < stop => 1.0,
+        (Some(_), None) => 1.0,
+        _ => 0.0,
+    })
+}
+
+fn iv_direction_probability(predicted: f64) -> f64 {
+    if predicted.abs() < 1e-9 {
+        0.5
+    } else if predicted > 0.0 {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+fn competing_risk_probability_from_payload(payload: &[u8], horizon_seconds: u32) -> Option<f64> {
+    let forecast: Value = serde_json::from_slice(&zstd::stream::decode_all(payload).ok()?).ok()?;
+    forecast
+        .get("competingRisks")
+        .and_then(Value::as_array)
+        .and_then(|risks| {
+            risks.iter().find(|risk| {
+                risk.get("horizonSeconds").and_then(Value::as_u64)
+                    == Some(u64::from(horizon_seconds))
+                    && risk.get("targetSide").and_then(Value::as_str) == Some("UPSIDE")
+                    && risk
+                        .get("normalizedDistance")
+                        .and_then(Value::as_f64)
+                        .is_some_and(|distance| (distance - 1.0).abs() <= 1e-9)
+            })
+        })
+        .and_then(|risk| risk.get("probabilityTargetFirst"))
+        .and_then(Value::as_f64)
+}
+
+fn iv_change_from_payload(payload: &[u8], horizon_seconds: u32) -> Option<f64> {
+    let forecast: Value = serde_json::from_slice(&zstd::stream::decode_all(payload).ok()?).ok()?;
+    forecast
+        .get("jointPriceIv")
+        .and_then(Value::as_array)
+        .and_then(|items| {
+            items.iter().find(|item| {
+                item.get("horizonSeconds").and_then(Value::as_u64)
+                    == Some(u64::from(horizon_seconds))
+            })
+        })
+        .and_then(|item| item.get("expectedIvChangePoints"))
+        .and_then(Value::as_f64)
+}
+
+fn rebuild_skill_matrix_v4(connection: &Connection) -> Result<()> {
+    let observations = collect_skill_observations(connection)?;
+    let cells = build_skill_matrix(&observations);
+    let pairs = build_residual_correlation(&observations);
+    connection
+        .execute_batch("DELETE FROM skill_matrix_v4; DELETE FROM residual_correlation_v4;")?;
+    for cell in &cells {
+        connection.execute(
+            "INSERT INTO skill_matrix_v4(
+               model_id,hierarchy_level,horizon_seconds,regime,side,distance_label,
+               session_phase,sample_count,unique_days,mean_brier,mean_log_loss,
+               calibration_error,touch_time_mae_seconds,best_incumbent_model_id,
+               brier_skill_vs_best_incumbent,brier_delta_vs_best_ci95_lower,
+               brier_delta_vs_best_ci95_upper,status
+             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            params![
+                cell.model_id,
+                enum_sql(&cell.hierarchy_level)?,
+                i64::from(cell.horizon_seconds.unwrap_or(0)),
+                cell.regime.clone().unwrap_or_default(),
+                cell.side.clone().unwrap_or_default(),
+                cell.normalized_distance
+                    .map(|value| format!("{value:.1}"))
+                    .unwrap_or_default(),
+                cell.session_phase.clone().unwrap_or_default(),
+                i64::try_from(cell.sample_count).unwrap_or(i64::MAX),
+                i64::try_from(cell.unique_days).unwrap_or(i64::MAX),
+                cell.mean_brier,
+                cell.mean_log_loss,
+                cell.calibration_error,
+                cell.touch_time_mae_seconds,
+                cell.best_incumbent_model_id,
+                cell.brier_skill_vs_best_incumbent,
+                cell.brier_delta_vs_best_ci95_lower,
+                cell.brier_delta_vs_best_ci95_upper,
+                enum_sql(&cell.status)?,
+            ],
+        )?;
+    }
+    for pair in &pairs {
+        connection.execute(
+            "INSERT INTO residual_correlation_v4(
+               model_id_left,model_id_right,sample_count,unique_days,residual_correlation
+             ) VALUES(?,?,?,?,?)",
+            params![
+                pair.model_id_left,
+                pair.model_id_right,
+                i64::try_from(pair.sample_count).unwrap_or(i64::MAX),
+                i64::try_from(pair.unique_days).unwrap_or(i64::MAX),
+                pair.residual_correlation,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn publish_v4_skill_artifacts(connection: &Connection, learning_root: &Path) -> Result<()> {
+    let observations = collect_skill_observations(connection)?;
+    let cutoff = observations
+        .iter()
+        .map(|item| item.trading_date.as_str())
+        .max()
+        .unwrap_or("1970-01-01")
+        .to_owned();
+    let generated_at = Utc::now();
+    let matrix = skill_matrix_artifact(
+        build_skill_matrix(&observations),
+        cutoff.clone(),
+        generated_at,
+    );
+    let residuals = residual_correlation_artifact(
+        build_residual_correlation(&observations),
+        cutoff,
+        generated_at,
+    );
+    atomic_json(&learning_root.join("skill-matrix-v4.json"), &matrix)?;
+    atomic_json(
+        &learning_root.join("residual-correlation-v4.json"),
+        &residuals,
+    )?;
+    Ok(())
+}
+
+fn publish_v4_campaign_state(
+    connection: &Connection,
+    learning_root: &Path,
+    manifest_path: Option<&Path>,
+) -> Result<()> {
+    let Some(path) = manifest_path else {
+        return Ok(());
+    };
+    if learning_root
+        .join("forecast-compatibility-activation.json")
+        .exists()
+    {
+        bail!("V4 campaign evaluation refuses to run while a compatibility activation exists")
+    }
+    let identity = parse_v4_campaign_manifest(&fs::read(path)?)?;
+    let observations = collect_skill_observations(connection)?;
+    let cells = build_skill_matrix(&observations);
+    let residuals = build_residual_correlation(&observations);
+    let evaluation = evaluate_v4_campaign(
+        &identity,
+        &observations,
+        &cells,
+        &residuals,
+        &campaign_safety_snapshot(connection)?,
+        &CampaignComplexitySnapshot {
+            latency_ms: None,
+            rss_bytes: None,
+        },
+    );
+    let Ok(state) = campaign_state_from_evaluation(&identity, evaluation, Utc::now()) else {
+        return Ok(());
+    };
+    if state.authority != V4_CAMPAIGN_STATE_AUTHORITY
+        || state.live_trading_authority != "NONE"
+        || matches!(
+            state.assigned_lifecycle,
+            tasty6_tastycast::v4_campaign::CampaignLifecycle::SoftAuthority
+                | tasty6_tastycast::v4_campaign::CampaignLifecycle::HardAuthority
+        )
+    {
+        bail!("V4 campaign state attempted to claim promotion or live authority")
+    }
+    atomic_json(&learning_root.join("campaign-state-v4.json"), &state)?;
+    Ok(())
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn campaign_safety_snapshot(connection: &Connection) -> Result<CampaignSafetySnapshot> {
+    let (matured, reached): (i64, i64) = connection.query_row(
+        "SELECT
+            SUM(CASE WHEN disposition IN ('SHADOW_REJECT','REJECT')
+                      AND realized_touched IS NOT NULL THEN 1 ELSE 0 END),
+            SUM(COALESCE(remote_barrier_reached,0))
+         FROM compatibility_examples",
+        [],
+        |row| {
+            Ok((
+                row.get::<_, Option<i64>>(0)?.unwrap_or_default(),
+                row.get::<_, Option<i64>>(1)?.unwrap_or_default(),
+            ))
+        },
+    )?;
+    let (completed, wins): (i64, i64) = connection.query_row(
+        "SELECT COUNT(*), SUM(CASE WHEN pnl_micros > 0 THEN 1 ELSE 0 END)
+         FROM counterfactual_trade_examples WHERE result != 'CENSORED'",
+        [],
+        |row| {
+            Ok((
+                row.get::<_, Option<i64>>(0)?.unwrap_or_default(),
+                row.get::<_, Option<i64>>(1)?.unwrap_or_default(),
+            ))
+        },
+    )?;
+    Ok(CampaignSafetySnapshot {
+        false_touch_prune_rate: (matured > 0).then(|| reached as f64 / matured as f64),
+        realized_false_economic_prune_rate: (completed > 0).then(|| wins as f64 / completed as f64),
+    })
+}
+
+fn enum_sql<T: serde::Serialize>(value: &T) -> Result<String> {
+    serde_json::to_value(value)?
+        .as_str()
+        .map(str::to_owned)
+        .context("enum did not serialize as a string")
+}
+
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn strike_model_evidence_report(
     connection: &Connection,
@@ -3122,6 +3971,10 @@ fn daily_report(
         "barrierSkill": barrier_summary,
         "forecastCompatibility": compatibility_summary,
         "tradeSkill": trade_summary,
+        "v4SkillMatrix": {
+            "authority": SKILL_MATRIX_AUTHORITY,
+            "promotionAuthority": "NONE"
+        },
         "promotionAuthority": "NONE"
     }))
 }
@@ -3580,5 +4433,342 @@ mod tests {
         assert_eq!(imported.0, "TASTYCAST_V3_1_CAMPAIGN_001");
         assert_eq!(imported.1, 42);
         assert!((imported.2 - 1.0 / 21.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn v4_skill_matrix_scores_analytical_and_empirical_barriers() {
+        let directory = tempdir().unwrap();
+        let connection = Connection::open(directory.path().join("learning.sqlite")).unwrap();
+        initialize_schema(&connection).unwrap();
+        let schema: String = connection
+            .query_row(
+                "SELECT value FROM metadata WHERE key='schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(schema, "9");
+        for index in 1..=12 {
+            let date = format!("2026-09-{index:02}");
+            let forecast_id = format!("forecast-{index}");
+            connection
+                .execute(
+                    "INSERT INTO forecast_examples(
+                       forecast_id,horizon_seconds,session_id,trading_date,symbol,
+                       decision_timestamp,ensemble_version,config_hash,regime,quality,
+                       probability_up,expected_return,direction_agreement,forecast_dispersion,
+                       sample_rank,forecast_payload_zstd
+                     ) VALUES(?1,300,'s',?2,'AMD',?3,'e','c','TREND_UP','HIGH',
+                              0.7,0.01,0.8,0.1,?4,X'00')",
+                    params![forecast_id, date, format!("{date}T13:35:00Z"), index],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO barrier_examples(
+                       forecast_id,horizon_seconds,side,normalized_distance,barrier_price,
+                       probability_touch,probability_terminal_cross,touched,first_touch_seconds,
+                       modeled_touch_time_p50_seconds,challenger_probability_touch,
+                       challenger_touch_time_p50_seconds,brier_score,trading_date,
+                       feature_cutoff_timestamp,censor_seconds,event_observed,sample_rank
+                     ) VALUES(?1,300,'UPSIDE',1.0,101.0,0.8,0.5,0,NULL,120.0,0.1,90.0,0.64,
+                              ?2,?3,300,0,?4)",
+                    params![forecast_id, date, format!("{date}T13:35:00Z"), index],
+                )
+                .unwrap();
+        }
+        rebuild_skill_maps(&connection).unwrap();
+        rebuild_skill_matrix_v4(&connection).unwrap();
+        publish_v4_skill_artifacts(&connection, directory.path()).unwrap();
+        let a0_brier: f64 = connection
+            .query_row(
+                "SELECT mean_brier FROM skill_matrix_v4
+                 WHERE model_id='A0' AND hierarchy_level='MODEL'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let a1_brier: f64 = connection
+            .query_row(
+                "SELECT mean_brier FROM skill_matrix_v4
+                 WHERE model_id='A1' AND hierarchy_level='MODEL'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(a1_brier < a0_brier);
+        let artifact: tasty6_tastycast::v4_skill::SkillMatrixArtifact = serde_json::from_slice(
+            &fs::read(directory.path().join("skill-matrix-v4.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(artifact.authority, SKILL_MATRIX_AUTHORITY);
+        assert_eq!(artifact.status, "RESEARCH_ONLY");
+        assert_eq!(artifact.training_cutoff_date, "2026-09-12");
+        let correlation: f64 = connection
+            .query_row(
+                "SELECT residual_correlation FROM residual_correlation_v4
+                 WHERE model_id_left='A0' AND model_id_right='A1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(correlation.is_finite());
+        let barrier_skill: i64 = connection
+            .query_row("SELECT COUNT(*) FROM barrier_skill", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(barrier_skill, 1);
+    }
+
+    #[test]
+    fn example_v4_campaign_does_not_write_live_state() {
+        let directory = tempdir().unwrap();
+        let connection = Connection::open(directory.path().join("learning.sqlite")).unwrap();
+        initialize_schema(&connection).unwrap();
+        let example = directory.path().join("example.json");
+        fs::write(
+            &example,
+            include_bytes!("../../../../config/campaign-manifest-v4.example.json"),
+        )
+        .unwrap();
+        publish_v4_campaign_state(&connection, directory.path(), Some(&example)).unwrap();
+        assert!(!directory.path().join("campaign-state-v4.json").exists());
+        assert!(
+            !directory
+                .path()
+                .join("forecast-compatibility-activation.json")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn frozen_v4_campaign_state_is_research_only() {
+        let directory = tempdir().unwrap();
+        let connection = Connection::open(directory.path().join("learning.sqlite")).unwrap();
+        initialize_schema(&connection).unwrap();
+        for index in 1..=12 {
+            let date = format!("2026-09-{index:02}");
+            let forecast_id = format!("forecast-{index}");
+            connection
+                .execute(
+                    "INSERT INTO forecast_examples(
+                       forecast_id,horizon_seconds,session_id,trading_date,symbol,
+                       decision_timestamp,ensemble_version,config_hash,regime,quality,
+                       probability_up,expected_return,direction_agreement,forecast_dispersion,
+                       sample_rank,forecast_payload_zstd
+                     ) VALUES(?1,300,'s',?2,'AMD',?3,'e','c','TREND_UP','HIGH',
+                              0.7,0.01,0.8,0.1,?4,X'00')",
+                    params![forecast_id, date, format!("{date}T13:35:00Z"), index],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO barrier_examples(
+                       forecast_id,horizon_seconds,side,normalized_distance,barrier_price,
+                       probability_touch,probability_terminal_cross,touched,first_touch_seconds,
+                       modeled_touch_time_p50_seconds,challenger_probability_touch,
+                       challenger_touch_time_p50_seconds,brier_score,trading_date,
+                       feature_cutoff_timestamp,censor_seconds,event_observed,sample_rank
+                     ) VALUES(?1,300,'UPSIDE',1.0,101.0,0.8,0.5,0,NULL,120.0,0.1,90.0,0.64,
+                              ?2,?3,300,0,?4)",
+                    params![forecast_id, date, format!("{date}T13:35:00Z"), index],
+                )
+                .unwrap();
+        }
+        let manifest = directory.path().join("campaign.json");
+        let mut value = serde_json::from_slice::<serde_json::Value>(include_bytes!(
+            "../../../../config/campaign-manifest-v4.example.json"
+        ))
+        .unwrap();
+        value["status"] = serde_json::Value::String("FROZEN".to_owned());
+        value["minimumUniqueDays"] = serde_json::Value::from(10);
+        value["minimumSamples"] = serde_json::Value::from(10);
+        fs::write(&manifest, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+        publish_v4_campaign_state(&connection, directory.path(), Some(&manifest)).unwrap();
+        let state: tasty6_tastycast::v4_campaign::V4CampaignState = serde_json::from_slice(
+            &fs::read(directory.path().join("campaign-state-v4.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(state.authority, V4_CAMPAIGN_STATE_AUTHORITY);
+        assert_eq!(state.live_trading_authority, "NONE");
+        assert!(
+            state.assigned_lifecycle
+                <= tasty6_tastycast::v4_campaign::CampaignLifecycle::Reviewable
+        );
+        assert!(
+            !directory
+                .path()
+                .join("forecast-compatibility-activation.json")
+                .exists()
+        );
+    }
+
+    fn insert_scored_session(connection: &Connection, include_downside: bool) {
+        for index in 1..=12 {
+            let date = format!("2026-09-{index:02}");
+            let forecast_id = format!("forecast-{index}");
+            let payload = zstd_json(&json!({
+                "competingRisks": [{
+                    "horizonSeconds": 300,
+                    "targetSide": "UPSIDE",
+                    "normalizedDistance": 1.0,
+                    "probabilityTargetFirst": 0.8
+                }],
+                "jointPriceIv": [{
+                    "horizonSeconds": 300,
+                    "expectedIvChangePoints": 0.25
+                }]
+            }))
+            .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO forecast_examples(
+                       forecast_id,horizon_seconds,session_id,trading_date,symbol,
+                       decision_timestamp,ensemble_version,config_hash,regime,quality,
+                       probability_up,expected_return,direction_agreement,forecast_dispersion,
+                       sample_rank,forecast_payload_zstd,realized_iv_change_points,realized_return
+                     ) VALUES(?1,300,'s',?2,'AMD',?3,'e','c','TREND_UP','HIGH',
+                              0.7,0.01,0.8,0.1,?4,?5,0.4,0.01)",
+                    params![
+                        forecast_id,
+                        date,
+                        format!("{date}T13:35:00Z"),
+                        index,
+                        payload
+                    ],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO barrier_examples(
+                       forecast_id,horizon_seconds,side,normalized_distance,barrier_price,
+                       probability_touch,probability_terminal_cross,touched,first_touch_seconds,
+                       modeled_touch_time_p50_seconds,brier_score,trading_date,
+                       feature_cutoff_timestamp,censor_seconds,event_observed,sample_rank
+                     ) VALUES(?1,300,'UPSIDE',1.0,101.0,0.8,0.5,1,40.0,120.0,0.04,
+                              ?2,?3,300,1,?4)",
+                    params![forecast_id, date, format!("{date}T13:35:00Z"), index],
+                )
+                .unwrap();
+            if include_downside {
+                connection
+                    .execute(
+                        "INSERT INTO barrier_examples(
+                           forecast_id,horizon_seconds,side,normalized_distance,barrier_price,
+                           probability_touch,probability_terminal_cross,touched,first_touch_seconds,
+                           modeled_touch_time_p50_seconds,brier_score,trading_date,
+                           feature_cutoff_timestamp,censor_seconds,event_observed,sample_rank
+                         ) VALUES(?1,300,'DOWNSIDE',1.0,99.0,0.2,0.1,0,NULL,120.0,0.04,
+                                  ?2,?3,300,0,?4)",
+                        params![forecast_id, date, format!("{date}T13:35:00Z"), index],
+                    )
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a4_and_a5_are_scored_from_compact_payloads_when_the_v4_journal_is_absent() {
+        let directory = tempdir().unwrap();
+        let connection = Connection::open(directory.path().join("learning.sqlite")).unwrap();
+        initialize_schema(&connection).unwrap();
+        insert_scored_session(&connection, true);
+        rebuild_skill_matrix_v4(&connection).unwrap();
+        let a4: f64 = connection
+            .query_row(
+                "SELECT mean_brier FROM skill_matrix_v4 WHERE model_id='A4' AND hierarchy_level='MODEL'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let a5: f64 = connection
+            .query_row(
+                "SELECT mean_brier FROM skill_matrix_v4 WHERE model_id='A5' AND hierarchy_level='MODEL'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!((a4 - 0.04).abs() < 1e-9);
+        assert!(a5.abs() < 1e-9);
+    }
+
+    #[test]
+    fn model_forecast_journal_is_imported_and_extra_models_join_barrier_labels() {
+        let directory = tempdir().unwrap();
+        let connection = Connection::open(directory.path().join("learning.sqlite")).unwrap();
+        initialize_schema(&connection).unwrap();
+        insert_scored_session(&connection, true);
+        let journal = directory.path().join("model-forecasts.t6j");
+        let mut writer = JournalWriter::open_append_only(&journal).unwrap();
+        let event_id = EventId::derived("model-forecast-import");
+        let event = EventEnvelope {
+            event_id,
+            event_type: "TASTYCAST_MODEL_FORECAST".to_owned(),
+            schema_version: 1,
+            session_id: SessionId::derived("model-forecast-import"),
+            causation_id: None,
+            correlation_id: event_id,
+            origin: Origin::Derived(DerivedOrigin {
+                producer_component: "test".to_owned(),
+                producer_sequence: 1,
+            }),
+            decision_timestamp: DateTime::parse_from_rfc3339("2026-09-01T13:35:00Z")
+                .unwrap()
+                .to_utc(),
+            config_hash: ConfigHash("a".repeat(64)),
+            code_version: "test".to_owned(),
+            payload: json!({
+                "contractVersion": "TASTYCAST_V4_MODEL_FORECAST_V1",
+                "parentForecastId": "forecast-1",
+                "symbol": "AMD",
+                "decisionTimestamp": "2026-09-01T13:35:00Z",
+                "served": {"servedId": "s"},
+                "forecasts": [{
+                    "identity": {"modelId": "ANALOG"},
+                    "context": {"horizonSeconds": 300},
+                    "uncertainty": {"modelStatus": "AVAILABLE"},
+                    "raw": {
+                        "barrierSurface": {
+                            "points": [{
+                                "side": "UPSIDE",
+                                "normalizedDistance": 1.0,
+                                "probabilityTouch": 0.25,
+                                "touchTimeP50Seconds": 80.0
+                            }]
+                        }
+                    }
+                }, {
+                    "identity": {"modelId": "A4"},
+                    "context": {"horizonSeconds": 300},
+                    "uncertainty": {"modelStatus": "AVAILABLE"},
+                    "raw": {"competingRisk": {"targetFirst": 0.9, "stopFirst": 0.05, "neither": 0.05}}
+                }]
+            }),
+        };
+        writer
+            .append(&JournalRecord::from_event(&event).unwrap())
+            .unwrap();
+        drop(writer);
+        assert_eq!(
+            import_model_forecasts(&connection, &journal, "2026-09-01").unwrap(),
+            2
+        );
+        rebuild_skill_matrix_v4(&connection).unwrap();
+        let analog: f64 = connection
+            .query_row(
+                "SELECT mean_brier FROM skill_matrix_v4
+                 WHERE model_id='ANALOG' AND hierarchy_level='MODEL'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let a4: f64 = connection
+            .query_row(
+                "SELECT mean_brier FROM skill_matrix_v4 WHERE model_id='A4' AND hierarchy_level='MODEL'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!((analog - (0.25_f64 - 1.0).powi(2)).abs() < 1e-9);
+        assert!(a4 < 0.04);
     }
 }

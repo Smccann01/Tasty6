@@ -19,6 +19,15 @@ describe('operating context controls', () => {
     render(<OperatingContextControl active={connected} requested={null} onRequest={() => undefined} onReset={() => undefined} />)
     expect(screen.getByText('CONNECTED')).toBeInTheDocument()
     expect(screen.getByText('12 ms')).toBeInTheDocument()
+    expect(screen.getByLabelText('Market hours')).toBeEnabled()
+  })
+
+  it('does not accept hours changes while the producer is disconnected', () => {
+    const disconnected = { ...connected, connectionState: 'DISCONNECTED' as const, latencyMs: null, marketHours: 'EXTENDED' as const }
+    render(<OperatingContextControl active={disconnected} requested={null} onRequest={() => undefined} onReset={() => undefined} />)
+    expect(screen.getByText('DISCONNECTED')).toBeInTheDocument()
+    expect(screen.getByLabelText('Market hours')).toBeDisabled()
+    expect(screen.getByDisplayValue('Extended hours')).toBeInTheDocument()
   })
 
   it('allows every context dimension to be requested without treating LIVE as armed', async () => {

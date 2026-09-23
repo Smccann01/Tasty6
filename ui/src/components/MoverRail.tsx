@@ -1,3 +1,4 @@
+import { memo } from 'react'
 import type { MoverView, PositionView } from '../domain/view'
 
 interface MoverRailProps {
@@ -8,7 +9,7 @@ interface MoverRailProps {
   positions?: PositionView[]
 }
 
-export function MoverRail({ movers, selected, onSelect, availability = 'AVAILABLE', positions = [] }: MoverRailProps) {
+function MoverRailView({ movers, selected, onSelect, availability = 'AVAILABLE', positions = [] }: MoverRailProps) {
   const openPositions = positions
     .filter((position) => position.status !== 'CLOSED')
     .sort((left, right) => positionPriority(left) - positionPriority(right)
@@ -104,6 +105,27 @@ export function MoverRail({ movers, selected, onSelect, availability = 'AVAILABL
     </aside>
   )
 }
+
+function sameMovers(left: MoverView[], right: MoverView[]): boolean {
+  return left.length === right.length
+    && left.every((mover, index) => {
+      const other = right[index]
+      return other !== undefined
+        && mover.symbol === other.symbol
+        && mover.rank === other.rank
+        && mover.price === other.price
+        && mover.changePercent === other.changePercent
+        && mover.freshnessMs === other.freshnessMs
+    })
+}
+
+export const MoverRail = memo(MoverRailView, (previous, next) => (
+  previous.selected === next.selected
+    && previous.availability === next.availability
+    && previous.onSelect === next.onSelect
+    && sameMovers(previous.movers, next.movers)
+    && (previous.positions?.length ?? 0) === (next.positions?.length ?? 0)
+))
 
 function positionPriority(position: PositionView): number {
   if (position.managerAction === 'EXIT_REQUIRED') return 0

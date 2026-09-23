@@ -1,5 +1,10 @@
 # TastyCast V3.2–V3.7 shadow program
 
+The V3.0–V3.5 models in this program are frozen as TastyCast V4 Phase 0 controls A0–A5.
+See [`docs/programs/TastyCast_V4_Master_Program.md`](programs/TastyCast_V4_Master_Program.md)
+and ADR-0017. This document is not rewritten; V4 work is additive and cannot silently replace
+these incumbents.
+
 The program extends TastyCast without changing the authority of the analytical barrier surface,
 the V3.1 campaign, compatibility pruning, SIM selection, or live execution.
 

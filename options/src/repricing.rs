@@ -59,6 +59,17 @@ impl OptionModelPolicy {
             model_version: "anchored_greek_taylor_v1".to_owned(),
         }
     }
+
+    /// Live SIM surfaces: quotes still have to be recent, but DXLink Greeks are sparse.
+    #[must_use]
+    pub fn live_sim() -> Self {
+        Self {
+            maximum_quote_age_seconds: 20,
+            maximum_greeks_age_seconds: 900,
+            allow_stale_research: true,
+            model_version: "anchored_greek_taylor_v1".to_owned(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -299,6 +310,30 @@ mod tests {
         assert_eq!(evidence.authority, ModelAuthority::Unavailable);
         assert!(evidence.projection.is_none());
         assert!(evidence.reason_codes.contains(&"STALE_GREEKS".to_owned()));
+    }
+
+    #[test]
+    fn live_sim_accepts_greeks_within_three_minutes() {
+        let now = Utc.with_ymd_and_hms(2026, 9, 16, 15, 0, 0).unwrap();
+        let mut input = snapshot(now);
+        input.greeks_source_at = Some(now - Duration::seconds(120));
+        let evidence =
+            model_option_scenario(&input, &scenario(), now, &OptionModelPolicy::live_sim());
+        assert_eq!(evidence.authority, ModelAuthority::Fresh);
+        assert!(evidence.projection.is_some());
+        let strict = model_option_scenario(&input, &scenario(), now, &OptionModelPolicy::strict());
+        assert_eq!(strict.authority, ModelAuthority::Unavailable);
+    }
+
+    #[test]
+    fn live_sim_keeps_older_greeks_as_research_only() {
+        let now = Utc.with_ymd_and_hms(2026, 9, 16, 15, 0, 0).unwrap();
+        let mut input = snapshot(now);
+        input.greeks_source_at = Some(now - Duration::seconds(1_200));
+        let evidence =
+            model_option_scenario(&input, &scenario(), now, &OptionModelPolicy::live_sim());
+        assert_eq!(evidence.authority, ModelAuthority::ResearchOnlyStale);
+        assert!(evidence.projection.is_some());
     }
 
     #[test]

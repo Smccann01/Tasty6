@@ -1,7 +1,9 @@
 //! Operational evidence, registry, gate, gateway, qualification, and twin-analysis contracts.
 
+mod accelerator;
 mod lanes;
 mod performance;
+pub use accelerator::*;
 pub use lanes::*;
 pub use performance::*;
 

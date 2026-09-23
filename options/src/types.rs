@@ -191,6 +191,16 @@ pub struct ExitPolicy {
     pub invalidation: Option<InvalidationRule>,
     pub time_stop_minutes: u32,
     pub policy_version: String,
+    /// Seconds before stop or invalidation may fire. `0` preserves research fixtures.
+    #[serde(default)]
+    pub grace_seconds: u32,
+    /// Consecutive in-stop steps required before `StopLoss`. Defaults to one.
+    #[serde(default = "default_stop_confirmation_steps")]
+    pub stop_confirmation_steps: u32,
+}
+
+const fn default_stop_confirmation_steps() -> u32 {
+    1
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]

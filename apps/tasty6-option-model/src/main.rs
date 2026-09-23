@@ -855,6 +855,8 @@ fn build_candidate_input(
             invalidation: None,
             time_stop_minutes: forecast.horizon_seconds.div_ceil(60).max(1),
             policy_version: "target30_stop20_horizon_v1".to_owned(),
+            grace_seconds: 0,
+            stop_confirmation_steps: 1,
         },
         // No historical calibration is invented. Until Build 5 accumulates enough labeled
         // comparable trades, evaluations are visible but the ranker rejects every candidate.

@@ -893,6 +893,8 @@ mod contract_tests {
                 invalidation: None,
                 time_stop_minutes: 1,
                 policy_version: "exit-v1".to_owned(),
+                grace_seconds: 0,
+                stop_confirmation_steps: 1,
             },
             authority,
         )

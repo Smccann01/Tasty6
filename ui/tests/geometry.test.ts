@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { areaPath, linePath, linearScale } from '../src/chart/geometry'
+import { areaPath, downsampleSeries, linePath, linearScale } from '../src/chart/geometry'
 
 describe('chart geometry', () => {
   it('creates deterministic line and closed area paths', () => {
@@ -13,5 +13,14 @@ describe('chart geometry', () => {
     expect(scale(0)).toBe(100)
     expect(scale(5)).toBe(150)
     expect(scale(10)).toBe(200)
+  })
+
+  it('downsamples a series without dropping the endpoints', () => {
+    const points = Array.from({ length: 1000 }, (_, index) => index)
+    const sampled = downsampleSeries(points, 20)
+    expect(sampled[0]).toBe(0)
+    expect(sampled.at(-1)).toBe(999)
+    expect(sampled.length).toBeLessThanOrEqual(20)
+    expect(downsampleSeries(points.slice(0, 5), 20)).toEqual([0, 1, 2, 3, 4])
   })
 })

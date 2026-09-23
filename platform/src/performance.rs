@@ -154,6 +154,24 @@ impl PerformanceMonitor {
         self.gauges.insert(name.into(), value);
     }
 
+    /// Records accelerator probe outcome. Enabling GPU cannot grant market or broker authority.
+    pub fn record_accelerator(&mut self, info: &crate::AcceleratorInfo) {
+        self.increment("accelerator.enabled", u64::from(info.compute_available));
+        self.gauge(
+            "accelerator.backend",
+            match info.backend {
+                crate::ComputeBackend::Cpu => 0,
+                crate::ComputeBackend::VulkanGpu => 1,
+                crate::ComputeBackend::Rocm => 2,
+                crate::ComputeBackend::Cuda => 3,
+            },
+        );
+        if let Some(score) = info.benchmark_score {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+            self.gauge("accelerator.speedup_ratio_milli", (score * 1_000.0) as i64);
+        }
+    }
+
     #[must_use]
     pub fn report(
         &self,

@@ -165,7 +165,7 @@ function SpreadPayoffChart({ view, spread }: { view: PredictiveTradeView; spread
         <SpreadLine value={spread.shortLeg.strike} label={`SHORT ${legLabel(spread.shortLeg)}`} y={y} width={width} margin={margin} css="short" />
         <SpreadLine value={spread.breakeven} label={`BE ${spread.breakeven.toFixed(2)}`} y={y} width={width} margin={margin} css="breakeven" />
         <circle className="now-dot" cx={margin.left} cy={y(view.underlyingPrice)} r="5" />
-        <text className="now-label" x={margin.left + 9} y={y(view.underlyingPrice) - 8}>NOW ${view.underlyingPrice.toFixed(2)}</text>
+        <text className="now-label" x={margin.left + 10} y={y(view.underlyingPrice) - 10}>${view.underlyingPrice.toFixed(2)}</text>
         <text className="axis-time" x={margin.left} y={height - 11}>NOW</text>
         <text className="axis-time" x={width - margin.right} y={height - 11} textAnchor="end">+{horizon}m</text>
       </svg>
@@ -175,7 +175,7 @@ function SpreadPayoffChart({ view, spread }: { view: PredictiveTradeView; spread
 }
 
 function SpreadLine({ value, label, y, width, margin, css }: { value: number; label: string; y: (value: number) => number; width: number; margin: { left: number; right: number }; css: string }) {
-  return <g><line className={`spread-level ${css}`} x1={margin.left} x2={width - margin.right} y1={y(value)} y2={y(value)} /><text className={`spread-level-label ${css}`} x={width - margin.right - 4} y={y(value) - 5} textAnchor="end">{label}</text></g>
+  return <g><line className={`spread-level ${css}`} x1={margin.left} x2={width - margin.right} y1={y(value)} y2={y(value)} /><text className={`spread-level-label ${css}`} x={width - margin.right - 4} y={y(value) - 6} textAnchor="end">{label}</text></g>
 }
 
 function ZoneRects({ boundaries, y, top, bottom, bullish }: { boundaries: number[]; y: (value: number) => number; top: number; bottom: number; bullish: boolean }) {

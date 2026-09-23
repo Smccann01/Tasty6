@@ -7,6 +7,9 @@ Tasty 6 is a prediction-first options-trading research laboratory. The authorita
 - `docs/next-phases-plan.md` — gated execution roadmap, including the Predictive Path / Strike Lab UI milestones.
 - `docs/app-build-plan.md` — application sequence and authoritative replay/live UI boundaries.
 - `docs/performance-p1.md` — current performance telemetry, warm-checkpoint, optimization, and qualification contract.
+- `docs/programs/TastyCast_V4_Master_Program.md` — frozen V4 research/shadow forecasting program.
+- `docs/programs/TastyCast_V4_Skill_Matrix.md` — V4.1 hierarchical skill and residual-correlation memory.
+- `docs/programs/TastyCast_V4_Campaign_Manifest.md` — V4.2 campaign identity and sequential promotion.
 
 The implementation is a Rust modular monolith. Python may be introduced later for offline research, but authoritative event processing, replay, risk, and execution state remain in the deterministic Rust core.
 

@@ -7,6 +7,7 @@
 mod compatibility;
 mod evaluator;
 mod generator;
+mod pop_calibration;
 mod ranking;
 mod repricing;
 mod strategy_projection;
@@ -17,6 +18,9 @@ mod ui_projection;
 pub use compatibility::*;
 pub use evaluator::{EvaluationError, evaluate_spread, evaluate_spreads};
 pub use generator::{GeneratorError, generate_spreads};
+pub use pop_calibration::{
+    SIM_POP_CALIBRATION_VERSION, fit_sim_pop_curve, selection_pop, shrink_raw_pop,
+};
 pub use ranking::{RankingError, rank_spreads};
 pub use repricing::{
     GreekScenario, ModelAuthority, OptionAnalyticsSnapshot, OptionModelEvidence, OptionModelPolicy,
@@ -228,6 +232,8 @@ mod tests {
             invalidation: None,
             time_stop_minutes: 15,
             policy_version: "exit-v1".to_owned(),
+            grace_seconds: 0,
+            stop_confirmation_steps: 1,
         }
     }
 
@@ -296,6 +302,78 @@ mod tests {
         assert!(evaluation.expected_shortfall_05_micros < 0.0);
     }
 
+    fn credit_candidate_fixture() -> SpreadCandidate {
+        let prediction = PredictionId::derived("credit-grace-prediction");
+        let snapshot = SnapshotId::derived("credit-grace-snapshot");
+        let quotes = vec![
+            quote("AMD-P180", OptionRight::Put, 180, 1_000_000, 1_100_000),
+            quote("AMD-P185", OptionRight::Put, 185, 2_900_000, 3_000_000),
+        ];
+        generate_spreads(prediction, snapshot, &quotes, &generation_config())
+            .unwrap()
+            .candidates
+            .into_iter()
+            .find(|candidate| candidate.kind == SpreadKind::BullPutCredit)
+            .unwrap()
+    }
+
+    #[test]
+    fn live_grace_and_confirm_hold_a_credit_through_the_first_minute_hole() {
+        let candidate = credit_candidate_fixture();
+        let mut scenarios = scenario_set(&candidate);
+        scenarios.paths = vec![scenario(
+            &candidate,
+            "early-hole-then-green",
+            1.0,
+            &[
+                (1, 184 * MICROS_PER_DOLLAR, 0, 8_000_000),
+                (5, 186 * MICROS_PER_DOLLAR, 2_000_000, 1_500_000),
+            ],
+        )];
+        let harsh = evaluate_spread(&candidate, &scenarios, &exit_policy(), None).unwrap();
+        assert_eq!(harsh.outcomes[0].exit_reason, ExitReason::StopLoss);
+        assert!((harsh.probability_stop - 1.0).abs() < f64::EPSILON);
+
+        let mut live = exit_policy();
+        live.grace_seconds = 90;
+        live.stop_confirmation_steps = 2;
+        let held = evaluate_spread(&candidate, &scenarios, &live, None).unwrap();
+        assert_ne!(held.outcomes[0].exit_reason, ExitReason::StopLoss);
+        assert!(held.probability_stop < 1.0);
+        assert!(held.probability_profit > harsh.probability_profit);
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn profit_target_cash_is_capped_at_max_profit() {
+        let prediction = PredictionId::derived("credit-cap-prediction");
+        let snapshot = SnapshotId::derived("credit-cap-snapshot");
+        let quotes = vec![
+            quote("AMD-P170", OptionRight::Put, 170, 200_000, 300_000),
+            quote("AMD-P180", OptionRight::Put, 180, 500_000, 600_000),
+        ];
+        let candidate = generate_spreads(prediction, snapshot, &quotes, &generation_config())
+            .unwrap()
+            .candidates
+            .into_iter()
+            .find(|candidate| candidate.kind == SpreadKind::BullPutCredit)
+            .unwrap();
+        assert!(
+            (0.30 * candidate.max_loss_micros as f64) > candidate.max_profit_micros as f64,
+            "fixture must be a credit whose 30% max-loss target exceeds max profit"
+        );
+        let mut scenarios = scenario_set(&candidate);
+        scenarios.paths = vec![scenario(
+            &candidate,
+            "full-credit",
+            1.0,
+            &[(5, 190 * MICROS_PER_DOLLAR, 2_000_000, 0)],
+        )];
+        let evaluation = evaluate_spread(&candidate, &scenarios, &exit_policy(), None).unwrap();
+        assert_eq!(evaluation.outcomes[0].exit_reason, ExitReason::ProfitTarget);
+        assert!((evaluation.probability_target - 1.0).abs() < f64::EPSILON);
+    }
+
     #[test]
     fn batch_matrix_matches_single_candidate_evaluation() {
         let candidate = candidate_fixture();
@@ -329,6 +407,26 @@ mod tests {
             evaluate_spread(&candidate, &non_finite_iv, &exit_policy(), None),
             Err(EvaluationError::InvalidScenarioSet)
         );
+    }
+
+    #[test]
+    fn evaluation_accepts_fitted_curve_with_empty_low_pop_bins() {
+        let candidate = candidate_fixture();
+        let curve = fit_sim_pop_curve(
+            (0..20)
+                .map(|_| (0.90, false))
+                .chain(std::iter::once((0.90, true))),
+        )
+        .unwrap();
+        assert!(curve.buckets.iter().any(|bucket| bucket.sample_size == 0));
+        let evaluation = evaluate_spread(
+            &candidate,
+            &scenario_set(&candidate),
+            &exit_policy(),
+            Some(&curve),
+        )
+        .expect("empty low-POP bins must not fail spread evaluation");
+        assert!(evaluation.probability_profit.is_finite());
     }
 
     #[test]

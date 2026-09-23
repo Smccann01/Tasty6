@@ -412,6 +412,8 @@ export interface StrategyOpportunityView {
   rankingLabels: Array<'HIGHEST_POP' | 'HIGHEST_EXPECTED_VALUE' | 'BEST_RISK_EFFICIENCY' | 'BEST_BALANCED'>
   rankingScore: number
   rankingPolicyVersion: string
+  forecastFit?: 'MATCH' | 'ALTERNATE' | 'MISMATCH'
+  coneRelation?: 'INSIDE_80' | 'ABOVE_P50' | 'BELOW_P50'
   forecastCompatibility?: ForecastCompatibilityEvidenceView
   tradeQualification?: TradeQualificationView
   shadowHierarchicalScore?: ShadowHierarchicalScoreView
@@ -683,6 +685,87 @@ export interface ResearchReportView {
   metrics: ResearchMetricView[]
 }
 
+export interface ControlPlaneSimExecutionView {
+  minimumModeledProbabilityProfit: number
+  minimumReturnOnRisk: number
+  minimumExpectedPnl?: number
+  minimumLiquidityScore: number
+  maximumFillUncertaintyBps: number
+  maximumCandidateLoss: number
+  maximumTotalDefinedRisk: number
+  maximumOpenPositions: number
+  maximumDailySelectedOrders: number
+  maximumDailyLoss: number
+  symbolCooldownSeconds: number
+  minimumLiquidationBufferReturnOnRisk?: number
+}
+
+export interface ControlPlaneForecastTradeView {
+  version: string
+  profitTargetReturnOnRisk: number
+  stopLossReturnOnRisk: number
+  holdFloorSeconds: number
+  holdCeilingSeconds: number
+  invalidationMarks: number
+  invalidationGraceSeconds?: number
+  ranking: {
+    expectedValue: number
+    probabilityProfit: number
+    returnOnRisk: number
+    liquidity: number
+  }
+}
+
+export interface ControlPlaneTeacherLessonView {
+  lessonId: string
+  issuedAt: string
+  issuer: string
+  reason: string
+  kind: string
+  symbol?: string | null
+  structure?: string | null
+  preferCredit?: boolean | null
+  maxTrustedRawPop?: number | null
+  minSelectionPop?: number | null
+  minTargetEdge?: number | null
+  seekWeight?: number | null
+  note?: string | null
+  until?: string | null
+}
+
+export interface ControlPlaneTeacherView {
+  version: string
+  activeLessons: ControlPlaneTeacherLessonView[]
+  lastLessonAt?: string | null
+  lastIssuer?: string | null
+}
+
+export interface ControlPlanePopCalibrationView {
+  version: string
+  status: string
+  sampleSize: number
+}
+
+export interface ControlPlaneOverlayView {
+  present: boolean
+  authority?: string
+  appliedAt?: string
+  commandId?: string
+  reason?: string
+  fields?: Partial<ControlPlaneSimExecutionView> & { forecastTrade?: ControlPlaneForecastTradeView }
+}
+
+export interface CompatibilityCounterfactualPopulationView {
+  authority: string
+  policyVersion: string
+  samplingPolicy: string
+  submitted: number
+  filled: number
+  completed: number
+  open: number
+  pending: number
+}
+
 export interface ControlPlanePolicyView {
   bundleVersion: string
   bundleHash: string
@@ -693,18 +776,13 @@ export interface ControlPlanePolicyView {
   simExecutionVersion: string
   fillVersion: string
   positionVersion: string
-  simExecution: {
-    minimumModeledProbabilityProfit: number
-    minimumReturnOnRisk: number
-    minimumLiquidityScore: number
-    maximumFillUncertaintyBps: number
-    maximumCandidateLoss: number
-    maximumTotalDefinedRisk: number
-    maximumOpenPositions: number
-    maximumDailySelectedOrders: number
-    maximumDailyLoss: number
-    symbolCooldownSeconds: number
-  }
+  forecastTradeVersion?: string
+  simExecution: ControlPlaneSimExecutionView
+  compiledSimExecution?: ControlPlaneSimExecutionView
+  forecastTrade?: ControlPlaneForecastTradeView
+  compiledForecastTrade?: ControlPlaneForecastTradeView
+  overlay?: ControlPlaneOverlayView
+  popCalibration?: ControlPlanePopCalibrationView
 }
 
 export interface DecisionFunnelView {
@@ -738,6 +816,7 @@ export interface ControlPlaneView {
     brokerWriteCapability: 'NONE' | 'CONFIRMED_ONLY'
   }
   policy: ControlPlanePolicyView
+  teacher?: ControlPlaneTeacherView
   funnel: DecisionFunnelView
   counterfactuals: CounterfactualPolicyView[]
   managementShadow: Array<{
@@ -752,6 +831,7 @@ export interface ControlPlaneView {
     symbol: string
     state: 'SUBMITTED' | 'ACKNOWLEDGED' | 'PARTIALLY_FILLED'
   }>
+  compatibilityCounterfactualPopulation?: CompatibilityCounterfactualPopulationView
   operator: {
     authority: 'READ_ONLY' | 'AUDITED_SIM_OPERATIONS'
     endpoint: string | null
@@ -801,5 +881,92 @@ export interface PredictiveTradeView {
   forecastAcceptance?: ForecastAcceptanceView
   forecastCompatibility?: ForecastCompatibilitySummaryView
   research?: ResearchReportView
+  v4ForecastCenter?: V4ForecastCenterView
+  structureAdvice?: ForecastStructureAdviceView
+  runState?: RunStateView
+  discoveryUniverse?: string[]
   controlPlane?: ControlPlaneView
+}
+
+export type StructureKind =
+  | 'LONG_CALL'
+  | 'LONG_PUT'
+  | 'BULL_CALL_DEBIT'
+  | 'BULL_PUT_CREDIT'
+  | 'BEAR_PUT_DEBIT'
+  | 'BEAR_CALL_CREDIT'
+  | 'NONE'
+
+export type RunDirection = 'RUN_UP' | 'RUN_DOWN' | 'NONE'
+
+export interface RunStateView {
+  policyVersion: 'TASTY6_RUN_DETECTOR_V1'
+  state: RunDirection
+  reasonCodes: string[]
+  regime: TastyCastRegime
+  momentumExpectedReturn: number | null
+  horizonSeconds: number
+}
+
+export interface ForecastStructureAdviceView {
+  schemaVersion: 1
+  policyVersion: 'TASTYCAST_STRUCTURE_ADVICE_V1' | 'TASTYCAST_STRUCTURE_ADVICE_V2'
+  authority: 'SHADOW_STRUCTURE_ADVICE_NO_EXECUTION_AUTHORITY'
+  forecastId: string
+  horizonSeconds: number
+  archetype: ForecastArchetype
+  advisedKind: StructureKind
+  alternateKind: StructureKind | null
+  gate: 'EXPRESSIONS_OPEN' | 'EXPRESSIONS_CLOSED'
+  reasonCodes: string[]
+  servedEvidence: {
+    probabilityUp: number
+    directionEdge: number
+    upsideTouch: number | null
+    downsideTouch: number | null
+    regime: string
+  }
+  v4Notes: Array<{ modelId: string; note: string }>
+}
+
+export interface V4ForecastCenterModelView {
+  modelId: string
+  name: string
+  status: 'AVAILABLE' | 'UNAVAILABLE'
+  authority: string
+  probabilityTouch: number | null
+  skillStatus: 'INSUFFICIENT' | 'WARMING' | 'REVIEWABLE' | null
+  uniqueDays: number | null
+  sampleCount: number | null
+  meanBrier: number | null
+  brierSkillVsBestIncumbent: number | null
+  bestIncumbentModelId: string | null
+}
+
+export interface V4ForecastCenterView {
+  schemaVersion: 1
+  status: 'RESEARCH_ONLY'
+  authority: 'RESEARCH_ONLY_NO_PROMOTION_AUTHORITY'
+  pruningAuthorized: false
+  liveTradingAuthority: 'NONE'
+  generatedAt: string
+  symbol: string | null
+  decisionTimestamp: string | null
+  parentForecastId: string | null
+  horizonSeconds: number
+  models: V4ForecastCenterModelView[]
+  competingRisk: { targetFirst: number; stopFirst: number; neither: number } | null
+  ivForecast: { atmIvChange: number; skewChange: number } | null
+  skill: {
+    trainingCutoffDate: string | null
+    evidenceDays: number | null
+  }
+  campaign: {
+    present: boolean
+    campaignId: string | null
+    assignedLifecycle: string | null
+    eValue: number | null
+    anytimeValidRejectNull: boolean | null
+    brierSkillVsBest: number | null
+  }
 }

@@ -14,6 +14,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tasty6-core = { path = "../../core" }
+tasty6-platform = { path = "../../platform" }
 tasty6-tastycast = { path = "../../tastycast" }
 tasty6-prediction = { path = "../../prediction" }
 journal = { package = "tasty6-journal", path = "../../journal" }
@@ -21,6 +22,10 @@ tokio.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[features]
+default = []
+gpu = ["tasty6-platform/gpu"]
 
 [lints]
 workspace = true

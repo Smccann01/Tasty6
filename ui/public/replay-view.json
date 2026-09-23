@@ -32,6 +32,8 @@
     "simulation": "SIMULATION_PAUSED_SOURCE_STALE"
   },
   "symbol": "SPY",
+  "structureAdvice": {"schemaVersion": 1, "policyVersion": "TASTYCAST_STRUCTURE_ADVICE_V1", "authority": "SHADOW_STRUCTURE_ADVICE_NO_EXECUTION_AUTHORITY", "forecastId": "af3cd1bd-f5d8-5bc7-bd23-cc6d458a4103", "horizonSeconds": 300, "archetype": "NEUTRAL", "advisedKind": "NONE", "alternateKind": null, "gate": "EXPRESSIONS_CLOSED", "reasonCodes": ["DIRECTION_EDGE_BELOW_10_PERCENT", "STRUCTURE_NONE_WHILE_EXPRESSIONS_CLOSED"], "servedEvidence": {"probabilityUp": 0.5066103302772864, "directionEdge": 0.0132206605545728, "upsideTouch": null, "downsideTouch": null, "regime": "CHOP"}, "v4Notes": []},
+  "discoveryUniverse": ["SPY", "QQQ", "IWM", "DIA", "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD", "NFLX", "AVGO", "INTC", "MU", "ARM", "QCOM", "JPM", "BAC", "WFC", "C", "GS", "MS", "V", "MA", "PYPL", "COIN", "HOOD", "XLF", "XLK", "XLE", "XLV", "XLI", "XLY", "XLP", "XLU", "XLB", "XLC", "SMH", "SOXX", "XOM", "CVX", "COP", "OXY", "UNH", "LLY", "MRK", "PFE", "ABBV", "WMT", "COST", "HD", "LOW", "NKE", "SBUX", "MCD", "BA", "CAT", "DE", "GE", "RTX", "LMT", "PLTR", "SNOW", "CRM", "ORCL", "ADBE", "NOW", "PANW", "CRWD", "UBER", "ABNB", "RBLX", "ROKU", "SHOP", "GLD", "SLV", "USO", "TLT", "HYG"],
   "snapshotId": "aebc918f-6650-5b36-94fb-da24db14ddeb",
   "predictionId": "af3cd1bd-f5d8-5bc7-bd23-cc6d458a4103",
   "decisionTimestamp": "2026-09-18T21:00:00Z",
@@ -2919,18 +2921,34 @@
     ]
   },
   "research": {
+    "schema_version": 1,
+    "status": "LIVE_SESSION_RESEARCH_UNVALIDATED",
+    "experiment_name": "Continuous causal SIM session \u00b7 unvalidated",
+    "source_sha256": "6064bbc20e2158f584b550493ae3548d8e7e1dbab55936fa7bc663d11f487690",
     "code_version": "0.1.0+sha256:90d2a35b16597957ff06a4a1ca3fad4d8f48e5397fb42aabe1aff69f7db76a8c",
     "config_hash": "ee6447f5d8fe67948350e2bab73fce3b61704891b25c762c205b1e9b92bacd37",
     "cost_model_version": "live_read_only_quote_costs_v1",
-    "daily_summaries": [],
-    "experiment_name": "Continuous causal SIM session · unvalidated",
     "fill_policy_version": "conservative_natural_side_live_sim_v1",
-    "filled_trades": 0,
-    "metrics": [],
     "observations": 0,
-    "schema_version": 1,
-    "source_sha256": "6064bbc20e2158f584b550493ae3548d8e7e1dbab55936fa7bc663d11f487690",
-    "status": "NO_PROMOTION_AUTHORITY",
-    "trades": []
+    "filled_trades": 0,
+    "daily_summaries": [],
+    "trades": [],
+    "metrics": [
+      {
+        "population": "SIMULATION_SELECTED",
+        "observations": 0,
+        "completed_trades": 0,
+        "wins": 0,
+        "losses": 0,
+        "win_rate": null,
+        "average_win_micros": null,
+        "average_loss_micros": null,
+        "expectancy_micros": null,
+        "total_pnl_micros": 0,
+        "maximum_drawdown_micros": 0,
+        "total_slippage_micros": 0,
+        "total_fees_micros": 0
+      }
+    ]
   }
 }

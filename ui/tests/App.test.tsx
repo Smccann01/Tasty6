@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { App } from '../src/app/App'
 import type { ResearchTradeView, StrategyOpportunityView, StrikeModelEvidenceView } from '../src/domain/view'
-import { authoritativeConnectedSimTestView, authoritativeHybridPositionTestView, authoritativePositionTestView, authoritativeSpreadTestView, authoritativeTestView, marketOnlyTestView } from './support/authoritativeView'
+import { authoritativeConnectedSimTestView, authoritativeHybridPositionTestView, authoritativePositionTestView, authoritativeSpreadTestView, authoritativeTestView, controlPlaneTestView, marketOnlyTestView } from './support/authoritativeView'
 
 function researchTrade(id: string, tradingDate: string, symbol: string, pnlMicros: number): ResearchTradeView {
   return {
@@ -86,6 +86,23 @@ describe('authoritative market application', () => {
     expect(document.body).not.toHaveTextContent('synthetic')
   })
 
+  it('opens the cockpit workspace from the header without inventing control-plane numbers', async () => {
+    const view = marketOnlyTestView()
+    view.controlPlane = controlPlaneTestView()
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      json: async () => view,
+    } as Response)
+    render(<App />)
+    expect(await screen.findByRole('button', { name: 'Cockpit' })).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Cockpit' }))
+    expect(screen.getByRole('heading', { name: 'Cockpit' })).toBeInTheDocument()
+    expect(screen.getAllByText('TASTY6_FORECAST_TRADE_POLICY_V1').length).toBeGreaterThan(0)
+    expect(screen.queryByText('Defined-risk optimizer unavailable')).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Back to market' }))
+    expect(screen.getByText('Defined-risk optimizer unavailable')).toBeInTheDocument()
+  })
+
   it('keeps the primary symbol pinned until the operator explicitly opens a mover', async () => {
     const reference = marketOnlyTestView()
     reference.symbol = 'SPY'
@@ -110,8 +127,8 @@ describe('authoritative market application', () => {
     await user.click(screen.getByRole('button', { name: /AMD/ }))
     await waitFor(() => expect(String(fetchSpy.mock.calls.at(-1)?.[0])).toContain('symbol=AMD'))
     expect(await screen.findByRole('heading', { name: 'AMD' })).toBeInTheDocument()
-    expect(screen.getByText('CALL PROFITABILITY PATH')).toBeInTheDocument()
-    expect(screen.getByText('PUT PROFITABILITY PATH')).toBeInTheDocument()
+    expect(screen.getByText('CALL P&L')).toBeInTheDocument()
+    expect(screen.getByText('PUT P&L')).toBeInTheDocument()
   })
 
   it('returns to the authoritative base view when a rotated symbol projection is unavailable', async () => {
@@ -123,7 +140,8 @@ describe('authoritative market application', () => {
       sparkline: [8, 10], status: 'MOVER', windowSeconds: 23_400,
     }]
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      if (String(input).includes('symbol=AMD')) {
+      const url = String(input)
+      if (url.includes('symbol=AMD') || url.includes('/views/AMD.json')) {
         return { ok: false, status: 404 } as Response
       }
       return { ok: true, json: async () => structuredClone(reference) } as Response
@@ -136,6 +154,66 @@ describe('authoritative market application', () => {
     await user.click(screen.getByRole('button', { name: /AMD/ }))
     await waitFor(() => expect(fetchSpy.mock.calls.some(([input]) => String(input).includes('symbol=AMD'))).toBe(true))
     expect(await screen.findByRole('heading', { name: 'SPY' })).toBeInTheDocument()
+    expect(await screen.findByText('No published forecast for AMD in this session')).toBeInTheDocument()
+    expect(screen.queryByText('Market data unavailable')).not.toBeInTheDocument()
+  })
+
+  it('keeps a searched universe ticker pinned when it is not a mover', async () => {
+    const reference = marketOnlyTestView()
+    reference.symbol = 'SPY'
+    reference.discoveryUniverse = ['SPY', 'QQQ', 'PLTR']
+    const forecast = structuredClone(authoritativeTestView)
+    forecast.symbol = 'QQQ'
+    forecast.discoveryUniverse = ['SPY', 'QQQ', 'PLTR']
+    forecast.movers = []
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => ({
+      ok: true,
+      json: async () => String(input).includes('symbol=QQQ') ? structuredClone(forecast) : structuredClone(reference),
+    } as Response))
+    const user = userEvent.setup()
+
+    render(<App />)
+
+    expect(await screen.findByRole('heading', { name: 'SPY' })).toBeInTheDocument()
+    await user.type(screen.getByRole('textbox', { name: 'Ticker' }), 'QQQ')
+    await user.click(screen.getByRole('button', { name: 'Forecast' }))
+    await waitFor(() => expect(String(fetchSpy.mock.calls.at(-1)?.[0])).toContain('symbol=QQQ'))
+    expect(await screen.findByRole('heading', { level: 1, name: 'QQQ' })).toBeInTheDocument()
+    expect(screen.getByRole('dialog', { name: 'QQQ' })).toBeInTheDocument()
+    expect(screen.queryByText('Market data unavailable')).not.toBeInTheDocument()
+    await waitFor(() => {
+      const last = String(fetchSpy.mock.calls.at(-1)?.[0] ?? '')
+      expect(last.includes('symbol=QQQ') || last.includes('/views/QQQ.json')).toBe(true)
+    })
+  })
+
+  it('opens a recorded forecast when the live session has not published the ticker', async () => {
+    const reference = marketOnlyTestView()
+    reference.symbol = 'SPY'
+    reference.discoveryUniverse = ['SPY', 'AMD']
+    const recorded = structuredClone(authoritativeTestView)
+    recorded.symbol = 'AMD'
+    recorded.discoveryUniverse = ['SPY', 'AMD']
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.includes('/views/AMD.json')) {
+        return { ok: true, json: async () => structuredClone(recorded) } as Response
+      }
+      if (url.includes('symbol=AMD')) {
+        return { ok: false, status: 404 } as Response
+      }
+      return { ok: true, json: async () => structuredClone(reference) } as Response
+    })
+    const user = userEvent.setup()
+
+    render(<App />)
+
+    expect(await screen.findByRole('heading', { name: 'SPY' })).toBeInTheDocument()
+    await user.type(screen.getByRole('textbox', { name: 'Ticker' }), 'AMD')
+    await user.click(screen.getByRole('button', { name: 'Forecast' }))
+    expect(await screen.findByRole('heading', { level: 1, name: 'AMD' })).toBeInTheDocument()
+    expect(screen.getByRole('dialog', { name: 'AMD' })).toBeInTheDocument()
+    expect(screen.getByText(/Recorded forecast for AMD/)).toBeInTheDocument()
     expect(screen.queryByText('Market data unavailable')).not.toBeInTheDocument()
   })
 
@@ -438,8 +516,8 @@ describe('authoritative market application', () => {
     expect((screen.getByLabelText('Strike pair') as HTMLSelectElement).value).toContain('190')
     await user.click(screen.getByRole('button', { name: 'Cycle pairs' }))
     expect(screen.getByRole('button', { name: 'Stop cycling' })).toBeInTheDocument()
-    expect(screen.getByText('CALL PROFITABILITY PATH')).toBeInTheDocument()
-    expect(screen.getByText('PUT PROFITABILITY PATH')).toBeInTheDocument()
+    expect(screen.getByText('CALL P&L')).toBeInTheDocument()
+    expect(screen.getByText('PUT P&L')).toBeInTheDocument()
     expect(screen.getAllByText('$185.00').length).toBeGreaterThanOrEqual(1)
   })
 
@@ -502,7 +580,7 @@ describe('authoritative market application', () => {
 
     expect(await screen.findByText('Market data unavailable')).toBeInTheDocument()
     expect(screen.getByText(/failed its runtime contract/i)).toBeInTheDocument()
-    expect(screen.queryByText('CALL PROFITABILITY PATH')).not.toBeInTheDocument()
+    expect(screen.queryByText('CALL P&L')).not.toBeInTheDocument()
   })
 
   it('accepts the live session engine scenario-evaluated option availability status', async () => {

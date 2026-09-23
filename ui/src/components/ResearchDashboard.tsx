@@ -6,6 +6,7 @@ import type {
   StrikeModelComparisonView,
   StrikeModelEvidenceView,
 } from '../domain/view'
+import { ForecastCenter } from './ForecastCenter'
 
 const dollarsFromMicros = (value: number) => {
   const dollars = value / 1_000_000
@@ -28,6 +29,7 @@ const displayDate = (value: string) => new Date(`${value}T12:00:00`).toLocaleDat
 
 export function ResearchDashboard({ view }: { view: PredictiveTradeView }) {
   const report = view.research
+  const center = view.v4ForecastCenter
   if (!report) {
     return (
       <section className="research-dashboard panel" aria-label="Research evidence">
@@ -35,6 +37,7 @@ export function ResearchDashboard({ view }: { view: PredictiveTradeView }) {
           <div><p className="eyebrow">Build 10 evidence</p><h2>Research</h2></div>
           <span className="research-authority neutral">NO PROMOTION AUTHORITY</span>
         </div>
+        {center && <ForecastCenter center={center} />}
         <div className="unavailable-state research-empty">
           <strong>Research evidence unavailable</strong>
           <span>No completed, reproducible research report was attached to this projection.</span>
@@ -68,6 +71,7 @@ export function ResearchDashboard({ view }: { view: PredictiveTradeView }) {
           <tbody>{report.metrics.map((metric) => <ResearchRow key={metric.population} metric={metric} />)}</tbody>
         </table>
       </div>
+      {center && <ForecastCenter center={center} />}
       {report.strike_model_evidence && <StrikeModelEvidence evidence={report.strike_model_evidence} />}
       <TradeLedger summaries={report.daily_summaries ?? []} trades={report.trades ?? []} />
       <p className="research-lineage">

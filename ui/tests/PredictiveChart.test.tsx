@@ -36,8 +36,8 @@ describe('predictive chart health behavior', () => {
     )
 
     expect(screen.getByText('underlying forecast')).toBeInTheDocument()
-    expect(screen.getByText('CALL PROFITABILITY PATH')).toBeInTheDocument()
-    expect(screen.getByText('PUT PROFITABILITY PATH')).toBeInTheDocument()
+    expect(screen.getByText('CALL P&L')).toBeInTheDocument()
+    expect(screen.getByText('PUT P&L')).toBeInTheDocument()
     expect(screen.queryByText('call forecast')).not.toBeInTheDocument()
     expect(screen.queryByText('put forecast')).not.toBeInTheDocument()
   })
@@ -56,7 +56,7 @@ describe('predictive chart health behavior', () => {
     expect(screen.getByText('PUT K 180.00')).toBeInTheDocument()
     expect(screen.getByText('3 captured strike levels')).toBeInTheDocument()
     expect(screen.getByText('OPTION P&L FANS AWAITING AUTHORITY')).toBeInTheDocument()
-    expect(screen.queryByText('CALL PROFITABILITY PATH')).not.toBeInTheDocument()
+    expect(screen.queryByText('CALL P&L')).not.toBeInTheDocument()
   })
 
   it('explains why dual option fans cannot be authoritative after the regular session closes', () => {
@@ -73,8 +73,8 @@ describe('predictive chart health behavior', () => {
     expect(screen.getByText('OPTION MARKET CLOSED')).toBeInTheDocument()
     expect(screen.getByText('Dual call + put fans resume with fresh regular-session quotes and Greeks')).toBeInTheDocument()
     expect(screen.getByText('Option session closed · reference strikes only')).toBeInTheDocument()
-    expect(screen.queryByText('CALL PROFITABILITY PATH')).not.toBeInTheDocument()
-    expect(screen.queryByText('PUT PROFITABILITY PATH')).not.toBeInTheDocument()
+    expect(screen.queryByText('CALL P&L')).not.toBeInTheDocument()
+    expect(screen.queryByText('PUT P&L')).not.toBeInTheDocument()
   })
 
   it('zooms to available recent history instead of reserving an empty ten-minute region', () => {
@@ -126,7 +126,7 @@ describe('predictive chart health behavior', () => {
     expect(screen.getByText('+15m')).toBeInTheDocument()
   })
 
-  it('defaults to the near price scale and lets the operator zoom or reset the vertical axis', async () => {
+  it('defaults to the fit price scale and lets the operator zoom or reset the vertical axis', async () => {
     const user = userEvent.setup()
     const view = structuredClone(authoritativeTestView)
     const pair = contractPairs(view.contracts, view.underlyingPrice)[0]
@@ -140,8 +140,10 @@ describe('predictive chart health behavior', () => {
       />,
     )
 
+    expect(screen.getByRole('button', { name: 'Reset chart price zoom to fit' })).toHaveTextContent('Price Fit')
+    expect(screen.getByText('Fit price view · auto tracking')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Zoom in chart price' }))
     expect(screen.getByRole('button', { name: 'Reset chart price zoom to fit' })).toHaveTextContent('Price Near')
-    expect(screen.getByText('Near price view locked · drag chart vertically')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Zoom in chart price' }))
     expect(screen.getByRole('button', { name: 'Reset chart price zoom to fit' })).toHaveTextContent('Price Tight')
     expect(screen.getByText('Tight price view locked · drag chart vertically')).toBeInTheDocument()
@@ -166,6 +168,7 @@ describe('predictive chart health behavior', () => {
       />
     )
     const { container, rerender } = render(chart(view))
+    await user.click(screen.getByRole('button', { name: 'Zoom in chart price' }))
     await user.click(screen.getByRole('button', { name: 'Zoom in chart price' }))
     const labelsBefore = [...container.querySelectorAll('.axis-label:not(.pnl-axis)')].map((node) => node.textContent)
 

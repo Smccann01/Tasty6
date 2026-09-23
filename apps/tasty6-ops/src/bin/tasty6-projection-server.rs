@@ -99,6 +99,8 @@ struct OperatorCommandInput {
     command: String,
     target_id: Option<String>,
     reason: String,
+    #[serde(default)]
+    payload: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -288,17 +290,17 @@ async fn queue_operator_command(
     let reason = input.reason.trim();
     if input.run_id.trim().is_empty()
         || !(4..=500).contains(&reason.len())
-        || !matches!(
-            input.command.as_str(),
-            "PAUSE_NEW_ENTRIES"
-                | "RESUME_NEW_ENTRIES"
-                | "CANCEL_PENDING_ORDER"
-                | "FORCE_CLOSE_POSITION"
-        )
+        || !operator_command_supported(&input.command)
         || matches!(
             input.command.as_str(),
             "CANCEL_PENDING_ORDER" | "FORCE_CLOSE_POSITION"
         ) && input.target_id.as_deref().is_none_or(str::is_empty)
+        || matches!(input.command.as_str(), "SET_SIM_OVERLAY" | "RECORD_LESSON")
+            && !overlay_payload_is_object(input.payload.as_ref())
+        || input.command == "SUBMIT_SIM_CANDIDATE"
+            && (input.target_id.as_deref().is_none_or(str::is_empty)
+                || !overlay_payload_is_object(input.payload.as_ref()))
+        || input.command == "RETRACT_LESSON" && input.target_id.as_deref().is_none_or(str::is_empty)
     {
         return Err((StatusCode::BAD_REQUEST, "invalid operator command"));
     }
@@ -334,6 +336,9 @@ async fn queue_operator_command(
     hasher.update(input.command.as_bytes());
     hasher.update(input.target_id.as_deref().unwrap_or_default().as_bytes());
     hasher.update(reason.as_bytes());
+    if let Some(payload) = &input.payload {
+        hasher.update(payload.to_string().as_bytes());
+    }
     hasher.update(
         issued_at
             .timestamp_nanos_opt()
@@ -349,6 +354,7 @@ async fn queue_operator_command(
         "command": input.command,
         "targetId": input.target_id,
         "reason": reason,
+        "payload": input.payload,
     }))
     .expect("operator command JSON must serialize");
     let final_path = inbox.join(format!("{command_id}.json"));
@@ -368,6 +374,25 @@ async fn queue_operator_command(
         issued_at,
         authority: "AUDITED_SIM_OPERATIONS",
     })
+}
+
+fn operator_command_supported(command: &str) -> bool {
+    matches!(
+        command,
+        "PAUSE_NEW_ENTRIES"
+            | "RESUME_NEW_ENTRIES"
+            | "CANCEL_PENDING_ORDER"
+            | "FORCE_CLOSE_POSITION"
+            | "SET_SIM_OVERLAY"
+            | "CLEAR_SIM_OVERLAY"
+            | "RECORD_LESSON"
+            | "RETRACT_LESSON"
+            | "SUBMIT_SIM_CANDIDATE"
+    )
+}
+
+fn overlay_payload_is_object(payload: Option<&Value>) -> bool {
+    payload.is_some_and(|value| value.as_object().is_some_and(|object| !object.is_empty()))
 }
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
@@ -754,6 +779,9 @@ fn merge_global_projection_fields(local: &mut Value, base: &Value) -> Result<(),
     if let Some(value) = base.get("controlPlane") {
         local.insert("controlPlane".to_owned(), value.clone());
     }
+    if let Some(value) = base.get("discoveryUniverse") {
+        local.insert("discoveryUniverse".to_owned(), value.clone());
+    }
     Ok(())
 }
 
@@ -878,6 +906,22 @@ mod tests {
             projection_path(root.path(), &unknown),
             Err(ProjectionError::Unavailable)
         ));
+    }
+
+    #[test]
+    fn operator_overlay_commands_require_a_nonempty_object_payload() {
+        assert!(operator_command_supported("SET_SIM_OVERLAY"));
+        assert!(operator_command_supported("CLEAR_SIM_OVERLAY"));
+        assert!(operator_command_supported("RECORD_LESSON"));
+        assert!(operator_command_supported("RETRACT_LESSON"));
+        assert!(operator_command_supported("SUBMIT_SIM_CANDIDATE"));
+        assert!(!operator_command_supported("ARM_LIVE"));
+        assert!(overlay_payload_is_object(Some(&serde_json::json!({
+            "minimumModeledProbabilityProfit": 0.62
+        }))));
+        assert!(!overlay_payload_is_object(Some(&serde_json::json!({}))));
+        assert!(!overlay_payload_is_object(Some(&serde_json::json!([]))));
+        assert!(!overlay_payload_is_object(None));
     }
 
     #[test]

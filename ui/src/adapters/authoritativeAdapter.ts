@@ -16,6 +16,8 @@ import type {
   ResearchTradeView,
   StrikeModelComparisonView,
   StrikeModelEvidenceView,
+  V4ForecastCenterView,
+  ForecastStructureAdviceView,
   SpreadLegView,
   SpreadView,
   StrategyOpportunityView,
@@ -132,6 +134,10 @@ function isAuthoritativeView(value: unknown): value is PredictiveTradeView {
     || (view.forecastAcceptance !== undefined && !forecastAcceptance(view.forecastAcceptance, view.predictionId))
     || (view.forecastCompatibility !== undefined && !forecastCompatibilitySummary(view.forecastCompatibility, view.predictionId))
     || (view.research !== undefined && !researchReport(view.research))
+    || (view.v4ForecastCenter !== undefined && !v4ForecastCenter(view.v4ForecastCenter, view.symbol))
+    || (view.structureAdvice !== undefined && !structureAdvice(view.structureAdvice, view.predictionId))
+    || (view.runState !== undefined && !runState(view.runState))
+    || (view.discoveryUniverse !== undefined && !discoveryUniverse(view.discoveryUniverse))
     || (view.controlPlane !== undefined && !controlPlane(view.controlPlane))) return false
 
   if (view.availability.marketData === 'AVAILABLE' && view.actual.length === 0) return false
@@ -203,8 +209,7 @@ function controlPlane(value: unknown): boolean {
     'positionVersion',
   ]
   const funnelNumbers = ['forecastAccepted', 'forecastRejected', 'optionEvaluations', 'selected', 'filled', 'open', 'closed']
-  if (!record(policy.simExecution)) return false
-  const simExecution = policy.simExecution
+  if (!simExecutionShape(policy.simExecution)) return false
   return value.schemaVersion === 1
     && nonEmpty(value.runId)
     && validTimestamp(value.generatedAt)
@@ -215,16 +220,14 @@ function controlPlane(value: unknown): boolean {
     && typeof engine.newEntriesPaused === 'boolean'
     && brokerWriteCapabilities.has(String(engine.brokerWriteCapability))
     && policyKeys.every((key) => nonEmpty(policy[key]))
-    && probability(simExecution.minimumModeledProbabilityProfit)
-    && finite(simExecution.minimumReturnOnRisk)
-    && finite(simExecution.minimumLiquidityScore)
-    && Number.isInteger(simExecution.maximumFillUncertaintyBps)
-    && finite(simExecution.maximumCandidateLoss)
-    && finite(simExecution.maximumTotalDefinedRisk)
-    && Number.isInteger(simExecution.maximumOpenPositions)
-    && Number.isInteger(simExecution.maximumDailySelectedOrders)
-    && finite(simExecution.maximumDailyLoss)
-    && Number.isInteger(simExecution.symbolCooldownSeconds)
+    && (policy.compiledSimExecution === undefined || simExecutionShape(policy.compiledSimExecution))
+    && (policy.forecastTradeVersion === undefined || nonEmpty(policy.forecastTradeVersion))
+    && forecastTrade(policy.forecastTrade)
+    && forecastTrade(policy.compiledForecastTrade)
+    && overlay(policy.overlay)
+    && popCalibration(policy.popCalibration)
+    && teacher(value.teacher)
+    && compatibilityPopulation(value.compatibilityCounterfactualPopulation)
     && funnelNumbers.every((key) => Number.isInteger(funnel[key]) && Number(funnel[key]) >= 0)
     && record(funnel.rejectionReasons)
     && Object.values(funnel.rejectionReasons).every((item) => Number.isInteger(item) && Number(item) >= 0)
@@ -244,6 +247,82 @@ function controlPlane(value: unknown): boolean {
     && operator.supportedCommands.every(nonEmpty)
     && (operator.authority === 'READ_ONLY' || operator.authority === 'AUDITED_SIM_OPERATIONS')
     && nonEmptyOrNull(operator.endpoint)
+}
+
+function forecastTrade(value: unknown): boolean {
+  if (value === undefined) return true
+  if (!record(value) || !record(value.ranking)) return false
+  const ranking = value.ranking
+  return nonEmpty(value.version)
+    && finite(value.profitTargetReturnOnRisk) && Number(value.profitTargetReturnOnRisk) > 0
+    && finite(value.stopLossReturnOnRisk) && Number(value.stopLossReturnOnRisk) < 0
+    && Number.isInteger(value.holdFloorSeconds) && Number(value.holdFloorSeconds) > 0
+    && Number.isInteger(value.holdCeilingSeconds)
+    && Number(value.holdCeilingSeconds) >= Number(value.holdFloorSeconds)
+    && Number.isInteger(value.invalidationMarks) && Number(value.invalidationMarks) >= 1
+    && (value.invalidationGraceSeconds === undefined
+      || (Number.isInteger(value.invalidationGraceSeconds) && Number(value.invalidationGraceSeconds) >= 0))
+    && probability(ranking.expectedValue)
+    && probability(ranking.probabilityProfit)
+    && probability(ranking.returnOnRisk)
+    && probability(ranking.liquidity)
+}
+
+function simExecutionShape(value: unknown): boolean {
+  if (!record(value)) return false
+  return probability(value.minimumModeledProbabilityProfit)
+    && finite(value.minimumReturnOnRisk)
+    && (value.minimumExpectedPnl === undefined || finite(value.minimumExpectedPnl))
+    && finite(value.minimumLiquidityScore)
+    && Number.isInteger(value.maximumFillUncertaintyBps)
+    && finite(value.maximumCandidateLoss)
+    && finite(value.maximumTotalDefinedRisk)
+    && Number.isInteger(value.maximumOpenPositions)
+    && Number.isInteger(value.maximumDailySelectedOrders)
+    && finite(value.maximumDailyLoss)
+    && Number.isInteger(value.symbolCooldownSeconds)
+    && (value.minimumLiquidationBufferReturnOnRisk === undefined
+      || finite(value.minimumLiquidationBufferReturnOnRisk))
+}
+
+function teacher(value: unknown): boolean {
+  if (value === undefined) return true
+  if (!record(value) || !Array.isArray(value.activeLessons) || !nonEmpty(value.version)) return false
+  return value.activeLessons.every((item: unknown) => record(item)
+    && nonEmpty(item.lessonId)
+    && validTimestamp(item.issuedAt)
+    && nonEmpty(item.issuer)
+    && nonEmpty(item.reason)
+    && nonEmpty(item.kind))
+}
+
+function popCalibration(value: unknown): boolean {
+  if (value === undefined) return true
+  if (!record(value)) return false
+  return nonEmpty(value.version)
+    && nonEmpty(value.status)
+    && Number.isInteger(value.sampleSize)
+    && Number(value.sampleSize) >= 0
+}
+
+function overlay(value: unknown): boolean {
+  if (value === undefined) return true
+  if (!record(value) || typeof value.present !== 'boolean') return false
+  return (value.authority === undefined || nonEmpty(value.authority))
+    && (value.appliedAt === undefined || validTimestamp(value.appliedAt))
+    && (value.commandId === undefined || nonEmpty(value.commandId))
+    && (value.reason === undefined || nonEmpty(value.reason))
+    && (value.fields === undefined || (record(value.fields) && forecastTrade(value.fields.forecastTrade)))
+}
+
+function compatibilityPopulation(value: unknown): boolean {
+  if (value === undefined) return true
+  if (!record(value)) return false
+  const counts = ['submitted', 'filled', 'completed', 'open', 'pending']
+  return nonEmpty(value.authority)
+    && nonEmpty(value.policyVersion)
+    && nonEmpty(value.samplingPolicy)
+    && counts.every((key) => Number.isInteger(value[key]) && Number(value[key]) >= 0)
 }
 
 function forecastAcceptance(value: unknown, predictionId: string | null): boolean {
@@ -279,6 +358,53 @@ function forecastAcceptance(value: unknown, predictionId: string | null): boolea
     && (!disposition.startsWith('ACCEPTED_') || Number(value.overallScore) >= Number(value.minimumScore))
     && Array.isArray(value.reasonCodes)
     && value.reasonCodes.every(nonEmpty)
+}
+
+function structureAdvice(value: unknown, predictionId: string | null): value is ForecastStructureAdviceView {
+  if (!record(value) || !record(value.servedEvidence)) return false
+  const kinds = new Set(['LONG_CALL', 'LONG_PUT', 'BULL_CALL_DEBIT', 'BULL_PUT_CREDIT', 'BEAR_PUT_DEBIT', 'BEAR_CALL_CREDIT', 'NONE'])
+  const archetypes = new Set(['STRONG_BULLISH', 'MODERATE_BULLISH', 'NEUTRAL', 'MODERATE_BEARISH', 'STRONG_BEARISH', 'UNCERTAIN'])
+  const advice = value as unknown as ForecastStructureAdviceView
+  const closed = advice.gate === 'EXPRESSIONS_CLOSED'
+  const policyVersions = new Set(['TASTYCAST_STRUCTURE_ADVICE_V1', 'TASTYCAST_STRUCTURE_ADVICE_V2'])
+  if (advice.schemaVersion !== 1
+    || !policyVersions.has(String(advice.policyVersion))
+    || advice.authority !== 'SHADOW_STRUCTURE_ADVICE_NO_EXECUTION_AUTHORITY'
+    || !nonEmpty(advice.forecastId)
+    || (predictionId !== null && advice.forecastId !== predictionId)
+    || !Number.isInteger(advice.horizonSeconds)
+    || Number(advice.horizonSeconds) <= 0
+    || !archetypes.has(String(advice.archetype))
+    || !kinds.has(String(advice.advisedKind))
+    || (advice.alternateKind !== null && !kinds.has(String(advice.alternateKind)))
+    || (advice.gate !== 'EXPRESSIONS_OPEN' && advice.gate !== 'EXPRESSIONS_CLOSED')
+    || (closed && advice.advisedKind !== 'NONE')
+    || !Array.isArray(advice.reasonCodes)
+    || !advice.reasonCodes.every(nonEmpty)
+    || !probability(advice.servedEvidence.probabilityUp)
+    || !probability(advice.servedEvidence.directionEdge)
+    || !probabilityOrNull(advice.servedEvidence.upsideTouch)
+    || !probabilityOrNull(advice.servedEvidence.downsideTouch)
+    || !nonEmpty(advice.servedEvidence.regime)
+    || !Array.isArray(advice.v4Notes)
+    || !advice.v4Notes.every((note) => record(note) && nonEmpty(note.modelId) && nonEmpty(note.note))) {
+    return false
+  }
+  return true
+}
+
+function runState(value: unknown): boolean {
+  if (!record(value)) return false
+  const states = new Set(['RUN_UP', 'RUN_DOWN', 'NONE'])
+  const regimes = new Set(['TREND_UP', 'TREND_DOWN', 'MEAN_REVERTING', 'HIGH_VOLATILITY', 'LOW_VOLATILITY', 'EVENT_SHOCK', 'CHOP'])
+  return value.policyVersion === 'TASTY6_RUN_DETECTOR_V1'
+    && states.has(String(value.state))
+    && Array.isArray(value.reasonCodes)
+    && value.reasonCodes.every(nonEmpty)
+    && regimes.has(String(value.regime))
+    && (value.momentumExpectedReturn === null || finite(value.momentumExpectedReturn))
+    && Number.isInteger(value.horizonSeconds)
+    && Number(value.horizonSeconds) > 0
 }
 
 function tastycast(value: unknown, expectedSymbol: string): boolean {
@@ -467,6 +593,69 @@ function researchReport(value: unknown): value is ResearchReportView {
     && report.metrics.every(researchMetric)
     && report.metrics.reduce((sum, metric) => sum + metric.observations, 0) === report.observations
     && unique(report.metrics.map((metric) => metric.population))
+}
+
+function v4ForecastCenter(value: unknown, expectedSymbol: string): value is V4ForecastCenterView {
+  if (!record(value) || !record(value.skill) || !record(value.campaign)) return false
+  const center = value as unknown as V4ForecastCenterView
+  const modelIds = new Set(['A0', 'A1', 'A2', 'A3', 'A4', 'A5'])
+  const statuses = new Set(['AVAILABLE', 'UNAVAILABLE'])
+  const skillStatuses = new Set(['INSUFFICIENT', 'WARMING', 'REVIEWABLE'])
+  if (center.schemaVersion !== 1
+    || center.status !== 'RESEARCH_ONLY'
+    || center.authority !== 'RESEARCH_ONLY_NO_PROMOTION_AUTHORITY'
+    || center.pruningAuthorized !== false
+    || center.liveTradingAuthority !== 'NONE'
+    || !validTimestamp(center.generatedAt)
+    || (center.symbol !== null && center.symbol !== expectedSymbol)
+    || (center.decisionTimestamp !== null && !validTimestamp(center.decisionTimestamp))
+    || (center.parentForecastId !== null && !nonEmpty(center.parentForecastId))
+    || !Number.isInteger(center.horizonSeconds)
+    || Number(center.horizonSeconds) <= 0
+    || !Array.isArray(center.models)
+    || center.models.length !== 6
+    || !center.models.every((model) => record(model)
+      && modelIds.has(String(model.modelId))
+      && nonEmpty(model.name)
+      && statuses.has(String(model.status))
+      && nonEmpty(model.authority)
+      && probabilityOrNull(model.probabilityTouch)
+      && (model.skillStatus === null || skillStatuses.has(String(model.skillStatus)))
+      && nonnegativeOrNull(model.uniqueDays)
+      && nonnegativeOrNull(model.sampleCount)
+      && (model.meanBrier === null || (finite(model.meanBrier) && Number(model.meanBrier) >= 0))
+      && (model.brierSkillVsBestIncumbent === null || finite(model.brierSkillVsBestIncumbent))
+      && (model.bestIncumbentModelId === null || nonEmpty(model.bestIncumbentModelId)))
+    || new Set(center.models.map((model) => model.modelId)).size !== 6
+    || (center.competingRisk !== null && (!record(center.competingRisk)
+      || !probability(center.competingRisk.targetFirst)
+      || !probability(center.competingRisk.stopFirst)
+      || !probability(center.competingRisk.neither)
+      || Math.abs(Number(center.competingRisk.targetFirst)
+        + Number(center.competingRisk.stopFirst)
+        + Number(center.competingRisk.neither) - 1) > 1e-6))
+    || (center.ivForecast !== null && (!record(center.ivForecast)
+      || !finite(center.ivForecast.atmIvChange)
+      || !finite(center.ivForecast.skewChange)))
+    || (center.skill.trainingCutoffDate !== null && !/^\d{4}-\d{2}-\d{2}$/.test(center.skill.trainingCutoffDate))
+    || (center.skill.evidenceDays !== null && !nonnegativeInteger(center.skill.evidenceDays))
+    || typeof center.campaign.present !== 'boolean'
+    || (center.campaign.campaignId !== null && !nonEmpty(center.campaign.campaignId))
+    || (center.campaign.assignedLifecycle !== null && !nonEmpty(center.campaign.assignedLifecycle))
+    || (center.campaign.eValue !== null && !(finite(center.campaign.eValue) && Number(center.campaign.eValue) >= 0))
+    || (center.campaign.anytimeValidRejectNull !== null && typeof center.campaign.anytimeValidRejectNull !== 'boolean')
+    || (center.campaign.brierSkillVsBest !== null && !finite(center.campaign.brierSkillVsBest))) return false
+  return true
+}
+
+function discoveryUniverse(value: unknown): value is string[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 500) return false
+  const seen = new Set<string>()
+  return value.every((symbol) => {
+    if (typeof symbol !== 'string' || !/^[A-Z][A-Z0-9.]{0,15}$/.test(symbol) || seen.has(symbol)) return false
+    seen.add(symbol)
+    return true
+  })
 }
 
 function strikeModelEvidence(value: unknown): value is StrikeModelEvidenceView {
@@ -885,6 +1074,8 @@ function strategyOpportunity(value: unknown): value is StrategyOpportunityView {
     && unique(item.rankingLabels)
     && finite(item.rankingScore)
     && nonEmpty(item.rankingPolicyVersion)
+    && (item.forecastFit === undefined || item.forecastFit === 'MATCH' || item.forecastFit === 'ALTERNATE' || item.forecastFit === 'MISMATCH')
+    && (item.coneRelation === undefined || item.coneRelation === 'INSIDE_80' || item.coneRelation === 'ABOVE_P50' || item.coneRelation === 'BELOW_P50')
     && (item.forecastCompatibility === undefined || forecastCompatibilityEvidence(item.forecastCompatibility, item.candidateId))
     && (item.tradeQualification === undefined || tradeQualification(item.tradeQualification, item))
     && (item.shadowHierarchicalScore === undefined || shadowHierarchicalScore(item.shadowHierarchicalScore))
@@ -1153,7 +1344,7 @@ function nonnegativeOrNull(value: unknown): value is number | null {
 }
 
 function probability(value: unknown): value is number {
-  return finite(value) && value >= 0 && value <= 1
+  return finite(value) && value >= -1e-12 && value <= 1 + 1e-9
 }
 
 function probabilityOrNull(value: unknown): value is number | null {

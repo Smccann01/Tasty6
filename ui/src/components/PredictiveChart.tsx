@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
 import type { ContractView, OptionReferenceView, PnlForecastPoint, PositionView, PredictiveTradeView } from '../domain/view'
 import { isScenarioEvaluatedAuthority, optionReferencePairs } from '../domain/contractPairs'
-import { areaPath, linePath, linearScale } from '../chart/geometry'
+import { areaPath, downsampleSeries, linePath, linearScale } from '../chart/geometry'
 import { PositionMaturity } from './PositionMaturity'
 
 interface PredictiveChartProps {
@@ -23,6 +23,11 @@ const historyWindows = [1, 2, 5, 10] as const
 const priceZoomLevels = [0.25, 0.5, 1, 1.5] as const
 const priceZoomLabels = ['Tight', 'Near', 'Fit', 'Wide'] as const
 
+const chartViewPrefs = {
+  historyWindowIndex: 1,
+  priceZoomIndex: 2,
+}
+
 export function PredictiveChart({
   view,
   callContract: comparisonCall,
@@ -33,12 +38,11 @@ export function PredictiveChart({
   onPause,
   onResume,
 }: PredictiveChartProps) {
-  const [historyWindowIndex, setHistoryWindowIndex] = useState(1)
-  const [priceZoomIndex, setPriceZoomIndex] = useState(1)
-  const [priceViewport, setPriceViewport] = useState<{ center: number; range: number } | null>(() => ({
-    center: view.underlyingPrice,
-    range: lockedPriceRange(view.underlyingPrice, 1),
-  }))
+  const [historyWindowIndex, setHistoryWindowIndex] = useState(chartViewPrefs.historyWindowIndex)
+  const [priceZoomIndex, setPriceZoomIndex] = useState(chartViewPrefs.priceZoomIndex)
+  const [priceViewport, setPriceViewport] = useState<{ center: number; range: number } | null>(
+    chartViewPrefs.priceZoomIndex < 2 ? { center: view.underlyingPrice, range: lockedPriceRange(view.underlyingPrice, chartViewPrefs.priceZoomIndex) } : null,
+  )
   const [isPanningPrice, setIsPanningPrice] = useState(false)
   const priceDrag = useRef<{ pointerId: number; startY: number; center: number } | null>(null)
   const historyWindowMinutes = historyWindows[historyWindowIndex] ?? 2
@@ -72,7 +76,10 @@ export function PredictiveChart({
   // Show the selected amount of real history. During startup, zoom to the history
   // that actually exists instead of reserving a blank region.
   const historyStart = Math.max(-historyWindowMinutes, Math.min(-0.5, earliestActualMinute))
-  const visibleActual = view.actual.filter((point) => point.minute >= historyStart)
+  const visibleActual = downsampleSeries(
+    view.actual.filter((point) => point.minute >= historyStart),
+    320,
+  )
   const fitValues = [
     view.underlyingPrice,
     ...visibleActual.map((point) => point.price),
@@ -167,8 +174,13 @@ export function PredictiveChart({
     return index === 1 ? Math.max(range, defaultEssentialRange) : range
   }
 
+  const rememberPrefs = (history: number, zoom: number) => {
+    chartViewPrefs.historyWindowIndex = history
+    chartViewPrefs.priceZoomIndex = zoom
+  }
   const changePriceZoom = (nextIndex: number) => {
     const bounded = Math.max(0, Math.min(priceZoomLevels.length - 1, nextIndex))
+    rememberPrefs(historyWindowIndex, bounded)
     setPriceZoomIndex(bounded)
     if (bounded >= 2) {
       setPriceViewport(null)
@@ -260,20 +272,44 @@ export function PredictiveChart({
                 type="button"
                 aria-label="Zoom out chart history"
                 disabled={historyWindowIndex === historyWindows.length - 1}
-                onClick={() => setHistoryWindowIndex((current) => Math.min(historyWindows.length - 1, current + 1))}
+                onClick={() => setHistoryWindowIndex((current) => {
+                  const next = Math.min(historyWindows.length - 1, current + 1)
+                  rememberPrefs(next, priceZoomIndex)
+                  return next
+                })}
               >−</button>
               <span>Past {historyWindowMinutes}m</span>
               <button
                 type="button"
                 aria-label="Zoom in chart history"
                 disabled={historyWindowIndex === 0}
-                onClick={() => setHistoryWindowIndex((current) => Math.max(0, current - 1))}
+                onClick={() => setHistoryWindowIndex((current) => {
+                  const next = Math.max(0, current - 1)
+                  rememberPrefs(next, priceZoomIndex)
+                  return next
+                })}
               >+</button>
             </div>
           </div>
         </div>
       </div>
       {position && <PositionMaturity view={view} position={position} />}
+      {hasPrediction && hasReferencePair && !hasOptionPaths && !position && (
+        <p className="chart-status" role="status">
+          {regularOptionSessionClosed ? 'OPTION MARKET CLOSED' : 'OPTION P&L FANS AWAITING AUTHORITY'}
+          <small>
+            {regularOptionSessionClosed
+              ? 'Dual call + put fans resume with fresh regular-session quotes and Greeks'
+              : 'Reference-only pair · awaiting one shared fresh ScenarioSet'}
+          </small>
+        </p>
+      )}
+      {hasPrediction && !hasOptionPaths && capturedStrikeCount === 0 && !position && (
+        <p className="chart-status" role="status">
+          OPTION STRIKES NOT RECORDED
+          <small>This snapshot contains an underlying forecast only</small>
+        </p>
+      )}
       <svg
         className={`predictive-chart ${priceZoomIndex < 2 ? 'price-pan-enabled' : ''} ${isPanningPrice ? 'price-panning' : ''}`}
         viewBox={`0 0 ${width} ${height}`}
@@ -347,11 +383,11 @@ export function PredictiveChart({
         {position && position.returnOnRisk !== null && <circle className="position-current-dot" cx={nowX} cy={pnlY(position.returnOnRisk)} r="6" />}
 
         <line className="now-line" x1={nowX} x2={nowX} y1={margin.top} y2={height - margin.bottom} />
-        {callReference && <g className="reference-strike call">
+        {callReference && !callContract && <g className="reference-strike call">
           <line x1={nowX} x2={width - margin.right} y1={priceY(callReference.strike)} y2={priceY(callReference.strike)} />
           <text x={width - margin.right - 4} y={priceY(callReference.strike) - 7} textAnchor="end">CALL K {callReference.strike.toFixed(2)}{strikeTouchLabel(callReference.strike)}</text>
         </g>}
-        {putReference && <g className="reference-strike put">
+        {putReference && !putContract && <g className="reference-strike put">
           <line x1={nowX} x2={width - margin.right} y1={priceY(putReference.strike)} y2={priceY(putReference.strike)} />
           <text x={width - margin.right - 4} y={priceY(putReference.strike) + 14} textAnchor="end">PUT K {putReference.strike.toFixed(2)}{strikeTouchLabel(putReference.strike)}</text>
         </g>}
@@ -365,14 +401,14 @@ export function PredictiveChart({
             <text x={positionEntryX + 6} y={priceY(leg.strike) - 6}>{leg.action} {leg.strike.toFixed(1)}{leg.side === 'CALL' ? 'C' : 'P'}</text>
           </g>
         ))}
-        <circle className="now-dot" cx={nowX} cy={priceY(view.underlyingPrice)} r="6" />
-        <text className="now-label" x={nowX + 12} y={priceY(view.underlyingPrice) + 4}>NOW ${view.underlyingPrice.toFixed(2)}</text>
+        <circle className="now-dot" cx={nowX} cy={priceY(view.underlyingPrice)} r="5" />
+        <text className="now-label" x={nowX + 10} y={priceY(view.underlyingPrice) - 10}>${view.underlyingPrice.toFixed(2)}</text>
         {callContract && <text className="contract-label call" x={width - margin.right - 4} y={priceY(callContract.strike) - 7} textAnchor="end">CALL K {callContract.strike.toFixed(2)}{strikeTouchLabel(callContract.strike)}</text>}
         {callContract && <text className="contract-label call muted" x={width - margin.right - 4} y={callBreakevenY - 7} textAnchor="end">CALL BE {callContract.breakeven.toFixed(2)}</text>}
         {putContract && <text className="contract-label put" x={width - margin.right - 4} y={priceY(putContract.strike) + 14} textAnchor="end">PUT K {putContract.strike.toFixed(2)}{strikeTouchLabel(putContract.strike)}</text>}
         {putContract && <text className="contract-label put muted" x={width - margin.right - 4} y={putBreakevenY + 14} textAnchor="end">PUT BE {putContract.breakeven.toFixed(2)}</text>}
-        {hasOptionPaths && callPnl && <text className="path-label call" x={callPnl.p50.at(-1)?.x ?? nowX} y={(callPnl.p50.at(-1)?.y ?? 0) - 9} textAnchor="end">CALL PROFITABILITY PATH</text>}
-        {hasOptionPaths && putPnl && <text className="path-label put" x={putPnl.p50.at(-1)?.x ?? nowX} y={(putPnl.p50.at(-1)?.y ?? 0) + 16} textAnchor="end">PUT PROFITABILITY PATH</text>}
+        {hasOptionPaths && callPnl && <text className="path-label call" x={width - margin.right - 8} y={separatedPnlLabelY(callPnl.p50.at(-1)?.y, putPnl?.p50.at(-1)?.y, 'call')} textAnchor="end">CALL P&amp;L</text>}
+        {hasOptionPaths && putPnl && <text className="path-label put" x={width - margin.right - 8} y={separatedPnlLabelY(callPnl?.p50.at(-1)?.y, putPnl.p50.at(-1)?.y, 'put')} textAnchor="end">PUT P&amp;L</text>}
         {position && targetReturn !== null && <text className="position-threshold-label target" x={width - margin.right - 4} y={pnlY(targetReturn) - 5} textAnchor="end">TARGET {formatPnl(targetReturn)}</text>}
         {position && stopReturn !== null && <text className="position-threshold-label stop" x={width - margin.right - 4} y={pnlY(stopReturn) + 13} textAnchor="end">STOP {formatPnl(stopReturn)}</text>}
         {position && position.returnOnRisk !== null && <text className="position-current-label" x={nowX + 10} y={pnlY(position.returnOnRisk) - 9}>OPEN TRADE {formatPnl(position.returnOnRisk)}</text>}
@@ -388,30 +424,11 @@ export function PredictiveChart({
             <text className="detail" x={(nowX + width - margin.right) / 2} y={height / 2 + 18} textAnchor="middle">Awaiting Build 4</text>
           </g>
         )}
-        {hasPrediction && !hasOptionPaths && capturedStrikeCount === 0 && !position && (
-          <g className="strike-unavailable">
-            <rect x={nowX + 24} y={margin.top + 20} width={width - margin.right - nowX - 48} height="54" rx="7" />
-            <text x={(nowX + width - margin.right) / 2} y={margin.top + 43} textAnchor="middle">OPTION STRIKES NOT RECORDED</text>
-            <text className="detail" x={(nowX + width - margin.right) / 2} y={margin.top + 62} textAnchor="middle">This snapshot contains an underlying forecast only</text>
-          </g>
-        )}
-        {hasPrediction && hasReferencePair && !hasOptionPaths && !position && (
-          <g className="option-evidence-unavailable">
-            <rect x={nowX + 24} y={margin.top + 20} width={width - margin.right - nowX - 48} height="54" rx="7" />
-            <text x={(nowX + width - margin.right) / 2} y={margin.top + 43} textAnchor="middle">
-              {regularOptionSessionClosed ? 'OPTION MARKET CLOSED' : 'OPTION P&L FANS AWAITING AUTHORITY'}
-            </text>
-            <text className="detail" x={(nowX + width - margin.right) / 2} y={margin.top + 62} textAnchor="middle">
-              {regularOptionSessionClosed
-                ? 'Dual call + put fans resume with fresh regular-session quotes and Greeks'
-                : 'Reference-only pair · awaiting one shared fresh ScenarioSet'}
-            </text>
-          </g>
-        )}
+
         {view.provenance.dataState === 'STALE' && (
-          <g className="stale-overlay">
-            <rect x={margin.left} y={margin.top} width={width - margin.left - margin.right} height={height - margin.top - margin.bottom} />
-            <text x={width / 2} y={height / 2} textAnchor="middle">DATA STALE — VISUALIZATION PAUSED</text>
+          <g className="stale-banner">
+            <rect x={margin.left} y={margin.top} width={width - margin.left - margin.right} height="26" />
+            <text x={width / 2} y={margin.top + 18} textAnchor="middle">DATA STALE — VISUALIZATION PAUSED</text>
           </g>
         )}
       </svg>
@@ -444,6 +461,13 @@ function groupReferenceStrikes(references: OptionReferenceView[]) {
   return [...grouped.entries()]
     .map(([strike, sides]) => ({ strike, sides: [...sides].sort() }))
     .sort((left, right) => left.strike - right.strike)
+}
+
+function separatedPnlLabelY(callY: number | undefined, putY: number | undefined, side: 'call' | 'put'): number {
+  const call = callY ?? 80
+  const put = putY ?? 120
+  if (Math.abs(call - put) >= 18) return side === 'call' ? call - 8 : put + 14
+  return side === 'call' ? Math.min(call, put) - 10 : Math.max(call, put) + 16
 }
 
 function mapPnl(points: PnlForecastPoint[], x: (value: number) => number, y: (value: number) => number) {

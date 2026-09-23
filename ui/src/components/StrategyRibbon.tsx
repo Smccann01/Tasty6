@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { ForecastAcceptanceView, ForecastCompatibilitySummaryView, StrategyOpportunityView } from '../domain/view'
+import type { ForecastAcceptanceView, ForecastCompatibilitySummaryView, ForecastStructureAdviceView, StrategyOpportunityView } from '../domain/view'
 
 const families: Array<[StrategyOpportunityView['kind'], string]> = [
   ['LONG_CALL', 'Long call'],
@@ -28,12 +28,14 @@ export function StrategyRibbon({
   selectedStrategyKey,
   forecastAcceptance,
   forecastCompatibility,
+  structureAdvice,
   onSelect,
 }: {
   opportunities: StrategyOpportunityView[]
   selectedStrategyKey: string | null
   forecastAcceptance?: ForecastAcceptanceView
   forecastCompatibility?: ForecastCompatibilitySummaryView
+  structureAdvice?: ForecastStructureAdviceView
   onSelect: (opportunity: StrategyOpportunityView) => void
 }) {
   const [lens, setLens] = useState<StrategyLens>('BALANCED')
@@ -61,15 +63,20 @@ export function StrategyRibbon({
             <span>{opportunities.length > 0 ? `${opportunities.length} evaluated` : 'Awaiting option authority'}</span>
             <small>{scenarioSet ? `Scenario ${shortId(scenarioSet)}` : 'No profitability values inferred in browser'}</small>
             {forecastCompatibility && <small className="compatibility-summary">{forecastCompatibility.gateMode} FIT · {forecastCompatibility.shadowRejections} remote / {forecastCompatibility.observations} observed</small>}
+            {structureAdvice && <small>Advised {structureAdvice.advisedKind.replaceAll('_', ' ')}</small>}
           </div>
         </div>
       </header>
       {opportunities.length === 0 ? (
         <div className="strategy-empty">
-          <strong>{forecastAcceptance?.disposition === 'ABSTAIN' ? 'Forecast abstained · expression search disabled' : 'No authoritative forecast expression yet'}</strong>
-          <span>{forecastAcceptance?.disposition === 'ABSTAIN'
-            ? 'The forecast gate did not meet its causal quality threshold. No new strategy candidate was published.'
-            : 'An accepted forecast plus fresh quotes, Greeks, and a frozen ScenarioSet are required before trade probabilities appear.'}</span>
+          <strong>{forecastAcceptance?.disposition === 'ABSTAIN' || structureAdvice?.advisedKind === 'NONE'
+            ? 'Forecast abstained · expression search disabled'
+            : 'No authoritative forecast expression yet'}</strong>
+          <span>{structureAdvice?.advisedKind === 'NONE'
+            ? `Forecast said none · ${(structureAdvice.reasonCodes[0] ?? 'expressions closed').replaceAll('_', ' ')}`
+            : forecastAcceptance?.disposition === 'ABSTAIN'
+              ? 'The forecast gate did not meet its causal quality threshold. No new strategy candidate was published.'
+              : 'An accepted forecast plus fresh quotes, Greeks, and a frozen ScenarioSet are required before trade probabilities appear.'}</span>
         </div>
       ) : (
         <div className="strategy-matrix-wrap">
@@ -87,7 +94,7 @@ export function StrategyRibbon({
                     >
                       <span className="sr-only">Best {label} · {lensLabel(lens)}</span>
                       <span className={`strategy-direction ${opportunity.kind.includes('PUT') ? 'put' : 'call'}`}>{kindLabels[opportunity.kind]}</span>
-                      <small>Best by {lensLabel(lens)}</small>
+                      <small>{opportunity.forecastFit === 'MATCH' || structureAdvice?.advisedKind === opportunity.kind ? 'Best for this forecast' : `Best by ${lensLabel(lens)}`}</small>
                     </button>
                   </td>
                   <td><strong>{legLabel(opportunity)}</strong><small>{opportunity.expiration}</small></td>

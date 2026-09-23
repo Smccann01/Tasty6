@@ -24,8 +24,8 @@ test('default application opens the first modeled mover without inventing option
   expect(moverCount).toBeLessThanOrEqual(20)
   await expect(page.getByText('Top 10 Gainers')).toBeVisible()
   await expect(page.getByText('Top 10 Decliners')).toBeVisible()
-  await expect(page.getByText('CALL PROFITABILITY PATH')).toBeVisible()
-  await expect(page.getByText('PUT PROFITABILITY PATH')).toBeVisible()
+  await expect(page.getByText('CALL P&L')).toBeVisible()
+  await expect(page.getByText('PUT P&L')).toBeVisible()
   await page.getByRole('tab', { name: /Positions/ }).click()
   await expect(page.getByRole('heading', { name: 'Open Positions' })).toBeVisible()
   await expect(page.locator('.position-source-tabs').getByRole('button', { name: /SIM \d+/ })).toBeVisible()
@@ -42,9 +42,38 @@ test('default application opens the first modeled mover without inventing option
   await page.screenshot({ path: testInfo.outputPath(`tasty6-authoritative-${testInfo.project.name}.png`), fullPage: true })
 })
 
+test('header cockpit opens session instruments without broker write', async ({ page }) => {
+  await page.goto('/')
+  await expect(page.getByRole('button', { name: 'Cockpit' })).toBeVisible()
+  await page.getByRole('button', { name: 'Cockpit' }).click()
+  await expect(page.getByRole('heading', { name: 'Cockpit' })).toBeVisible()
+  await expect(page.getByText('Broker write', { exact: true })).toBeVisible()
+  await expect(page.getByText('180–900s')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Apply SIM overlay' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Apply SIM overlay' })).toBeDisabled()
+  await expect(page.getByLabel('Forecast-trade overlay')).toBeVisible()
+  await expect(page.getByLabel('Forecast-trade overlay').getByText('Hold floor')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'LIVE LOCKED' })).toBeDisabled()
+  await page.getByRole('button', { name: 'Back to market' }).click()
+  await expect(page.getByRole('img', {
+    name: /market history with unvalidated underlying forecast|underlying forecast with separate call and put profitability distributions|market forecast with selected open trade performance/i,
+  })).toBeVisible()
+})
+
 test('legacy same-origin replay URL remains compatible', async ({ page }) => {
   await page.goto('/?replay=/replay-view.json')
   await expect(page.locator('.authority-banner')).toContainText(/REPLAY|HYBRID|LIVE|STALE/)
+})
+
+test('searches a universe ticker and opens its forecast without inventing one', async ({ page }) => {
+  await page.goto('/')
+  const search = page.getByRole('form', { name: 'Search tickers and request a forecast' })
+  await expect(search).toBeVisible()
+  await expect(page.locator('.market-hero h1')).toHaveText('SPY')
+  await search.getByRole('textbox', { name: 'Ticker' }).fill('AMD')
+  await search.getByRole('button', { name: 'Forecast', exact: true }).click()
+  await expect(page.locator('.market-hero h1')).toHaveText('AMD')
+  await expect(page.getByText(/Recorded forecast for AMD|TASTYCAST_(ADAPTIVE_CONFORMAL_V2|CAUSAL_ENSEMBLE_V1)/).first()).toBeVisible()
 })
 
 test('every published daily mover has a real same-origin detail projection', async ({ page, request }) => {
@@ -104,8 +133,8 @@ test('authoritative option projection renders one market forecast and both profi
   await expect(page.getByText('CONNECTED', { exact: true })).toBeVisible()
   await expect(page.getByText('12 ms', { exact: true })).toBeVisible()
   await expect(page.getByText('One neutral underlying forecast')).toBeVisible()
-  await expect(page.getByText('CALL PROFITABILITY PATH')).toBeVisible()
-  await expect(page.getByText('PUT PROFITABILITY PATH')).toBeVisible()
+  await expect(page.getByText('CALL P&L')).toBeVisible()
+  await expect(page.getByText('PUT P&L')).toBeVisible()
   await expect(page.getByText('independent alternatives · not a combined order')).toBeVisible()
   await page.getByRole('tab', { name: /Pairs/ }).click()
   await expect(page.getByText('Pair Intelligence')).toBeVisible()

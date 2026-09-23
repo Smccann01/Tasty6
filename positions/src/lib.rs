@@ -94,6 +94,12 @@ pub struct PositionMark {
     pub health: MarkHealth,
     pub signal_valid: Option<bool>,
     pub portfolio_risk_exit: bool,
+    #[serde(default = "default_confirm_stop")]
+    pub confirm_stop: bool,
+}
+
+const fn default_confirm_stop() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -331,9 +337,10 @@ fn evaluate(
     }
     let trigger = if mark.portfolio_risk_exit {
         Some((ExitTrigger::PortfolioRisk, "PORTFOLIO_RISK_EXIT"))
-    } else if policy
-        .stop_loss_return_on_risk
-        .is_some_and(|threshold| return_on_risk <= threshold)
+    } else if mark.confirm_stop
+        && policy
+            .stop_loss_return_on_risk
+            .is_some_and(|threshold| return_on_risk <= threshold)
     {
         Some((ExitTrigger::StopLoss, "STOP_LOSS_REACHED"))
     } else if mark.signal_valid == Some(false) || invalidated(policy, mark) {
@@ -579,6 +586,7 @@ mod tests {
             health: MarkHealth::Healthy,
             signal_valid: Some(true),
             portfolio_risk_exit: false,
+            confirm_stop: true,
         }
     }
 
@@ -598,6 +606,19 @@ mod tests {
         assert_eq!(update.position.status, PositionStatus::Closed);
         assert_eq!(update.decision.after_cost_pnl_micros, 80_000_000);
         assert_eq!(update.policy, Some(policy()));
+    }
+
+    #[test]
+    fn unconfirmed_stop_does_not_exit() {
+        let mut manager = PositionManager::default();
+        let position = position(PositionSource::Simulation);
+        let id = position.position_id.clone();
+        manager.open(position, policy()).unwrap();
+        let mut first = mark(&id, 190_000_000);
+        first.confirm_stop = false;
+        let update = manager.apply_mark(first).unwrap();
+        assert_eq!(update.decision.action, ManagerAction::Hold);
+        assert_eq!(update.position.status, PositionStatus::Open);
     }
 
     #[test]

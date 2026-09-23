@@ -66,12 +66,12 @@ if [[ ! -f "${database}" ]]; then
   pass 'learning database is explicitly warming'
 else
   learning_schema="$(sqlite3 "${database}" "SELECT value FROM metadata WHERE key='schema_version';" 2>/dev/null)"
-  if [[ "${learning_schema}" == '7' ]]; then
-    pass 'learning schema is version 7'
-  elif [[ "${learning_schema}" =~ ^[1-6]$ ]]; then
-    pass "learning schema version ${learning_schema} is supported and will atomically migrate to version 7 at compilation"
+  if [[ "${learning_schema}" == '9' ]]; then
+    pass 'learning schema is version 9'
+  elif [[ "${learning_schema}" =~ ^[1-8]$ ]]; then
+    pass "learning schema version ${learning_schema} is supported and will atomically migrate to version 9 at compilation"
   else
-    fail 'learning database schema is not version 7 or a supported migration source'
+    fail 'learning database schema is not version 9 or a supported migration source'
   fi
 fi
 
@@ -112,6 +112,34 @@ if [[ ! -e "${learning_root}/forecast-compatibility-activation.json" ]]; then
   pass 'compatibility policy is SHADOW (no activation artifact)'
 else
   fail 'compatibility activation exists during the SHADOW campaign'
+fi
+
+matrix="${learning_root}/skill-matrix-v4.json"
+if [[ ! -f "${matrix}" ]]; then
+  pass 'V4 skill matrix is explicitly warming'
+elif jq -e --arg today "$(date +%F)" '
+  .schemaVersion == 1 and .status == "RESEARCH_ONLY"
+  and .authority == "RESEARCH_ONLY_NO_PROMOTION_AUTHORITY"
+  and .trainingCutoffDate < $today
+' "${matrix}" >/dev/null 2>&1; then
+  pass 'V4 skill matrix is prior-day-only research evidence'
+else
+  fail 'V4 skill matrix violates research-only authority or chronology'
+fi
+
+campaign_state="${learning_root}/campaign-state-v4.json"
+if [[ ! -f "${campaign_state}" ]]; then
+  pass 'V4 campaign state is explicitly absent'
+elif jq -e '
+  .schemaVersion == 1 and .status == "EVIDENCE_ONLY"
+  and .authority == "NO_PROMOTION_AUTHORITY"
+  and .liveTradingAuthority == "NONE"
+  and .assignedLifecycle != "SOFT_AUTHORITY"
+  and .assignedLifecycle != "HARD_AUTHORITY"
+' "${campaign_state}" >/dev/null 2>&1; then
+  pass 'V4 campaign state is research-only and cannot self-promote'
+else
+  fail 'V4 campaign state claims promotion or live authority'
 fi
 
 if [[ -n "${operating_pins}" && -n "${research_pins}" \

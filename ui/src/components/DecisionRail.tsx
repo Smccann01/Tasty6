@@ -1,4 +1,4 @@
-import type { ContractPairView, PositionView, PredictiveTradeView, StrategyOpportunityView } from '../domain/view'
+import type { ContractPairView, ForecastStructureAdviceView, PositionView, PredictiveTradeView, StrategyOpportunityView } from '../domain/view'
 import { DailyPnlLauncher } from './DailyPnlDialog'
 
 const money = (value: number | null) => value === null ? '—' : `${value < 0 ? '−' : value > 0 ? '+' : ''}$${Math.abs(value).toFixed(2)}`
@@ -18,6 +18,7 @@ export function DecisionRail({
   return (
     <aside className="decision-rail" aria-label="Decision inspector">
       <ForecastDecision view={view} />
+      {view.structureAdvice && <StructureAdviceCard advice={view.structureAdvice} />}
       {position
         ? <PositionDecision position={position} />
         : opportunity
@@ -137,7 +138,46 @@ function PairDecision({ pair, horizon }: { pair: ContractPairView; horizon: numb
   )
 }
 
+function StructureAdviceCard({ advice }: { advice: ForecastStructureAdviceView }) {
+  const family = advice.advisedKind.replaceAll('_', ' ')
+  return (
+    <section className="decision-card structure-advice" aria-label="Forecast structure advice">
+      <header>
+        <span>Structure</span>
+        <b>{advice.gate === 'EXPRESSIONS_OPEN' ? 'V1 ACCEPTED' : 'V1 CLOSED'}</b>
+      </header>
+      <h3>{family}</h3>
+      <p>{advice.archetype.replaceAll('_', ' ')} · {advice.authority.replaceAll('_', ' ')}</p>
+      <dl>
+        <Row label="P↑ / edge" value={`${percent(advice.servedEvidence.probabilityUp)} / ${percent(advice.servedEvidence.directionEdge)}`} />
+        <Row label="Touch up / down" value={`${percent(advice.servedEvidence.upsideTouch)} / ${percent(advice.servedEvidence.downsideTouch)}`} />
+        <Row label="Alternate" value={advice.alternateKind ? advice.alternateKind.replaceAll('_', ' ') : '—'} />
+        <Row label="Selector" value={advice.advisedKind === 'NONE' ? 'No SIM family' : 'Cycle MATCH then EV/POP/RoR'} />
+      </dl>
+      {advice.reasonCodes.length > 0 && (
+        <div className="reason-list">{advice.reasonCodes.slice(0, 6).map((reason) => <span key={reason}>{reason.replaceAll('_', ' ')}</span>)}</div>
+      )}
+      {advice.v4Notes.length > 0 && (
+        <div className="structure-v4-notes">
+          <small>RESEARCH ONLY</small>
+          {advice.v4Notes.map((note) => <p key={`${note.modelId}:${note.note}`}>{note.modelId} · {note.note}</p>)}
+        </div>
+      )}
+    </section>
+  )
+}
+
 function UnavailableDecision({ view }: { view: PredictiveTradeView }) {
+  const advice = view.structureAdvice
+  if (advice?.advisedKind === 'NONE') {
+    return (
+      <section className="decision-card unavailable-decision">
+        <header><span>Trade expression</span></header>
+        <strong>Forecast said none</strong>
+        <p>{advice.reasonCodes[0]?.replaceAll('_', ' ') ?? view.availability.options}</p>
+      </section>
+    )
+  }
   return <section className="decision-card unavailable-decision"><header><span>Trade expression</span></header><strong>Awaiting option authority</strong><p>{view.availability.options}</p></section>
 }
 

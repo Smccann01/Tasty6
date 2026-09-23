@@ -2,6 +2,63 @@
 
 Acceptance gates are recorded here. A later failure or contract change reopens affected gates.
 
+## 2026-09-20 TastyCast V4 Research Forecast Center
+
+- The session engine can attach a research-only `v4ForecastCenter` projection from the current
+  TastyCast forecast plus optional `skill-matrix-v4.json` and `campaign-state-v4.json`.
+- The Research tab renders frozen controls A0–A5, competing-risk partition, IV change, skill-cell
+  status, and campaign e-value. Authority is `RESEARCH_ONLY_NO_PROMOTION_AUTHORITY`.
+  `pruningAuthorized` is false and live trading is `NONE`. The operator TastyCast panel is unchanged.
+- The authoritative adapter rejects a Forecast Center that claims pruning or live authority.
+
+## 2026-09-20 TastyCast V4 model-forecast ingest and A4/A5 scoring
+
+- Learning schema 9 stores `model_forecast_examples` from `tastycast/model-forecasts.t6j`.
+  The journal is optional so sessions that predate V4.0 still compile.
+- The V4 skill matrix now scores A4 `P(target first)` on paired 1.0σ barriers and A5 ATM-IV
+  direction against matured IV outcomes. Extra AVAILABLE model families with a barrier surface
+  join the same touch labels. A0–A3 remain sourced from `barrier_examples`.
+- Preflight accepts schema 8 or 9.
+
+## 2026-09-20 TastyCast V4.2 campaign and sequential promotion
+
+- Added a V4 campaign-manifest contract. Live campaigns must include frozen controls A0–A5.
+  Identity is the SHA-256 of canonical JSON. The example
+  `config/campaign-manifest-v4.example.json` is `EXAMPLE_NOT_STARTED` and cannot start a campaign.
+- Anytime-valid evaluation uses a betting e-process and stitched Hoeffding sequence on day-level
+  Brier deltas versus the **best other incumbent**. Assigned compiler lifecycle is capped at
+  `REVIEWABLE`. `SOFT_AUTHORITY` / `HARD_AUTHORITY` cannot be self-assigned. Live trading remains
+  `NONE`.
+- Optional `--v4-campaign-manifest` writes `campaign-state-v4.json` with
+  `NO_PROMOTION_AUTHORITY`. The compiler will not write `forecast-compatibility-activation.json`
+  and refuses to evaluate while that activation file exists.
+- V3.1 `TASTYCAST_V3_1_CAMPAIGN_001` is unchanged.
+
+## 2026-09-20 TastyCast V4.1 skill matrix
+
+- Learning schema 8 adds `skill_matrix_v4` and `residual_correlation_v4`. Schema 1–7 databases
+  migrate atomically. V3.1 `strike-model-evidence.json` and `barrier_skill` are unchanged.
+- The compiler rebuilds a hierarchical skill matrix for A0–A3 first-passage probabilities and a
+  pairwise residual-correlation matrix. Published artifacts are
+  `skill-matrix-v4.json` and `residual-correlation-v4.json` with
+  `RESEARCH_ONLY_NO_PROMOTION_AUTHORITY`.
+- The sidecar may load a prior-day matrix into status only. It cannot route, prune, or change SIM.
+- Preflight accepts schema 7 or 8 and refuses a skill matrix that is not research-only.
+
+## 2026-09-20 TastyCast V4.0 contract freeze
+
+- Adopted the frozen V4 Master Program and ADR-0017. TastyCast is a multi-model forecasting
+  system; `HARD_AUTHORITY` is forecasting/pruning only and never live trading.
+- Frozen V3 controls A0–A5 (`TASTYCAST_BARRIER_ANALYTICAL_V1` through
+  `TASTYCAST_JOINT_PRICE_IV_STUMP_V1`) as named research identities. Silent replacement is
+  forbidden. The V3.1 campaign remains identity-pinned.
+- Added lineage-complete `ModelForecast` / `ServedForecast` contracts in `tastycast/src/v4.rs`.
+  The sidecar dual-writes `tastycast/model-forecasts.t6j` beside unchanged `TASTYCAST_FORECAST`
+  events. `latest/{SYMBOL}.json`, compatibility, SIM selection, and the operator TastyCast panel
+  are unchanged.
+- TypeScript research types live in `ui/src/domain/tastycastV4.ts` and are not required by the
+  authoritative adapter.
+
 ## 2026-09-18 TastyCast V3.1.1 evidence hardening
 
 - Compatibility-rejected spreads now enter an isolated, bounded counterfactual simulator. It uses

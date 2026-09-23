@@ -14,6 +14,15 @@ export function PositionMonitor({
 }) {
   const [source, setSource] = useState<PositionSource>('SIM')
   const [visibleRows, setVisibleRows] = useState(100)
+  const [closingId, setClosingId] = useState<string | null>(null)
+  const [reason, setReason] = useState('')
+  const [sending, setSending] = useState(false)
+  const [commandState, setCommandState] = useState('')
+  const control = view.controlPlane
+  const canClose = source === 'SIM'
+    && control?.operator.authority === 'AUDITED_SIM_OPERATIONS'
+    && control.operator.endpoint !== null
+    && control.operator.supportedCommands.includes('FORCE_CLOSE_POSITION')
   const sourcePositions = useMemo(
     () => view.positions.filter((position) => position.source === source),
     [source, view.positions],
@@ -26,10 +35,40 @@ export function PositionMonitor({
         || left.positionId.localeCompare(right.positionId)),
     [sourcePositions],
   )
+  const closing = positions.find((position) => position.positionId === closingId)
   const closedCount = sourcePositions.length - positions.length
   const visiblePositions = positions.slice(0, visibleRows)
   const liveLocked = view.liveControl.brokerWriteCapability === 'NONE'
     || view.liveControl.gatewayState !== 'READY'
+
+  const closePosition = async () => {
+    if (!control?.operator.endpoint || !closing || reason.trim().length < 4 || sending || !canClose) return
+    if (!window.confirm(`Close ${closing.symbol} at the latest healthy authoritative liquidation mark?`)) return
+    setSending(true)
+    setCommandState('Queuing audited close…')
+    try {
+      const response = await fetch(control.operator.endpoint, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          runId: control.runId,
+          command: 'FORCE_CLOSE_POSITION',
+          targetId: closing.positionId,
+          reason: reason.trim(),
+          payload: null,
+        }),
+      })
+      const body = await response.text()
+      if (!response.ok) throw new Error(body || `HTTP ${response.status}`)
+      setCommandState('Close queued. The engine will publish the audited result shortly.')
+      setReason('')
+      setClosingId(null)
+    } catch (error) {
+      setCommandState(error instanceof Error ? error.message : 'Command failed')
+    } finally {
+      setSending(false)
+    }
+  }
 
   return (
     <section className="position-monitor panel" aria-label="Open positions monitor">
@@ -77,6 +116,7 @@ export function PositionMonitor({
                 <th>Exit policy</th>
                 <th>Manager</th>
                 <th>Health</th>
+                {source === 'SIM' && <th>Close</th>}
               </tr>
             </thead>
             <tbody>
@@ -86,6 +126,12 @@ export function PositionMonitor({
                   position={position}
                   selected={position.positionId === selectedPositionId}
                   onSelect={onPositionSelect}
+                  canClose={canClose}
+                  closing={position.positionId === closingId}
+                  onClose={() => {
+                    setClosingId(position.positionId)
+                    setCommandState('')
+                  }}
                 />
               ))}
             </tbody>
@@ -95,6 +141,42 @@ export function PositionMonitor({
               Show 100 more
             </button>
           )}
+        </div>
+      )}
+
+      {source === 'SIM' && closing && (
+        <div className="position-close-bar" role="region" aria-label="Close SIM position">
+          <div>
+            <strong>Close {closing.symbol}</strong>
+            <span>
+              {closing.unrealizedPnl === null
+                ? 'Liquidate at the latest healthy mark.'
+                : `${closing.unrealizedPnl >= 0 ? 'Take' : 'Cut'} ${money(closing.unrealizedPnl)} at the latest healthy mark.`}
+              {' '}Broker write stays NONE.
+            </span>
+          </div>
+          <label>
+            Audit reason
+            <input
+              value={reason}
+              onChange={(event) => setReason(event.target.value)}
+              maxLength={500}
+              placeholder="Required audit reason"
+              disabled={sending}
+            />
+          </label>
+          <div className="position-close-actions">
+            <button type="button" onClick={() => { setClosingId(null); setReason(''); setCommandState('') }} disabled={sending}>Cancel</button>
+            <button
+              type="button"
+              className="position-close-confirm"
+              onClick={() => void closePosition()}
+              disabled={!canClose || sending || reason.trim().length < 4}
+            >
+              Confirm close
+            </button>
+          </div>
+          <small>{commandState || (canClose ? 'Closes this SIM position only. LIVE stays locked.' : 'Audited SIM close is not attached on this producer.')}</small>
         </div>
       )}
     </section>
@@ -111,10 +193,16 @@ function PositionRow({
   position,
   selected,
   onSelect,
+  canClose,
+  closing,
+  onClose,
 }: {
   position: PositionView
   selected: boolean
   onSelect?: (positionId: string) => void
+  canClose: boolean
+  closing: boolean
+  onClose: () => void
 }) {
   const pnlClass = position.unrealizedPnl === null
     ? ''
@@ -155,6 +243,22 @@ function PositionRow({
         <small>{position.exitTrigger?.replaceAll('_', ' ') ?? `${position.policyVersion}${position.returnOnRisk === null ? '' : ` · ${(position.returnOnRisk * 100).toFixed(1)}% RoR`}`}</small>
       </td>
       <td><span className="position-status">{position.status}</span><small>{freshness}</small></td>
+      {position.source === 'SIM' && (
+        <td>
+          <button
+            type="button"
+            className="position-close-button"
+            aria-pressed={closing}
+            disabled={!canClose}
+            onClick={(event) => {
+              event.stopPropagation()
+              onClose()
+            }}
+          >
+            Close
+          </button>
+        </td>
+      )}
     </tr>
   )
 }

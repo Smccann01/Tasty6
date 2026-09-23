@@ -26,6 +26,7 @@ export function OperatingContextControl({ active, requested, onRequest, onReset 
     REPLAY: 'REPLAY READY',
   }[active.connectionState]
   const latency = active.latencyMs === null ? 'latency n/a' : `${active.latencyMs.toFixed(0)} ms`
+  const followsProducer = active.connectionState === 'DISCONNECTED'
 
   return (
     <div className="operating-context" aria-label="Operating context controls">
@@ -35,6 +36,8 @@ export function OperatingContextControl({ active, requested, onRequest, onReset 
         value={selection.marketHours}
         options={[['NORMAL', 'Normal hours'], ['EXTENDED', 'Extended hours']]}
         onChange={(marketHours) => request({ marketHours })}
+        disabled={followsProducer}
+        title={followsProducer ? 'Hours follow the live producer. Reconnect to request a different session.' : undefined}
       />
       <ContextSelect<ExecutionMode>
         label="View book"
@@ -43,6 +46,7 @@ export function OperatingContextControl({ active, requested, onRequest, onReset 
         options={[['SIM', 'SIM'], ['LIVE', 'LIVE']]}
         onChange={(executionMode) => request({ executionMode })}
         alert={selection.executionMode === 'LIVE'}
+        disabled={followsProducer}
       />
       <ContextSelect<BrokerEnvironment>
         label="Evidence"
@@ -50,6 +54,7 @@ export function OperatingContextControl({ active, requested, onRequest, onReset 
         value={selection.brokerEnvironment}
         options={[['PROD', 'PROD'], ['CERT', 'CERT']]}
         onChange={(brokerEnvironment) => request({ brokerEnvironment })}
+        disabled={followsProducer}
       />
       <div className={`connection-state connection-${active.connectionState.toLowerCase()}`} role="status">
         <i />
@@ -72,6 +77,8 @@ function ContextSelect<T extends string>({
   options,
   onChange,
   alert = false,
+  disabled = false,
+  title,
 }: {
   label: string
   ariaLabel: string
@@ -79,11 +86,13 @@ function ContextSelect<T extends string>({
   options: [T, string][]
   onChange: (value: T) => void
   alert?: boolean
+  disabled?: boolean
+  title?: string
 }) {
   return (
-    <label className={`context-select${alert ? ' alert' : ''}`}>
+    <label className={`context-select${alert ? ' alert' : ''}${disabled ? ' disabled' : ''}`} title={title}>
       <span>{label}</span>
-      <select aria-label={ariaLabel} value={value} onChange={(event) => onChange(event.target.value as T)}>
+      <select aria-label={ariaLabel} value={value} disabled={disabled} onChange={(event) => onChange(event.target.value as T)}>
         {options.map(([option, display]) => <option key={option} value={option}>{display}</option>)}
       </select>
     </label>

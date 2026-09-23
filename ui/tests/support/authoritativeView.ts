@@ -1,4 +1,99 @@
-import type { ContractView, OptionSide, PredictiveTradeView, SpreadView } from '../../src/domain/view'
+import type { ContractView, ControlPlaneView, OptionSide, PredictiveTradeView, SpreadView } from '../../src/domain/view'
+
+export function controlPlaneTestView(): ControlPlaneView {
+  return {
+    schemaVersion: 1,
+    runId: 'test-run',
+    generatedAt: '2026-09-21T16:00:00Z',
+    engine: {
+      state: 'ACTIVE',
+      sourceLagMs: 40,
+      recovery: false,
+      performanceMode: 'NORMAL',
+      newEntriesPaused: false,
+      brokerWriteCapability: 'NONE',
+    },
+    policy: {
+      bundleVersion: 'TASTY6_OPERATING_POLICY_BUNDLE_V1',
+      bundleHash: 'abc123def4567890abcd',
+      forecastAcceptanceVersion: 'TASTYCAST_FORECAST_ACCEPTANCE_V1',
+      optionAuthorityVersion: 'TASTY6_OPTION_AUTHORITY_STRICT_V1',
+      compatibilityVersion: 'TASTYCAST_FORECAST_COMPATIBILITY_SHADOW_V1',
+      qualificationVersion: 'TASTY6_TRADE_QUALIFICATION_SHADOW_V1',
+      simExecutionVersion: 'TASTY6_SIM_EXECUTION_POLICY_V1',
+      fillVersion: 'conservative_natural_side_live_sim_v1',
+      positionVersion: 'TASTY6_POSITION_POLICY_FIXED_CONTROL_V1',
+      forecastTradeVersion: 'TASTY6_FORECAST_TRADE_POLICY_V1',
+      simExecution: {
+        minimumModeledProbabilityProfit: 0.55,
+        minimumReturnOnRisk: 0.05,
+        minimumLiquidityScore: 40,
+        maximumFillUncertaintyBps: 1500,
+        maximumCandidateLoss: 500,
+        maximumTotalDefinedRisk: 2000,
+        maximumOpenPositions: 5,
+        maximumDailySelectedOrders: 48,
+        maximumDailyLoss: 500,
+        symbolCooldownSeconds: 900,
+        minimumLiquidationBufferReturnOnRisk: -0.15,
+      },
+      forecastTrade: {
+        version: 'TASTY6_FORECAST_TRADE_POLICY_V1',
+        profitTargetReturnOnRisk: 0.30,
+        stopLossReturnOnRisk: -0.20,
+        holdFloorSeconds: 180,
+        holdCeilingSeconds: 900,
+        invalidationMarks: 2,
+        invalidationGraceSeconds: 90,
+        ranking: { expectedValue: 0.35, probabilityProfit: 0.30, returnOnRisk: 0.25, liquidity: 0.10 },
+      },
+      compiledForecastTrade: {
+        version: 'TASTY6_FORECAST_TRADE_POLICY_V1',
+        profitTargetReturnOnRisk: 0.30,
+        stopLossReturnOnRisk: -0.20,
+        holdFloorSeconds: 180,
+        holdCeilingSeconds: 900,
+        invalidationMarks: 2,
+        invalidationGraceSeconds: 90,
+        ranking: { expectedValue: 0.35, probabilityProfit: 0.30, returnOnRisk: 0.25, liquidity: 0.10 },
+      },
+      compiledSimExecution: {
+        minimumModeledProbabilityProfit: 0.55,
+        minimumReturnOnRisk: 0.05,
+        minimumLiquidityScore: 40,
+        maximumFillUncertaintyBps: 1500,
+        maximumCandidateLoss: 500,
+        maximumTotalDefinedRisk: 2000,
+        maximumOpenPositions: 5,
+        maximumDailySelectedOrders: 48,
+        maximumDailyLoss: 500,
+        symbolCooldownSeconds: 900,
+        minimumLiquidationBufferReturnOnRisk: -0.15,
+      },
+      overlay: { present: false, authority: 'SESSION_SCOPED_SIM_OVERLAY_NOT_ATTACHED' },
+    },
+    funnel: {
+      forecastAccepted: 2,
+      forecastRejected: 1,
+      optionEvaluations: 10,
+      selected: 1,
+      filled: 1,
+      open: 1,
+      closed: 0,
+      rejectionReasons: { FORECAST_NOT_ACCEPTED: 1 },
+    },
+    counterfactuals: [
+      { policy: 'POP55_ROR5', minimumPop: 0.55, minimumReturnOnRisk: 0.05, eligibleNow: 3 },
+    ],
+    managementShadow: [],
+    pendingOrders: [],
+    operator: {
+      authority: 'AUDITED_SIM_OPERATIONS',
+      endpoint: '/operator-api/commands',
+      supportedCommands: ['PAUSE_NEW_ENTRIES', 'RESUME_NEW_ENTRIES', 'CANCEL_PENDING_ORDER', 'FORCE_CLOSE_POSITION', 'SET_SIM_OVERLAY', 'CLEAR_SIM_OVERLAY', 'RECORD_LESSON', 'RETRACT_LESSON', 'SUBMIT_SIM_CANDIDATE'],
+    },
+  }
+}
 
 function contract(side: OptionSide, strike: number, rank: number, comparisonPairId: string): ContractView {
   const expectedReturn = side === 'CALL' ? 0.2 - rank * 0.02 : -0.04 - rank * 0.01

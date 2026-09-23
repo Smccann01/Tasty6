@@ -51,6 +51,18 @@ pub struct ReplayUiProjection {
     pub forecast_compatibility: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub research: Option<Value>,
+    /// Research-only V4 Forecast Center. It cannot prune, rank, or authorize SIM/LIVE.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v4_forecast_center: Option<Value>,
+    /// Shadow structure identity from the served forecast. It cannot open expression search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure_advice: Option<Value>,
+    /// Causal 300s run detector. Absence is idle. It cannot authorize LIVE.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_state: Option<Value>,
+    /// Allowlisted discovery tickers the operator may search. Not a recommendation list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_universe: Option<Vec<String>>,
     /// Authoritative, read-only operating policy, decision funnel, and operator-state snapshot.
     /// The browser may render this object but cannot manufacture or alter its authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -674,6 +686,10 @@ impl ReplayUiProjectionBuilder {
             forecast_acceptance: None,
             forecast_compatibility: None,
             research: None,
+            v4_forecast_center: None,
+            structure_advice: None,
+            run_state: None,
+            discovery_universe: None,
             control_plane: None,
         })
     }

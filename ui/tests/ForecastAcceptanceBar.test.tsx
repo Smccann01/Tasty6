@@ -26,7 +26,8 @@ describe('ForecastAcceptanceBar', () => {
   it('makes an abstention explicit before strategy search', () => {
     render(<ForecastAcceptanceBar acceptance={acceptance} />)
     expect(screen.getByText('Abstain · no new strategy')).toBeInTheDocument()
-    expect(screen.getByText(/Direction Edge Below 10 Percent/)).toBeInTheDocument()
+    expect(screen.getByText('Direction Edge Below 10 Percent')).toBeInTheDocument()
+    expect(screen.getByText('Overall Score Below 60 Percent')).toBeInTheDocument()
     expect(screen.getByText('52% / 60% required', { exact: false })).toBeInTheDocument()
   })
 

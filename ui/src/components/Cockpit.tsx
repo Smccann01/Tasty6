@@ -1,0 +1,651 @@
+import { useMemo, useState } from 'react'
+import type { ControlPlaneForecastTradeView, ControlPlaneSimExecutionView, ControlPlaneView, PositionView } from '../domain/view'
+
+const percent = (value: number) => `${(value * 100).toFixed(0)}%`
+const money = (value: number) => `$${value.toLocaleString(undefined, { maximumFractionDigits: 0 })}`
+
+export function Cockpit({
+  control,
+  positions,
+  onClose,
+}: {
+  control?: ControlPlaneView
+  positions: PositionView[]
+  onClose: () => void
+}) {
+  if (!control) {
+    return (
+      <section className="cockpit panel unavailable" aria-label="Session cockpit">
+        <header className="cockpit-heading">
+          <div>
+            <p className="eyebrow">Session cockpit</p>
+            <h2>Instruments unavailable</h2>
+          </div>
+          <button type="button" onClick={onClose}>Close cockpit</button>
+        </header>
+        <div className="unavailable-state">
+          <strong>Control-plane evidence unavailable</strong>
+          <span>The active producer predates the consolidated policy contract.</span>
+        </div>
+      </section>
+    )
+  }
+
+  return (
+    <section className="cockpit panel" aria-label="Session cockpit">
+      <header className="cockpit-heading">
+        <div>
+          <p className="eyebrow">Audited operating control plane</p>
+          <h2>Cockpit</h2>
+          <p>{control.policy.bundleVersion} · {control.policy.bundleHash.slice(0, 12)} · {control.runId}</p>
+        </div>
+        <div className={`operator-state state-${control.engine.state.toLowerCase()}`}>
+          <i />
+          <span>
+            <strong>{control.engine.state}</strong>
+            <small>
+              {control.engine.sourceLagMs.toLocaleString()} ms source lag · {control.engine.performanceMode}
+              {control.engine.recovery ? ' · recovering' : ''}
+            </small>
+          </span>
+        </div>
+        <button type="button" onClick={onClose}>Back to market</button>
+      </header>
+      <div className="cockpit-panes">
+        <CockpitInstruments control={control} positions={positions} />
+        <CockpitControls
+          key={control.runId + ':' + (control.policy.overlay?.present ? control.policy.overlay.commandId ?? 'on' : 'off')}
+          control={control}
+          positions={positions}
+        />
+      </div>
+    </section>
+  )
+}
+
+export function CockpitDockHint({
+  control,
+  onOpen,
+}: {
+  control?: ControlPlaneView
+  onOpen: () => void
+}) {
+  if (!control) {
+    return (
+      <section className="operator-console panel unavailable" aria-label="Operations">
+        <div className="unavailable-state">
+          <strong>Control-plane evidence unavailable</strong>
+          <span>Open the cockpit after a live producer attaches the operating contract.</span>
+        </div>
+      </section>
+    )
+  }
+  return (
+    <section className="operator-console panel cockpit-dock-hint" aria-label="Operations">
+      <header className="operator-heading">
+        <div>
+          <p className="eyebrow">Session operator</p>
+          <h2>Cockpit</h2>
+          <p>{control.engine.state} · {control.funnel.selected} selected / {control.funnel.filled} filled / {control.funnel.open} open</p>
+        </div>
+        <button type="button" onClick={onOpen}>Open cockpit</button>
+      </header>
+      <p>Instruments, policy versions, the decision funnel, and audited SIM commands live in the full-height cockpit. This dock tab does not keep a second command bar.</p>
+    </section>
+  )
+}
+
+function CockpitInstruments({
+  control,
+  positions,
+}: {
+  control: ControlPlaneView
+  positions: PositionView[]
+}) {
+  const policy = control.policy.simExecution
+  const trade = control.policy.forecastTrade
+  const reasons = Object.entries(control.funnel.rejectionReasons).sort((left, right) => right[1] - left[1])
+  const openSim = positions.filter((position) => position.source === 'SIM' && position.status !== 'CLOSED')
+  const overlay = control.policy.overlay
+  return (
+    <div className="cockpit-instruments">
+      <section>
+        <h3>Engine</h3>
+        <dl>
+          <Row label="Run" value={control.runId} />
+          <Row label="Broker write" value={control.engine.brokerWriteCapability} />
+          <Row label="New entries" value={control.engine.newEntriesPaused ? 'PAUSED' : 'ARMED'} />
+          <Row label="Operator" value={control.operator.authority.replaceAll('_', ' ')} />
+        </dl>
+      </section>
+      <section>
+        <h3>Policy versions</h3>
+        <dl>
+          <Row label="Acceptance" value={control.policy.forecastAcceptanceVersion} />
+          <Row label="SIM execution" value={control.policy.simExecutionVersion} />
+          <Row label="Forecast trade" value={control.policy.forecastTradeVersion ?? 'unpublished'} />
+          <Row label="Position" value={control.policy.positionVersion} />
+          <Row label="Fill" value={control.policy.fillVersion} />
+          <Row label="Qualification" value={control.policy.qualificationVersion} />
+        </dl>
+      </section>
+      <section>
+        <h3>SIM risk policy</h3>
+        <dl>
+          <Row label="Modeled POP" value={`≥ ${percent(policy.minimumModeledProbabilityProfit)}`} />
+          <Row label="EV / risk" value={`≥ ${percent(policy.minimumReturnOnRisk)}`} />
+          {policy.minimumExpectedPnl !== undefined && (
+            <Row label="Expected P&L" value={`≥ ${money(policy.minimumExpectedPnl)}`} />
+          )}
+          <Row label="Liquidity" value={`≥ ${policy.minimumLiquidityScore.toFixed(0)}`} />
+          <Row label="Fill uncertainty" value={`≤ ${(policy.maximumFillUncertaintyBps / 100).toFixed(0)}%`} />
+          <Row label="Candidate / book" value={`${money(policy.maximumCandidateLoss)} / ${money(policy.maximumTotalDefinedRisk)}`} />
+          <Row label="Positions / daily" value={`${policy.maximumOpenPositions} / ${policy.maximumDailySelectedOrders}`} />
+          <Row label="Daily loss / cooldown" value={`−${money(policy.maximumDailyLoss)} / ${Math.round(policy.symbolCooldownSeconds / 60)}m`} />
+          {policy.minimumLiquidationBufferReturnOnRisk !== undefined && (
+            <Row label="Liquidation buffer" value={`> ${percent(policy.minimumLiquidationBufferReturnOnRisk)}`} />
+          )}
+        </dl>
+      </section>
+      <section>
+        <h3>Forecast-trade policy</h3>
+        {trade ? (
+          <dl>
+            <Row label="Version" value={trade.version} />
+            <Row label="Target / stop" value={`+${percent(trade.profitTargetReturnOnRisk)} / ${percent(trade.stopLossReturnOnRisk)}`} />
+            <Row label="Hold window" value={`${trade.holdFloorSeconds}–${trade.holdCeilingSeconds}s`} />
+            <Row
+              label="Invalidation"
+              value={`${trade.invalidationMarks} marks${trade.invalidationGraceSeconds !== undefined ? ` after ${trade.invalidationGraceSeconds}s grace` : ''}`}
+            />
+            <Row
+              label="Rank EV / POP / RoR / liq"
+              value={`${percent(trade.ranking.expectedValue)} / ${percent(trade.ranking.probabilityProfit)} / ${percent(trade.ranking.returnOnRisk)} / ${percent(trade.ranking.liquidity)}`}
+            />
+          </dl>
+        ) : <p>Forecast-trade knobs were not published by this producer.</p>}
+      </section>
+      <section>
+        <h3>Calibration</h3>
+        {control.policy.popCalibration ? (
+          <dl>
+            <Row label="SIM POP" value={`${control.policy.popCalibration.status.replaceAll('_', ' ')} · n=${control.policy.popCalibration.sampleSize}`} />
+            <Row label="Version" value={control.policy.popCalibration.version} />
+          </dl>
+        ) : <p>POP calibration unpublished. Selector shrinks raw modeled POP toward 50%.</p>}
+      </section>
+      <section>
+        <h3>Teacher</h3>
+        {control.teacher && control.teacher.activeLessons.length > 0 ? (
+          <table>
+            <thead><tr><th>Kind</th><th>Issuer</th><th>Detail</th></tr></thead>
+            <tbody>
+              {control.teacher.activeLessons.map((lesson) => (
+                <tr key={lesson.lessonId}>
+                  <td>{lesson.kind.replaceAll('_', ' ')}</td>
+                  <td>{lesson.issuer}</td>
+                  <td>{lesson.symbol || lesson.structure || lesson.note || (lesson.preferCredit ? 'prefer credit' : lesson.minSelectionPop != null ? `min POP ${percent(lesson.minSelectionPop)}` : lesson.minTargetEdge != null ? `target edge ${percent(lesson.minTargetEdge)}` : lesson.seekWeight != null ? `seek ${percent(lesson.seekWeight)}` : lesson.maxTrustedRawPop != null ? `raw POP ≤ ${percent(lesson.maxTrustedRawPop)}` : lesson.reason)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : <p>No active teacher lessons. I translate English into RECORD_LESSON; the engine does not parse chat.</p>}
+      </section>
+      <section>
+        <h3>Overlay</h3>
+        <p>
+          {overlay?.present
+            ? `Session overlay attached${overlay.reason ? ` · ${overlay.reason}` : ''}. Dies on restart. Open positions keep fill-time exits.`
+            : 'No session overlay. Compiled defaults are in force for new SIM entries.'}
+        </p>
+      </section>
+      <section>
+        <h3>Decision funnel</h3>
+        <dl>
+          <Row label="Forecast accepted / rejected" value={`${control.funnel.forecastAccepted.toLocaleString()} / ${control.funnel.forecastRejected.toLocaleString()}`} />
+          <Row label="Option evaluations" value={control.funnel.optionEvaluations.toLocaleString()} />
+          <Row label="Selected / filled" value={`${control.funnel.selected} / ${control.funnel.filled}`} />
+          <Row label="Open / closed" value={`${control.funnel.open} / ${control.funnel.closed}`} />
+          <Row
+            label="Run armed / idle"
+            value={`${(control.funnel.rejectionReasons.RUN_ARMED ?? 0).toLocaleString()} / ${(control.funnel.rejectionReasons.RUN_NOT_ARMED ?? 0).toLocaleString()}`}
+          />
+        </dl>
+      </section>
+      <section>
+        <h3>Eligible now · research comparison</h3>
+        <table>
+          <thead><tr><th>Policy</th><th>POP</th><th>EV/R</th><th>Eligible</th></tr></thead>
+          <tbody>
+            {control.counterfactuals.map((item) => (
+              <tr key={item.policy}>
+                <td>{item.policy}</td>
+                <td>{percent(item.minimumPop)}</td>
+                <td>{percent(item.minimumReturnOnRisk)}</td>
+                <td>{item.eligibleNow}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </section>
+      <section>
+        <h3>Top rejection reasons</h3>
+        <div className="operator-reasons">
+          {reasons.length === 0
+            ? <span>No rejections published</span>
+            : reasons.slice(0, 12).map(([reason, count]) => (
+              <span key={reason}><b>{count.toLocaleString()}</b>{reason.replaceAll('_', ' ')}</span>
+            ))}
+        </div>
+      </section>
+      <section>
+        <h3>Pending SIM orders</h3>
+        {control.pendingOrders.length === 0 ? <p>None.</p> : (
+          <table>
+            <thead><tr><th>Order</th><th>Symbol</th><th>State</th></tr></thead>
+            <tbody>
+              {control.pendingOrders.map((order) => (
+                <tr key={order.orderId}>
+                  <td>{order.orderId.slice(0, 16)}</td>
+                  <td>{order.symbol}</td>
+                  <td>{order.state.replaceAll('_', ' ')}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </section>
+      <section>
+        <h3>Open SIM book</h3>
+        {openSim.length === 0 ? <p>No open simulated positions.</p> : (
+          <table>
+            <thead><tr><th>Symbol</th><th>Structure</th><th>Status</th></tr></thead>
+            <tbody>
+              {openSim.map((position) => (
+                <tr key={position.positionId}>
+                  <td>{position.symbol}</td>
+                  <td>{position.structure.replaceAll('_', ' ')}</td>
+                  <td>{position.status.replaceAll('_', ' ')}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </section>
+      {control.compatibilityCounterfactualPopulation && (
+        <section>
+          <h3>Compatibility counterfactuals</h3>
+          <dl>
+            <Row label="Authority" value={control.compatibilityCounterfactualPopulation.authority.replaceAll('_', ' ')} />
+            <Row
+              label="Submitted / filled / done"
+              value={`${control.compatibilityCounterfactualPopulation.submitted} / ${control.compatibilityCounterfactualPopulation.filled} / ${control.compatibilityCounterfactualPopulation.completed}`}
+            />
+            <Row
+              label="Open / pending"
+              value={`${control.compatibilityCounterfactualPopulation.open} / ${control.compatibilityCounterfactualPopulation.pending}`}
+            />
+          </dl>
+        </section>
+      )}
+      <section>
+        <h3>Forecast-aware management · shadow</h3>
+        {control.managementShadow.length === 0 ? <p>No open positions.</p> : (
+          <table>
+            <thead><tr><th>Position</th><th>Entry POP</th><th>Now POP</th><th>Shadow</th></tr></thead>
+            <tbody>
+              {control.managementShadow.map((item) => (
+                <tr key={item.positionId}>
+                  <td>{item.positionId.slice(0, 16)}</td>
+                  <td>{item.entryProbabilityProfit === null ? '—' : percent(item.entryProbabilityProfit)}</td>
+                  <td>{item.currentProbabilityProfit === null ? '—' : percent(item.currentProbabilityProfit)}</td>
+                  <td>{item.disposition.replaceAll('_', ' ')}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </section>
+    </div>
+  )
+}
+
+type OverlayDraft = Record<(typeof OVERLAY_SLIDERS)[number]['key'], number>
+
+const OVERLAY_SLIDERS = [
+  { key: 'minimumModeledProbabilityProfit', label: 'Min modeled POP', min: 0.35, max: 0.75, step: 0.01, kind: 'percent' },
+  { key: 'minimumReturnOnRisk', label: 'Min EV / risk', min: -0.50, max: 0.20, step: 0.01, kind: 'percent' },
+  { key: 'minimumExpectedPnl', label: 'Min expected P&L', min: -100, max: 50, step: 5, kind: 'money' },
+  { key: 'minimumLiquidityScore', label: 'Min liquidity', min: 20, max: 80, step: 1, kind: 'number' },
+  { key: 'maximumFillUncertaintyBps', label: 'Max fill uncertainty', min: 500, max: 1500, step: 50, kind: 'bps' },
+  { key: 'maximumCandidateLoss', label: 'Max candidate loss', min: 50, max: 500, step: 10, kind: 'money' },
+  { key: 'maximumTotalDefinedRisk', label: 'Max book risk', min: 200, max: 2000, step: 50, kind: 'money' },
+  { key: 'maximumOpenPositions', label: 'Max open', min: 1, max: 5, step: 1, kind: 'number' },
+  { key: 'maximumDailySelectedOrders', label: 'Max daily entries', min: 1, max: 48, step: 1, kind: 'number' },
+  { key: 'maximumDailyLoss', label: 'Max daily loss', min: 50, max: 500, step: 10, kind: 'money' },
+  { key: 'symbolCooldownSeconds', label: 'Symbol cooldown', min: 60, max: 900, step: 30, kind: 'seconds' },
+  { key: 'minimumLiquidationBufferReturnOnRisk', label: 'Liquidation buffer', min: -0.80, max: 0, step: 0.01, kind: 'percent' },
+] as const
+
+const CAP_KEYS = new Set<(typeof OVERLAY_SLIDERS)[number]['key']>([
+  'maximumFillUncertaintyBps',
+  'maximumCandidateLoss',
+  'maximumTotalDefinedRisk',
+  'maximumOpenPositions',
+  'maximumDailySelectedOrders',
+  'maximumDailyLoss',
+  'symbolCooldownSeconds',
+])
+
+function overlayDraftFrom(policy: ControlPlaneSimExecutionView): OverlayDraft {
+  return {
+    minimumModeledProbabilityProfit: policy.minimumModeledProbabilityProfit,
+    minimumReturnOnRisk: policy.minimumReturnOnRisk,
+    minimumExpectedPnl: policy.minimumExpectedPnl ?? 0,
+    minimumLiquidityScore: policy.minimumLiquidityScore,
+    maximumFillUncertaintyBps: policy.maximumFillUncertaintyBps,
+    maximumCandidateLoss: policy.maximumCandidateLoss,
+    maximumTotalDefinedRisk: policy.maximumTotalDefinedRisk,
+    maximumOpenPositions: policy.maximumOpenPositions,
+    maximumDailySelectedOrders: policy.maximumDailySelectedOrders,
+    maximumDailyLoss: policy.maximumDailyLoss,
+    symbolCooldownSeconds: policy.symbolCooldownSeconds,
+    minimumLiquidationBufferReturnOnRisk: policy.minimumLiquidationBufferReturnOnRisk ?? -0.15,
+  }
+}
+
+function formatOverlayValue(kind: (typeof OVERLAY_SLIDERS)[number]['kind'], value: number): string {
+  if (kind === 'percent') return percent(value)
+  if (kind === 'money') return money(value)
+  if (kind === 'bps') return `${(value / 100).toFixed(0)}%`
+  if (kind === 'seconds') return `${Math.round(value / 60)}m`
+  return String(value)
+}
+
+function sliderCeiling(
+  key: (typeof OVERLAY_SLIDERS)[number]['key'],
+  tableMax: number,
+  compiled?: ControlPlaneSimExecutionView,
+): number {
+  if (!compiled || !CAP_KEYS.has(key)) return tableMax
+  const compiledValue = compiled[key]
+  return typeof compiledValue === 'number' ? Math.min(tableMax, compiledValue) : tableMax
+}
+
+type TradeDraft = {
+  profitTargetReturnOnRisk: number
+  stopLossReturnOnRisk: number
+  holdFloorSeconds: number
+  holdCeilingSeconds: number
+  invalidationMarks: number
+  invalidationGraceSeconds: number
+  rankingExpectedValue: number
+  rankingProbabilityProfit: number
+  rankingReturnOnRisk: number
+  rankingLiquidity: number
+}
+
+const TRADE_SLIDERS = [
+  { key: 'profitTargetReturnOnRisk', label: 'Profit target', min: 0.15, max: 0.50, step: 0.01, kind: 'percent' },
+  { key: 'stopLossReturnOnRisk', label: 'Stop', min: -0.30, max: -0.10, step: 0.01, kind: 'percent' },
+  { key: 'holdFloorSeconds', label: 'Hold floor', min: 60, max: 300, step: 30, kind: 'seconds' },
+  { key: 'holdCeilingSeconds', label: 'Hold ceiling', min: 300, max: 900, step: 30, kind: 'seconds' },
+  { key: 'invalidationMarks', label: 'Invalidation marks', min: 1, max: 4, step: 1, kind: 'number' },
+  { key: 'invalidationGraceSeconds', label: 'Invalidation grace', min: 0, max: 300, step: 15, kind: 'seconds' },
+] as const
+
+const RANKING_SLIDERS = [
+  { key: 'rankingExpectedValue', label: 'Rank EV', min: 0, max: 1, step: 0.01 },
+  { key: 'rankingProbabilityProfit', label: 'Rank POP', min: 0, max: 1, step: 0.01 },
+  { key: 'rankingReturnOnRisk', label: 'Rank RoR', min: 0, max: 1, step: 0.01 },
+  { key: 'rankingLiquidity', label: 'Rank liquidity', min: 0, max: 1, step: 0.01 },
+] as const
+
+function tradeDraftFrom(trade?: ControlPlaneForecastTradeView): TradeDraft {
+  return {
+    profitTargetReturnOnRisk: trade?.profitTargetReturnOnRisk ?? 0.30,
+    stopLossReturnOnRisk: trade?.stopLossReturnOnRisk ?? -0.20,
+    holdFloorSeconds: trade?.holdFloorSeconds ?? 180,
+    holdCeilingSeconds: trade?.holdCeilingSeconds ?? 900,
+    invalidationMarks: trade?.invalidationMarks ?? 2,
+    invalidationGraceSeconds: trade?.invalidationGraceSeconds ?? 90,
+    rankingExpectedValue: trade?.ranking.expectedValue ?? 0.35,
+    rankingProbabilityProfit: trade?.ranking.probabilityProfit ?? 0.30,
+    rankingReturnOnRisk: trade?.ranking.returnOnRisk ?? 0.25,
+    rankingLiquidity: trade?.ranking.liquidity ?? 0.10,
+  }
+}
+
+function overlayPayload(draft: OverlayDraft, trade: TradeDraft) {
+  return {
+    ...draft,
+    forecastTrade: {
+      profitTargetReturnOnRisk: trade.profitTargetReturnOnRisk,
+      stopLossReturnOnRisk: trade.stopLossReturnOnRisk,
+      holdFloorSeconds: trade.holdFloorSeconds,
+      holdCeilingSeconds: trade.holdCeilingSeconds,
+      invalidationMarks: trade.invalidationMarks,
+      invalidationGraceSeconds: trade.invalidationGraceSeconds,
+      ranking: {
+        expectedValue: trade.rankingExpectedValue,
+        probabilityProfit: trade.rankingProbabilityProfit,
+        returnOnRisk: trade.rankingReturnOnRisk,
+        liquidity: trade.rankingLiquidity,
+      },
+    },
+  }
+}
+
+function CockpitControls({
+  control,
+  positions,
+}: {
+  control: ControlPlaneView
+  positions: PositionView[]
+}) {
+  const [reason, setReason] = useState('')
+  const [selectedOrder, setSelectedOrder] = useState('')
+  const [selectedPosition, setSelectedPosition] = useState('')
+  const [selectedLesson, setSelectedLesson] = useState('')
+  const [commandState, setCommandState] = useState('')
+  const [sending, setSending] = useState(false)
+  const [draft, setDraft] = useState(() => overlayDraftFrom(control.policy.simExecution))
+  const [trade, setTrade] = useState(() => tradeDraftFrom(control.policy.forecastTrade))
+  const compiled = control.policy.compiledSimExecution
+  const rankingSum = trade.rankingExpectedValue + trade.rankingProbabilityProfit + trade.rankingReturnOnRisk + trade.rankingLiquidity
+  const overlayValid = Math.abs(rankingSum - 1) <= 1e-9
+    && trade.holdFloorSeconds <= trade.holdCeilingSeconds
+    && trade.profitTargetReturnOnRisk > Math.abs(trade.stopLossReturnOnRisk)
+  const openPositions = useMemo(
+    () => positions.filter((position) => position.source === 'SIM' && position.status !== 'CLOSED'),
+    [positions],
+  )
+  const commandEnabled = control.operator.authority === 'AUDITED_SIM_OPERATIONS' && control.operator.endpoint !== null
+  const supports = (command: string) => commandEnabled && control.operator.supportedCommands.includes(command)
+  const send = async (command: string, options?: { targetId?: string; payload?: ReturnType<typeof overlayPayload> }) => {
+    if (!control.operator.endpoint || reason.trim().length < 4 || sending) return
+    if (command === 'FORCE_CLOSE_POSITION' && !window.confirm('Force-close this SIM position at the latest healthy authoritative liquidation mark?')) return
+    setSending(true)
+    setCommandState('Queuing audited command…')
+    try {
+      const response = await fetch(control.operator.endpoint, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          runId: control.runId,
+          command,
+          targetId: options?.targetId || null,
+          reason: reason.trim(),
+          payload: options?.payload ?? null,
+        }),
+      })
+      const body = await response.text()
+      if (!response.ok) throw new Error(body || `HTTP ${response.status}`)
+      setCommandState('Command queued. The engine will publish its audited result shortly.')
+      setReason('')
+    } catch (error) {
+      setCommandState(error instanceof Error ? error.message : 'Command failed')
+    } finally {
+      setSending(false)
+    }
+  }
+  return (
+    <aside className="cockpit-controls">
+      <h3>Controls</h3>
+      <p>SIM-only session overlay. Caps cannot exceed compiled defaults. Overlay dies on restart. Restart remains a supervisor action.</p>
+      <label>
+        Reason
+        <input
+          value={reason}
+          onChange={(event) => setReason(event.target.value)}
+          maxLength={500}
+          placeholder="Required audit reason"
+          disabled={!commandEnabled || sending}
+        />
+      </label>
+      <div className="cockpit-sliders" aria-label="SIM execution overlay">
+        {OVERLAY_SLIDERS.map((slider) => {
+          const max = sliderCeiling(slider.key, slider.max, compiled)
+          return (
+            <label key={slider.key}>
+              <span>{slider.label}<b>{formatOverlayValue(slider.kind, draft[slider.key])}</b></span>
+              <input
+                type="range"
+                min={slider.min}
+                max={max}
+                step={slider.step}
+                value={draft[slider.key]}
+                disabled={!commandEnabled || sending}
+                onChange={(event) => {
+                  const next = Number(event.target.value)
+                  setDraft((current) => ({ ...current, [slider.key]: next }))
+                }}
+              />
+            </label>
+          )
+        })}
+      </div>
+      <div className="cockpit-sliders" aria-label="Forecast-trade overlay">
+        {TRADE_SLIDERS.map((slider) => (
+          <label key={slider.key}>
+            <span>{slider.label}<b>{formatOverlayValue(slider.kind, trade[slider.key])}</b></span>
+            <input
+              type="range"
+              min={slider.min}
+              max={slider.max}
+              step={slider.step}
+              value={trade[slider.key]}
+              disabled={!commandEnabled || sending}
+              onChange={(event) => {
+                const next = Number(event.target.value)
+                setTrade((current) => ({ ...current, [slider.key]: next }))
+              }}
+            />
+          </label>
+        ))}
+        {RANKING_SLIDERS.map((slider) => (
+          <label key={slider.key}>
+            <span>{slider.label}<b>{percent(trade[slider.key])}</b></span>
+            <input
+              type="range"
+              min={slider.min}
+              max={slider.max}
+              step={slider.step}
+              value={trade[slider.key]}
+              disabled={!commandEnabled || sending}
+              onChange={(event) => {
+                const next = Number(event.target.value)
+                setTrade((current) => ({ ...current, [slider.key]: next }))
+              }}
+            />
+          </label>
+        ))}
+        <p className={overlayValid ? undefined : 'cockpit-overlay-warning'}>
+          {overlayValid
+            ? `Rank weights ${percent(rankingSum)}. Target must beat |stop|. New fills only.`
+            : `Rank weights ${percent(rankingSum)} must sum to 100%, hold floor ≤ ceiling, and target > |stop|.`}
+        </p>
+      </div>
+      <button
+        type="button"
+        onClick={() => void send('SET_SIM_OVERLAY', { payload: overlayPayload(draft, trade) })}
+        disabled={!supports('SET_SIM_OVERLAY') || reason.trim().length < 4 || sending || !overlayValid}
+      >
+        Apply SIM overlay
+      </button>
+      <button
+        type="button"
+        onClick={() => void send('CLEAR_SIM_OVERLAY')}
+        disabled={!supports('CLEAR_SIM_OVERLAY') || !control.policy.overlay?.present || reason.trim().length < 4 || sending}
+      >
+        Clear overlay
+      </button>
+      <label>
+        Active lesson
+        <select value={selectedLesson} onChange={(event) => setSelectedLesson(event.target.value)} disabled={!commandEnabled || sending}>
+          <option value="">Select lesson</option>
+          {(control.teacher?.activeLessons ?? []).map((lesson) => (
+            <option key={lesson.lessonId} value={lesson.lessonId}>{lesson.kind} · {lesson.issuer}</option>
+          ))}
+        </select>
+      </label>
+      <button
+        type="button"
+        onClick={() => void send('RETRACT_LESSON', { targetId: selectedLesson })}
+        disabled={!supports('RETRACT_LESSON') || !selectedLesson || reason.trim().length < 4 || sending}
+      >
+        Retract lesson
+      </button>
+      <button
+        type="button"
+        onClick={() => void send(control.engine.newEntriesPaused ? 'RESUME_NEW_ENTRIES' : 'PAUSE_NEW_ENTRIES')}
+        disabled={!supports(control.engine.newEntriesPaused ? 'RESUME_NEW_ENTRIES' : 'PAUSE_NEW_ENTRIES') || reason.trim().length < 4 || sending}
+      >
+        {control.engine.newEntriesPaused ? 'Resume New SIM Entries' : 'Pause New SIM Entries'}
+      </button>
+      <label>
+        Pending order
+        <select value={selectedOrder} onChange={(event) => setSelectedOrder(event.target.value)} disabled={!commandEnabled || sending}>
+          <option value="">Select order</option>
+          {control.pendingOrders.map((order) => (
+            <option key={order.orderId} value={order.orderId}>{order.symbol} · {order.state}</option>
+          ))}
+        </select>
+      </label>
+      <button
+        type="button"
+        onClick={() => void send('CANCEL_PENDING_ORDER', { targetId: selectedOrder })}
+        disabled={!supports('CANCEL_PENDING_ORDER') || !selectedOrder || reason.trim().length < 4 || sending}
+      >
+        Cancel Pending
+      </button>
+      <label>
+        Open SIM position
+        <select value={selectedPosition} onChange={(event) => setSelectedPosition(event.target.value)} disabled={!commandEnabled || sending}>
+          <option value="">Select position</option>
+          {openPositions.map((position) => (
+            <option key={position.positionId} value={position.positionId}>{position.symbol} · {position.structure}</option>
+          ))}
+        </select>
+      </label>
+      <button
+        className="danger"
+        type="button"
+        onClick={() => void send('FORCE_CLOSE_POSITION', { targetId: selectedPosition })}
+        disabled={!supports('FORCE_CLOSE_POSITION') || !selectedPosition || reason.trim().length < 4 || sending}
+      >
+        Force-Close SIM
+      </button>
+      <span>
+        {commandState
+          || (commandEnabled
+            ? 'Commands require a reason and produce immutable audit events. Broker write stays NONE.'
+            : 'Read-only cockpit · audited command service is not attached.')}
+      </span>
+    </aside>
+  )
+}
+
+function Row({ label, value }: { label: string; value: string }) {
+  return <div><dt>{label}</dt><dd>{value}</dd></div>
+}

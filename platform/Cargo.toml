@@ -5,14 +5,20 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+gpu = ["dep:wgpu", "dep:pollster"]
+
 [dependencies]
 chrono.workspace = true
 hex.workspace = true
+pollster = { version = "0.4", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tasty6-core = { path = "../core" }
 thiserror.workspace = true
+wgpu = { version = "24", optional = true, default-features = true }
 
 [dev-dependencies]
 tempfile.workspace = true

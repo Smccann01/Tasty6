@@ -770,7 +770,7 @@ fn feed_setup_frame() -> Value {
 fn subscription_frame(subscription: &DxlinkSubscription) -> Value {
     let mut add = Vec::with_capacity(
         subscription.underlying_streamer_symbols.len() * 3
-            + subscription.option_streamer_symbols.len() * 4,
+            + subscription.option_streamer_symbols.len() * 2,
     );
     for symbol in &subscription.underlying_streamer_symbols {
         for event_type in ["Quote", "Trade", "Summary"] {
@@ -778,7 +778,7 @@ fn subscription_frame(subscription: &DxlinkSubscription) -> Value {
         }
     }
     for symbol in &subscription.option_streamer_symbols {
-        for event_type in ["Quote", "Trade", "Greeks", "Summary"] {
+        for event_type in ["Quote", "Greeks"] {
             add.push(json!({"type":event_type,"symbol":symbol}));
         }
     }
@@ -790,7 +790,7 @@ fn option_subscription_delta_frame(delta: &OptionSubscriptionDelta) -> Value {
         symbols
             .iter()
             .flat_map(|symbol| {
-                ["Quote", "Trade", "Greeks", "Summary"]
+                ["Quote", "Greeks"]
                     .into_iter()
                     .map(move |event_type| json!({"type":event_type,"symbol":symbol}))
             })
@@ -1005,7 +1005,7 @@ mod tests {
             activity_end: None,
         };
         let value = subscription_frame(&subscription);
-        assert_eq!(value["add"].as_array().unwrap().len(), 14);
+        assert_eq!(value["add"].as_array().unwrap().len(), 10);
         assert_eq!(
             value["add"]
                 .as_array()
@@ -1078,8 +1078,8 @@ mod tests {
         );
         let frame = option_subscription_delta_frame(&delta);
         assert_eq!(frame["reset"], false);
-        assert_eq!(frame["add"].as_array().unwrap().len(), 4);
-        assert_eq!(frame["remove"].as_array().unwrap().len(), 4);
+        assert_eq!(frame["add"].as_array().unwrap().len(), 2);
+        assert_eq!(frame["remove"].as_array().unwrap().len(), 2);
     }
 
     #[test]

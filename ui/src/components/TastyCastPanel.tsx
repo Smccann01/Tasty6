@@ -1,3 +1,4 @@
+import { memo } from 'react'
 import type { TastyCastView } from '../domain/view'
 
 const percent = (value: number) => `${(value * 100).toFixed(1)}%`
@@ -5,7 +6,7 @@ const price = (value: number) => `$${value.toFixed(2)}`
 const horizonLabel = (seconds: number) => seconds < 60 ? `${seconds}s` : `${seconds / 60}m`
 const label = (value: string) => value.replaceAll('_', ' ')
 
-export function TastyCastPanel({ forecast }: { forecast?: TastyCastView }) {
+function TastyCastPanelView({ forecast }: { forecast?: TastyCastView }) {
   if (!forecast) {
     return (
       <section className="panel tastycast-panel unavailable" aria-label="TastyCast ensemble">
@@ -56,11 +57,11 @@ export function TastyCastPanel({ forecast }: { forecast?: TastyCastView }) {
         {unavailable.length > 0 && <span>{unavailable.map((member) => member.model).join(' + ')} unavailable pending validated artifacts</span>}
       </div>
       {visibleStrikes.length > 0 && (
-        <details className="strike-map" open>
-          <summary>
+        <div className="strike-map">
+          <div className="strike-map-heading">
             <span>Strike crossing map</span>
             <small>Probability underlying touches strike by horizon · uncalibrated</small>
-          </summary>
+          </div>
           <div className="strike-map-scroll">
             <table>
               <thead>
@@ -81,10 +82,10 @@ export function TastyCastPanel({ forecast }: { forecast?: TastyCastView }) {
             </table>
           </div>
           <p>* Conditional on a touch within the modeled horizon. This is an analytical baseline, not option POP.</p>
-        </details>
+        </div>
       )}
       <details className="model-detail">
-        <summary>Model detail and ensemble weights</summary>
+        <summary>Model detail and ensemble weights · full table on Models</summary>
         <div className="model-detail-scroll">
           <table>
             <thead><tr><th>Model</th><th>Status</th><th>Weight</th><th>P↑</th><th>Expected return</th><th>Sigma</th></tr></thead>
@@ -106,3 +107,21 @@ export function TastyCastPanel({ forecast }: { forecast?: TastyCastView }) {
     </section>
   )
 }
+
+function sameTastycast(left?: TastyCastView, right?: TastyCastView): boolean {
+  if (left === right) return true
+  if (!left || !right) return false
+  return left.forecastId === right.forecastId
+    && left.decisionTimestamp === right.decisionTimestamp
+    && left.quality === right.quality
+    && left.horizons.length === right.horizons.length
+    && left.horizons.every((horizon, index) => {
+      const other = right.horizons[index]
+      return other !== undefined
+        && horizon.probabilityUp === other.probabilityUp
+        && horizon.expectedPrice === other.expectedPrice
+        && horizon.directionAgreement === other.directionAgreement
+    })
+}
+
+export const TastyCastPanel = memo(TastyCastPanelView, (previous, next) => sameTastycast(previous.forecast, next.forecast))

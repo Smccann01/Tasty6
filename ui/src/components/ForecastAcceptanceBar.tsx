@@ -35,10 +35,16 @@ export function ForecastAcceptanceBar({ acceptance }: { acceptance?: ForecastAcc
           </div>
         ))}
       </div>
-      <div className="acceptance-reasons">
+      <div className="acceptance-disposition">
         <span>{(acceptance.authority ?? acceptance.disposition).replaceAll('_', ' ')}</span>
-        <small>{acceptance.reasonCodes.map(label).join(' · ')}</small>
       </div>
+      {acceptance.reasonCodes.length > 0 && (
+        <div className="acceptance-reasons">
+          {acceptance.reasonCodes.map((code) => (
+            <small key={code}>{label(code)}</small>
+          ))}
+        </div>
+      )}
     </section>
   )
 }
