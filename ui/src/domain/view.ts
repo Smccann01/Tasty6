@@ -766,6 +766,11 @@ export interface CompatibilityCounterfactualPopulationView {
   pending: number
 }
 
+export interface AdmissionExplorationPopulationView extends CompatibilityCounterfactualPopulationView {
+  censored: number
+  promotionState: 'SHADOW_ONLY_COLLECTING_EVIDENCE' | 'REVIEW_ELIGIBLE'
+}
+
 export interface ControlPlanePolicyView {
   bundleVersion: string
   bundleHash: string
@@ -859,6 +864,7 @@ export interface ControlPlaneView {
     state: 'SUBMITTED' | 'ACKNOWLEDGED' | 'PARTIALLY_FILLED'
   }>
   compatibilityCounterfactualPopulation?: CompatibilityCounterfactualPopulationView
+  admissionExplorationPopulation?: AdmissionExplorationPopulationView
   fastEntry?: FastEntryControlView
   operator: {
     authority: 'READ_ONLY' | 'AUDITED_SIM_OPERATIONS'

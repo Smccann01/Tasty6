@@ -66,12 +66,12 @@ if [[ ! -f "${database}" ]]; then
   pass 'learning database is explicitly warming'
 else
   learning_schema="$(sqlite3 "${database}" "SELECT value FROM metadata WHERE key='schema_version';" 2>/dev/null)"
-  if [[ "${learning_schema}" == '9' ]]; then
-    pass 'learning schema is version 9'
-  elif [[ "${learning_schema}" =~ ^[1-8]$ ]]; then
-    pass "learning schema version ${learning_schema} is supported and will atomically migrate to version 9 at compilation"
+  if [[ "${learning_schema}" == '10' ]]; then
+    pass 'learning schema is version 10'
+  elif [[ "${learning_schema}" =~ ^([1-9])$ ]]; then
+    pass "learning schema version ${learning_schema} is supported and will atomically migrate to version 10 at compilation"
   else
-    fail 'learning database schema is not version 9 or a supported migration source'
+    fail 'learning database schema is not version 10 or a supported migration source'
   fi
 fi
 
@@ -140,6 +140,22 @@ elif jq -e '
   pass 'V4 campaign state is research-only and cannot self-promote'
 else
   fail 'V4 campaign state claims promotion or live authority'
+fi
+
+after_cost_edge="${learning_root}/after-cost-edge-shadow.json"
+if [[ ! -f "${after_cost_edge}" ]]; then
+  pass 'after-cost edge calibration is explicitly warming'
+elif jq -e '
+  .schemaVersion == 1
+  and .modelVersion == "TASTY6_AFTER_COST_EDGE_CALIBRATION_V1"
+  and .authority == "SHADOW_ONLY_NO_EXECUTION_AUTHORITY"
+  and .sourceLane == "ADMISSION_EXPLORATION"
+  and .minimumSamples >= 100 and .minimumEvidenceDays >= 5
+  and ([.segments[]?.status] | all(. == "INSUFFICIENT_EVIDENCE" or . == "NO_CONSERVATIVE_EDGE" or . == "REVIEW_ELIGIBLE"))
+' "${after_cost_edge}" >/dev/null 2>&1; then
+  pass 'after-cost edge calibration is shadow-only and cannot self-promote'
+else
+  fail 'after-cost edge calibration violates schema or research-only authority'
 fi
 
 if [[ -n "${operating_pins}" && -n "${research_pins}" \

@@ -31,7 +31,7 @@ use tasty6_tastycast::{
     JointPriceIvModelArtifact, ReturnQuantiles,
 };
 
-const LEARNING_SCHEMA_VERSION: u16 = 9;
+const LEARNING_SCHEMA_VERSION: u16 = 10;
 const MAX_FORECAST_EXAMPLES: i64 = 250_000;
 const MAX_FORECAST_EXAMPLES_PER_BUCKET: i64 = 5_000;
 const MAX_MODEL_FORECAST_EXAMPLES: i64 = 250_000;
@@ -55,6 +55,11 @@ const CONDITIONAL_HAZARD_MODEL_VERSION: &str = "TASTYCAST_FEATURE_CONDITIONED_ST
 const CONDITIONAL_HAZARD_MINIMUM_ROWS: usize = 100;
 const CONDITIONAL_HAZARD_MAXIMUM_STUMPS: usize = 32;
 const CONDITIONAL_HAZARD_LEARNING_RATE: f64 = 0.20;
+const AFTER_COST_EDGE_VERSION: &str = "TASTY6_AFTER_COST_EDGE_CALIBRATION_V1";
+const AFTER_COST_EDGE_AUTHORITY: &str = "SHADOW_ONLY_NO_EXECUTION_AUTHORITY";
+const AFTER_COST_EDGE_MINIMUM_SAMPLES: u64 = 100;
+const AFTER_COST_EDGE_MINIMUM_DAYS: u64 = 5;
+const AFTER_COST_EDGE_PRIOR_STRENGTH: f64 = 20.0;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -169,6 +174,53 @@ struct StrikeModelComparison {
     challenger_touch_time_mae_seconds: Option<f64>,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AfterCostEdgeArtifact {
+    schema_version: u16,
+    model_version: &'static str,
+    authority: &'static str,
+    generated_at: DateTime<Utc>,
+    source_lane: &'static str,
+    minimum_samples: u64,
+    minimum_evidence_days: u64,
+    segments: Vec<AfterCostEdgeSegment>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AfterCostEdgeSegment {
+    segment: String,
+    hierarchy: String,
+    samples: u64,
+    evidence_days: u64,
+    wins: u64,
+    win_rate: f64,
+    mean_after_cost_pnl_micros: f64,
+    average_win_micros: Option<f64>,
+    average_loss_micros: Option<f64>,
+    mean_modeled_probability_profit: Option<f64>,
+    mean_calibrated_probability_profit: Option<f64>,
+    shrunk_after_cost_edge_micros: f64,
+    conservative_edge_lower_95_micros: Option<f64>,
+    status: &'static str,
+}
+
+#[derive(Default)]
+struct AfterCostEdgeAccumulator {
+    hierarchy: String,
+    days: BTreeSet<String>,
+    pnls: Vec<f64>,
+    wins: u64,
+    win_sum: f64,
+    losses: u64,
+    loss_sum: f64,
+    modeled_pop_sum: f64,
+    modeled_pop_count: u64,
+    calibrated_pop_sum: f64,
+    calibrated_pop_count: u64,
+}
+
 #[allow(clippy::too_many_lines)]
 fn main() -> Result<()> {
     let arguments = Arguments::parse();
@@ -231,6 +283,7 @@ fn main() -> Result<()> {
     rebuild_competing_risk_model(&connection, &arguments.learning_root, &database)?;
     rebuild_barrier_router(&connection, &arguments.learning_root, &database)?;
     rebuild_joint_price_iv_model(&connection, &arguments.learning_root, &database)?;
+    publish_after_cost_edge_artifact(&connection, &arguments.learning_root)?;
     let strike_evidence = strike_model_evidence_report(&connection, &strike_campaign)?;
     atomic_json(
         &arguments.learning_root.join("strike-model-evidence.json"),
@@ -523,6 +576,16 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
            structure_family TEXT NOT NULL DEFAULT '',
            barrier_distance_bucket TEXT NOT NULL DEFAULT '',
            objective TEXT NOT NULL DEFAULT '',
+           lane TEXT NOT NULL DEFAULT 'COMPATIBILITY',
+           modeled_probability_profit REAL,
+           calibrated_probability_profit REAL,
+           modeled_expected_pnl_micros REAL,
+           stressed_expected_pnl_micros REAL,
+           entry_expected_return_on_risk REAL,
+           liquidity_score REAL,
+           fill_uncertainty_micros INTEGER,
+           horizon_seconds INTEGER,
+           regime TEXT NOT NULL DEFAULT '',
            sample_rank INTEGER NOT NULL,
            evidence_payload_zstd BLOB NOT NULL
          );
@@ -784,6 +847,32 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
              UPDATE metadata SET value='9' WHERE key='schema_version';",
         )?;
         "9".clone_into(&mut schema);
+    }
+    if schema == "9" {
+        for (column, definition) in [
+            ("lane", "TEXT NOT NULL DEFAULT 'COMPATIBILITY'"),
+            ("modeled_probability_profit", "REAL"),
+            ("calibrated_probability_profit", "REAL"),
+            ("modeled_expected_pnl_micros", "REAL"),
+            ("stressed_expected_pnl_micros", "REAL"),
+            ("entry_expected_return_on_risk", "REAL"),
+            ("liquidity_score", "REAL"),
+            ("fill_uncertainty_micros", "INTEGER"),
+            ("horizon_seconds", "INTEGER"),
+            ("regime", "TEXT NOT NULL DEFAULT ''"),
+        ] {
+            add_column_if_missing(
+                connection,
+                "counterfactual_trade_examples",
+                column,
+                definition,
+            )?;
+        }
+        connection.execute(
+            "UPDATE metadata SET value='10' WHERE key='schema_version'",
+            [],
+        )?;
+        "10".clone_into(&mut schema);
     }
     if schema != LEARNING_SCHEMA_VERSION.to_string() {
         bail!("learning database schema {schema} is unsupported")
@@ -1572,7 +1661,11 @@ fn import_counterfactual_journals(connection: &Connection, session_root: &Path) 
         let mut reader = JournalReader::open(&journal)?;
         while let Some(record) = reader.read_next()? {
             let event = record.to_event()?;
-            if event.event_type != "COUNTERFACTUAL_COMPATIBILITY_TRADE_OUTCOME" {
+            if !matches!(
+                event.event_type.as_str(),
+                "COUNTERFACTUAL_COMPATIBILITY_TRADE_OUTCOME"
+                    | "COUNTERFACTUAL_RESEARCH_TRADE_OUTCOME"
+            ) {
                 continue;
             }
             let payload = &event.payload;
@@ -1582,6 +1675,7 @@ fn import_counterfactual_journals(connection: &Connection, session_root: &Path) 
             let counterfactual_id = required_string(payload, "counterfactualId")?;
             let opened_at = required_string(payload, "openedAt")?;
             let sampling = payload.get("sampling").unwrap_or(&Value::Null);
+            let entry = payload.get("entryEvidence").unwrap_or(&Value::Null);
             connection.execute(
                 "INSERT INTO counterfactual_trade_examples(
                    counterfactual_id,compatibility_id,trading_date,symbol,structure,
@@ -1589,8 +1683,12 @@ fn import_counterfactual_journals(connection: &Connection, session_root: &Path) 
                    exit_trigger,maximum_loss_micros,campaign_id,eligible_rejected_count,
                    eligible_stratum_count,sampled_count,inclusion_probability,
                    sampling_policy_version,sampling_hash,structure_family,
-                   barrier_distance_bucket,objective,sample_rank,evidence_payload_zstd
-                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   barrier_distance_bucket,objective,lane,modeled_probability_profit,
+                   calibrated_probability_profit,modeled_expected_pnl_micros,
+                   stressed_expected_pnl_micros,entry_expected_return_on_risk,
+                   liquidity_score,fill_uncertainty_micros,horizon_seconds,regime,
+                   sample_rank,evidence_payload_zstd
+                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                  ON CONFLICT(counterfactual_id) DO UPDATE SET
                    result=excluded.result,pnl_micros=excluded.pnl_micros,
                    return_on_defined_risk=excluded.return_on_defined_risk,
@@ -1605,6 +1703,16 @@ fn import_counterfactual_journals(connection: &Connection, session_root: &Path) 
                    structure_family=excluded.structure_family,
                    barrier_distance_bucket=excluded.barrier_distance_bucket,
                    objective=excluded.objective,
+                   lane=excluded.lane,
+                   modeled_probability_profit=excluded.modeled_probability_profit,
+                   calibrated_probability_profit=excluded.calibrated_probability_profit,
+                   modeled_expected_pnl_micros=excluded.modeled_expected_pnl_micros,
+                   stressed_expected_pnl_micros=excluded.stressed_expected_pnl_micros,
+                   entry_expected_return_on_risk=excluded.entry_expected_return_on_risk,
+                   liquidity_score=excluded.liquidity_score,
+                   fill_uncertainty_micros=excluded.fill_uncertainty_micros,
+                   horizon_seconds=excluded.horizon_seconds,
+                   regime=excluded.regime,
                    evidence_payload_zstd=excluded.evidence_payload_zstd",
                 params![
                     counterfactual_id,
@@ -1661,6 +1769,30 @@ fn import_counterfactual_journals(connection: &Connection, session_root: &Path) 
                         .get("objective")
                         .and_then(Value::as_str)
                         .unwrap_or(""),
+                    payload
+                        .get("lane")
+                        .and_then(Value::as_str)
+                        .unwrap_or("COMPATIBILITY"),
+                    entry
+                        .get("modeledProbabilityProfit")
+                        .and_then(Value::as_f64),
+                    entry
+                        .get("calibratedProbabilityProfit")
+                        .and_then(Value::as_f64),
+                    entry
+                        .get("modeledExpectedPnlMicros")
+                        .and_then(Value::as_f64),
+                    entry
+                        .get("stressedExpectedPnlMicros")
+                        .and_then(Value::as_f64),
+                    entry.get("expectedReturnOnRisk").and_then(Value::as_f64),
+                    entry.get("liquidityScore").and_then(Value::as_f64),
+                    entry.get("fillUncertaintyMicros").and_then(Value::as_i64),
+                    entry
+                        .get("horizonSeconds")
+                        .and_then(Value::as_u64)
+                        .and_then(|value| i64::try_from(value).ok()),
+                    entry.get("regime").and_then(Value::as_str).unwrap_or(""),
                     sample_rank(counterfactual_id),
                     zstd_json(payload)?,
                 ],
@@ -1669,6 +1801,157 @@ fn import_counterfactual_journals(connection: &Connection, session_root: &Path) 
         }
     }
     Ok(imported)
+}
+
+impl AfterCostEdgeAccumulator {
+    fn observe(
+        &mut self,
+        trading_date: &str,
+        pnl_micros: f64,
+        modeled_pop: Option<f64>,
+        calibrated_pop: Option<f64>,
+    ) {
+        self.days.insert(trading_date.to_owned());
+        self.pnls.push(pnl_micros);
+        if pnl_micros > 0.0 {
+            self.wins = self.wins.saturating_add(1);
+            self.win_sum += pnl_micros;
+        } else if pnl_micros < 0.0 {
+            self.losses = self.losses.saturating_add(1);
+            self.loss_sum += pnl_micros;
+        }
+        if let Some(value) = modeled_pop.filter(|value| value.is_finite()) {
+            self.modeled_pop_sum += value;
+            self.modeled_pop_count = self.modeled_pop_count.saturating_add(1);
+        }
+        if let Some(value) = calibrated_pop.filter(|value| value.is_finite()) {
+            self.calibrated_pop_sum += value;
+            self.calibrated_pop_count = self.calibrated_pop_count.saturating_add(1);
+        }
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn sample_variance(values: &[f64], mean: f64) -> f64 {
+    if values.len() < 2 {
+        return 0.0;
+    }
+    values
+        .iter()
+        .map(|value| (value - mean).powi(2))
+        .sum::<f64>()
+        / (values.len() - 1) as f64
+}
+
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn publish_after_cost_edge_artifact(connection: &Connection, learning_root: &Path) -> Result<()> {
+    let mut statement = connection.prepare(
+        "SELECT trading_date,structure,COALESCE(horizon_seconds,0),COALESCE(regime,''),
+                pnl_micros,modeled_probability_profit,calibrated_probability_profit
+         FROM counterfactual_trade_examples
+         WHERE lane='ADMISSION_EXPLORATION' AND result!='CENSORED'
+         ORDER BY trading_date,counterfactual_id",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, Option<f64>>(5)?,
+                row.get::<_, Option<f64>>(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut accumulators = BTreeMap::<String, AfterCostEdgeAccumulator>::new();
+    for (date, structure, horizon, regime, pnl, modeled_pop, calibrated_pop) in rows {
+        let keys = [
+            ("GLOBAL".to_owned(), "GLOBAL"),
+            (format!("STRUCTURE/{structure}"), "STRUCTURE"),
+            (
+                format!("STRUCTURE_HORIZON/{structure}/{horizon}"),
+                "STRUCTURE_HORIZON",
+            ),
+            (
+                format!("STRUCTURE_HORIZON_REGIME/{structure}/{horizon}/{regime}"),
+                "STRUCTURE_HORIZON_REGIME",
+            ),
+        ];
+        for (key, hierarchy) in keys {
+            let accumulator = accumulators.entry(key).or_default();
+            hierarchy.clone_into(&mut accumulator.hierarchy);
+            accumulator.observe(&date, pnl as f64, modeled_pop, calibrated_pop);
+        }
+    }
+    let (global_mean, global_variance) = accumulators.get("GLOBAL").map_or((0.0, 0.0), |row| {
+        let mean = row.pnls.iter().sum::<f64>() / row.pnls.len().max(1) as f64;
+        (mean, sample_variance(&row.pnls, mean))
+    });
+    let mut segments = accumulators
+        .into_iter()
+        .map(|(segment, row)| {
+            let samples = u64::try_from(row.pnls.len()).unwrap_or(u64::MAX);
+            let evidence_days = u64::try_from(row.days.len()).unwrap_or(u64::MAX);
+            let mean = row.pnls.iter().sum::<f64>() / row.pnls.len().max(1) as f64;
+            let variance = sample_variance(&row.pnls, mean);
+            let shrunk = if row.hierarchy == "GLOBAL" {
+                mean
+            } else {
+                (mean * samples as f64 + global_mean * AFTER_COST_EDGE_PRIOR_STRENGTH)
+                    / (samples as f64 + AFTER_COST_EDGE_PRIOR_STRENGTH)
+            };
+            let uncertainty_variance = if variance > 0.0 {
+                variance
+            } else {
+                global_variance
+            };
+            let conservative = (samples > 1)
+                .then(|| shrunk - 1.96 * (uncertainty_variance / samples as f64).sqrt());
+            let status = if samples < AFTER_COST_EDGE_MINIMUM_SAMPLES
+                || evidence_days < AFTER_COST_EDGE_MINIMUM_DAYS
+            {
+                "INSUFFICIENT_EVIDENCE"
+            } else if conservative.is_some_and(|edge| edge > 0.0) {
+                "REVIEW_ELIGIBLE"
+            } else {
+                "NO_CONSERVATIVE_EDGE"
+            };
+            AfterCostEdgeSegment {
+                segment,
+                hierarchy: row.hierarchy,
+                samples,
+                evidence_days,
+                wins: row.wins,
+                win_rate: row.wins as f64 / samples.max(1) as f64,
+                mean_after_cost_pnl_micros: mean,
+                average_win_micros: (row.wins > 0).then(|| row.win_sum / row.wins as f64),
+                average_loss_micros: (row.losses > 0).then(|| row.loss_sum / row.losses as f64),
+                mean_modeled_probability_profit: (row.modeled_pop_count > 0)
+                    .then(|| row.modeled_pop_sum / row.modeled_pop_count as f64),
+                mean_calibrated_probability_profit: (row.calibrated_pop_count > 0)
+                    .then(|| row.calibrated_pop_sum / row.calibrated_pop_count as f64),
+                shrunk_after_cost_edge_micros: shrunk,
+                conservative_edge_lower_95_micros: conservative,
+                status,
+            }
+        })
+        .collect::<Vec<_>>();
+    segments.sort_by(|left, right| left.segment.cmp(&right.segment));
+    atomic_json(
+        &learning_root.join("after-cost-edge-shadow.json"),
+        &AfterCostEdgeArtifact {
+            schema_version: 1,
+            model_version: AFTER_COST_EDGE_VERSION,
+            authority: AFTER_COST_EDGE_AUTHORITY,
+            generated_at: Utc::now(),
+            source_lane: "ADMISSION_EXPLORATION",
+            minimum_samples: AFTER_COST_EDGE_MINIMUM_SAMPLES,
+            minimum_evidence_days: AFTER_COST_EDGE_MINIMUM_DAYS,
+            segments,
+        },
+    )
 }
 
 fn realized_barrier_touch(
@@ -4356,7 +4639,8 @@ mod tests {
     }
 
     #[test]
-    fn research_only_counterfactual_outcomes_enter_the_bounded_learning_store() {
+    #[allow(clippy::too_many_lines)]
+    fn admission_exploration_outcomes_enter_the_bounded_learning_store() {
         let directory = tempdir().unwrap();
         let session_root = directory.path().join("session");
         let journal_path = session_root.join("engine/runs/run-1/compatibility-counterfactuals.t6j");
@@ -4365,7 +4649,7 @@ mod tests {
         let event_id = EventId::derived("counterfactual-import-test");
         let event = EventEnvelope {
             event_id,
-            event_type: "COUNTERFACTUAL_COMPATIBILITY_TRADE_OUTCOME".to_owned(),
+            event_type: "COUNTERFACTUAL_RESEARCH_TRADE_OUTCOME".to_owned(),
             schema_version: 1,
             session_id: SessionId::derived("counterfactual-import-test"),
             causation_id: None,
@@ -4391,6 +4675,18 @@ mod tests {
                 "result":"WIN",
                 "exitTrigger":"PROFIT_TARGET",
                 "maximumLossMicros":100_000_000,
+                "lane":"ADMISSION_EXPLORATION",
+                "entryEvidence": {
+                    "modeledProbabilityProfit":0.62,
+                    "calibratedProbabilityProfit":0.16,
+                    "modeledExpectedPnlMicros":8_000_000.0,
+                    "stressedExpectedPnlMicros":3_000_000.0,
+                    "expectedReturnOnRisk":0.08,
+                    "liquidityScore":72.0,
+                    "fillUncertaintyMicros":4_000_000,
+                    "horizonSeconds":300,
+                    "regime":"TREND_UP"
+                },
                 "sampling": {
                     "campaignId":"TASTYCAST_V3_1_CAMPAIGN_001",
                     "eligibleRejectedCount":42,
@@ -4422,17 +4718,39 @@ mod tests {
             count_rows(&connection, "counterfactual_trade_examples").unwrap(),
             1
         );
-        let imported: (String, i64, f64) = connection
+        let imported: (String, i64, f64, String, f64, f64) = connection
             .query_row(
-                "SELECT campaign_id,eligible_rejected_count,inclusion_probability
+                "SELECT campaign_id,eligible_rejected_count,inclusion_probability,lane,
+                        modeled_probability_profit,calibrated_probability_profit
                  FROM counterfactual_trade_examples",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
             )
             .unwrap();
         assert_eq!(imported.0, "TASTYCAST_V3_1_CAMPAIGN_001");
         assert_eq!(imported.1, 42);
         assert!((imported.2 - 1.0 / 21.0).abs() < f64::EPSILON);
+        assert_eq!(imported.3, "ADMISSION_EXPLORATION");
+        assert!((imported.4 - 0.62).abs() < f64::EPSILON);
+        assert!((imported.5 - 0.16).abs() < f64::EPSILON);
+
+        publish_after_cost_edge_artifact(&connection, directory.path()).unwrap();
+        let artifact: Value = serde_json::from_slice(
+            &fs::read(directory.path().join("after-cost-edge-shadow.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(artifact["authority"], AFTER_COST_EDGE_AUTHORITY);
+        assert_eq!(artifact["sourceLane"], "ADMISSION_EXPLORATION");
+        assert_eq!(artifact["segments"][0]["status"], "INSUFFICIENT_EVIDENCE");
     }
 
     #[test]
@@ -4447,7 +4765,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(schema, "9");
+        assert_eq!(schema, LEARNING_SCHEMA_VERSION.to_string());
         for index in 1..=12 {
             let date = format!("2026-09-{index:02}");
             let forecast_id = format!("forecast-{index}");

@@ -28,10 +28,10 @@ use tasty6_options::{
     CompatibilityObjective, ContractProjectionInput, ContractUiProjection, ExitPolicy,
     ForecastCompatibilityActivation, ForecastCompatibilityPolicy, ForecastCompatibilitySummary,
     ForecastFit, GreekExposure, GreekScenario, LegSide, ModelAuthority, OptionAnalyticsSnapshot,
-    OptionModelPolicy, OptionQuote, OptionRight, PriceEffect, SIM_POP_CALIBRATION_VERSION,
-    ScenarioPath, ScenarioSet, ScenarioStep, SpreadCandidate, SpreadEvaluation,
-    SpreadGenerationConfig, SpreadKind, StrategyOpportunityUiView, TradeDirection,
-    TradeQualificationInput, TradeQualificationPolicy, apply_barrier_calibration,
+    OptionModelPolicy, OptionQuote, OptionRight, PriceEffect, QualificationDisposition,
+    SIM_POP_CALIBRATION_VERSION, ScenarioPath, ScenarioSet, ScenarioStep, SpreadCandidate,
+    SpreadEvaluation, SpreadGenerationConfig, SpreadKind, StrategyOpportunityUiView,
+    TradeDirection, TradeQualificationInput, TradeQualificationPolicy, apply_barrier_calibration,
     apply_forecast_cycle, assess_forecast_compatibility, evaluate_spreads, fit_sim_pop_curve,
     generate_spreads, model_option_scenario, project_contracts_for_ui,
     project_strategy_opportunities, project_uncalibrated_spreads_for_ui, qualify_trade,
@@ -92,12 +92,19 @@ const RESEARCH_TRADE_ARCHIVE_LIMIT: usize = 50_000;
 const MAX_RESEARCH_TRADE_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_STRIKE_EVIDENCE_REPORT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_COUNTERFACTUAL_CANDIDATES_PER_FORECAST: usize = 2;
+const MAX_ADMISSION_EXPLORATION_CANDIDATES_PER_FORECAST: usize = 1;
 const MAX_COUNTERFACTUAL_OPEN_OR_PENDING: usize = 8;
+const MAX_ADMISSION_EXPLORATION_OPEN_OR_PENDING: usize = 4;
 const MAX_COUNTERFACTUAL_SEEN: usize = 5_000;
 const COUNTERFACTUAL_POLICY_VERSION: &str = "TASTY6_COMPATIBILITY_COUNTERFACTUAL_V1";
 const COUNTERFACTUAL_AUTHORITY: &str = "RESEARCH_ONLY_NO_EXECUTION_AUTHORITY";
 const STRIKE_CAMPAIGN_ID: &str = "TASTYCAST_V3_1_CAMPAIGN_001";
 const COUNTERFACTUAL_SAMPLING_POLICY_VERSION: &str = "TASTY6_COUNTERFACTUAL_STRATIFIED_HASH_V2";
+const ADMISSION_EXPLORATION_CAMPAIGN_ID: &str = "TASTY6_ADMISSION_EXPLORATION_001";
+const ADMISSION_EXPLORATION_POLICY_VERSION: &str = "TASTY6_ADMISSION_EXPLORATION_V1";
+const ADMISSION_EXPLORATION_SAMPLING_POLICY_VERSION: &str =
+    "TASTY6_ADMISSION_EXPLORATION_BEST_EDGE_V1";
+const ADMISSION_EXPLORATION_POP_CEILING: f64 = 0.55;
 const FAST_WAVE_RUNTIME_VERSION: &str = "FAST_WAVE_RUNTIME_V2_TWO_CLOCK";
 const FAST_WAVE_DECISION_HISTORY_LIMIT: usize = 256;
 const FAST_WAVE_PENDING_AUDIT_LIMIT: usize = 4_096;
@@ -548,6 +555,39 @@ struct CounterfactualCandidate {
     compatibility_id: String,
     candidate: SpreadCandidate,
     sampling: CounterfactualSamplingMetadata,
+    lane: CounterfactualLane,
+    entry_evidence: CounterfactualEntryEvidence,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum CounterfactualLane {
+    #[default]
+    Compatibility,
+    AdmissionExploration,
+}
+
+impl CounterfactualLane {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Compatibility => "COMPATIBILITY",
+            Self::AdmissionExploration => "ADMISSION_EXPLORATION",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CounterfactualEntryEvidence {
+    modeled_probability_profit: f64,
+    calibrated_probability_profit: Option<f64>,
+    modeled_expected_pnl_micros: f64,
+    stressed_expected_pnl_micros: Option<f64>,
+    expected_return_on_risk: f64,
+    liquidity_score: f64,
+    fill_uncertainty_micros: i64,
+    horizon_seconds: u32,
+    regime: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -655,6 +695,135 @@ fn select_counterfactual_samples(
         }
     }
     selected
+}
+
+fn counterfactual_regime(projection: &ReplayUiProjection) -> String {
+    projection
+        .tastycast
+        .as_ref()
+        .and_then(|forecast| forecast.get("regime"))
+        .and_then(Value::as_str)
+        .unwrap_or("UNKNOWN")
+        .to_owned()
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn counterfactual_entry_evidence(
+    evaluation: &SpreadEvaluation,
+    opportunity: Option<&StrategyOpportunityUiView>,
+    horizon_seconds: u32,
+    regime: &str,
+) -> CounterfactualEntryEvidence {
+    CounterfactualEntryEvidence {
+        modeled_probability_profit: evaluation.probability_profit,
+        calibrated_probability_profit: evaluation
+            .calibration
+            .as_ref()
+            .map(|calibration| calibration.calibrated_probability_profit),
+        modeled_expected_pnl_micros: evaluation.expected_pnl_micros,
+        stressed_expected_pnl_micros: opportunity
+            .and_then(|item| item.trade_qualification.as_ref())
+            .and_then(|qualification| dollars_to_micros(qualification.stressed_expected_pnl).ok())
+            .map(|value| value as f64),
+        expected_return_on_risk: evaluation.expected_return_on_risk,
+        liquidity_score: opportunity.map_or(0.0, |item| item.liquidity_score),
+        fill_uncertainty_micros: opportunity
+            .and_then(|item| dollars_to_micros(item.fill_uncertainty).ok())
+            .unwrap_or(i64::MAX),
+        horizon_seconds,
+        regime: regime.to_owned(),
+    }
+}
+
+/// Builds one bounded, deterministic research-only sample from candidates that passed every
+/// shadow economics/freshness check but would be rejected by the operating calibrated-POP floor.
+/// This lane cannot submit to the authoritative SIM book; it exists to learn whether the POP
+/// calibration is suppressing genuinely positive after-cost expectancy.
+#[allow(clippy::cast_precision_loss)]
+fn select_admission_exploration_samples(
+    projection: &ReplayUiProjection,
+    opportunities: &[StrategyOpportunityUiView],
+    evaluations: &[SpreadEvaluation],
+) -> Vec<CounterfactualCandidate> {
+    let horizon_seconds = projection.horizon_minutes.unwrap_or(5).saturating_mul(60);
+    let regime = counterfactual_regime(projection);
+    let acceptance_id =
+        forecast_acceptance_id(projection).unwrap_or("RESEARCH_CONTROL_NO_ACCEPTED_FORECAST");
+    let mut eligible = opportunities
+        .iter()
+        .filter(|opportunity| {
+            opportunity
+                .trade_qualification
+                .as_ref()
+                .is_some_and(|result| result.disposition == QualificationDisposition::ShadowPass)
+                && opportunity
+                    .calibrated_probability_profit
+                    .is_some_and(|probability| probability < ADMISSION_EXPLORATION_POP_CEILING)
+        })
+        .filter_map(|opportunity| {
+            evaluations
+                .iter()
+                .find(|evaluation| {
+                    evaluation.candidate.candidate_id.to_string() == opportunity.candidate_id
+                })
+                .map(|evaluation| (opportunity, evaluation))
+        })
+        .collect::<Vec<_>>();
+    eligible.sort_by(|(left, _), (right, _)| {
+        let left_edge = left
+            .trade_qualification
+            .as_ref()
+            .map_or(f64::NEG_INFINITY, |value| value.stressed_expected_pnl);
+        let right_edge = right
+            .trade_qualification
+            .as_ref()
+            .map_or(f64::NEG_INFINITY, |value| value.stressed_expected_pnl);
+        right_edge
+            .total_cmp(&left_edge)
+            .then_with(|| left.candidate_id.cmp(&right.candidate_id))
+    });
+    let eligible_count = eligible.len();
+    let take = eligible_count.min(MAX_ADMISSION_EXPLORATION_CANDIDATES_PER_FORECAST);
+    eligible
+        .into_iter()
+        .take(take)
+        .map(|(opportunity, evaluation)| {
+            let compatibility_id = format!(
+                "ADMISSION_EXPLORATION/{acceptance_id}/{}",
+                opportunity.candidate_id
+            );
+            let sampling_hash = hex::encode(Sha256::digest(
+                format!(
+                    "{ADMISSION_EXPLORATION_CAMPAIGN_ID}|{compatibility_id}|{ADMISSION_EXPLORATION_SAMPLING_POLICY_VERSION}"
+                )
+                .as_bytes(),
+            ));
+            CounterfactualCandidate {
+                compatibility_id,
+                candidate: evaluation.candidate.clone(),
+                sampling: CounterfactualSamplingMetadata {
+                    campaign_id: ADMISSION_EXPLORATION_CAMPAIGN_ID.to_owned(),
+                    eligible_rejected_count: u64::try_from(eligible_count).unwrap_or(u64::MAX),
+                    eligible_stratum_count: u64::try_from(eligible_count).unwrap_or(u64::MAX),
+                    sampled_count: u64::try_from(take).unwrap_or(u64::MAX),
+                    inclusion_probability: take as f64 / eligible_count as f64,
+                    sampling_policy_version: ADMISSION_EXPLORATION_SAMPLING_POLICY_VERSION
+                        .to_owned(),
+                    sampling_hash,
+                    structure_family: opportunity.kind.to_owned(),
+                    barrier_distance_bucket: "NOT_APPLICABLE".to_owned(),
+                    objective: "CALIBRATE_AFTER_COST_EDGE".to_owned(),
+                },
+                lane: CounterfactualLane::AdmissionExploration,
+                entry_evidence: counterfactual_entry_evidence(
+                    evaluation,
+                    Some(opportunity),
+                    horizon_seconds,
+                    &regime,
+                ),
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone)]
@@ -1045,6 +1214,10 @@ struct CounterfactualOrderEvidence {
     candidate: SpreadCandidate,
     #[serde(default)]
     sampling: CounterfactualSamplingMetadata,
+    #[serde(default)]
+    lane: CounterfactualLane,
+    #[serde(default)]
+    entry_evidence: CounterfactualEntryEvidence,
     events: Vec<SimExecutionEvent>,
 }
 
@@ -1054,6 +1227,10 @@ struct CounterfactualPositionEvidence {
     position: ManagedPosition,
     #[serde(default)]
     sampling: CounterfactualSamplingMetadata,
+    #[serde(default)]
+    lane: CounterfactualLane,
+    #[serde(default)]
+    entry_evidence: CounterfactualEntryEvidence,
     last_manager_second: Option<i64>,
 }
 
@@ -1079,6 +1256,10 @@ struct CounterfactualTradeOutcome {
     policy_version: String,
     sampling_policy: String,
     sampling: CounterfactualSamplingMetadata,
+    #[serde(default)]
+    lane: CounterfactualLane,
+    #[serde(default)]
+    entry_evidence: CounterfactualEntryEvidence,
     authority: String,
 }
 
@@ -1090,12 +1271,22 @@ struct CounterfactualRuntime {
     positions: BTreeMap<String, CounterfactualPositionEvidence>,
     opened_orders: BTreeSet<SimulationOrderId>,
     seen_compatibility_ids: BTreeSet<String>,
+    #[serde(default)]
+    seen_admission_exploration_ids: BTreeSet<String>,
     pending_outcomes: Vec<CounterfactualTradeOutcome>,
     submitted: u64,
     filled: u64,
     completed: u64,
     #[serde(default)]
     censored: u64,
+    #[serde(default)]
+    admission_exploration_submitted: u64,
+    #[serde(default)]
+    admission_exploration_filled: u64,
+    #[serde(default)]
+    admission_exploration_completed: u64,
+    #[serde(default)]
+    admission_exploration_censored: u64,
 }
 
 fn simulation_fill_policy(policy_version: &str) -> SimFillPolicy {
@@ -1124,11 +1315,16 @@ fn default_counterfactual_runtime() -> CounterfactualRuntime {
         positions: BTreeMap::new(),
         opened_orders: BTreeSet::new(),
         seen_compatibility_ids: BTreeSet::new(),
+        seen_admission_exploration_ids: BTreeSet::new(),
         pending_outcomes: Vec::new(),
         submitted: 0,
         filled: 0,
         completed: 0,
         censored: 0,
+        admission_exploration_submitted: 0,
+        admission_exploration_filled: 0,
+        admission_exploration_completed: 0,
+        admission_exploration_censored: 0,
     }
 }
 
@@ -1738,23 +1934,78 @@ impl LiveSimulationRuntime {
             return Ok(());
         };
         for item in candidates {
-            let pending_orders = self
+            let lane_pending_orders = self
                 .counterfactual
                 .orders
-                .keys()
-                .filter(|order_id| !self.counterfactual.opened_orders.contains(order_id))
+                .iter()
+                .filter(|(order_id, order)| {
+                    order.lane == item.lane && !self.counterfactual.opened_orders.contains(order_id)
+                })
                 .count();
-            if self.counterfactual.seen_compatibility_ids.len() >= MAX_COUNTERFACTUAL_SEEN
-                || pending_orders + self.counterfactual.positions.len()
-                    >= MAX_COUNTERFACTUAL_OPEN_OR_PENDING
-                || !self
-                    .counterfactual
-                    .seen_compatibility_ids
-                    .insert(item.compatibility_id.clone())
+            let lane_open_positions = self
+                .counterfactual
+                .positions
+                .values()
+                .filter(|position| position.lane == item.lane)
+                .count();
+            let (seen_count, already_seen, lane_capacity) = match item.lane {
+                CounterfactualLane::Compatibility => (
+                    self.counterfactual.seen_compatibility_ids.len(),
+                    self.counterfactual
+                        .seen_compatibility_ids
+                        .contains(&item.compatibility_id),
+                    MAX_COUNTERFACTUAL_OPEN_OR_PENDING,
+                ),
+                CounterfactualLane::AdmissionExploration => (
+                    self.counterfactual.seen_admission_exploration_ids.len(),
+                    self.counterfactual
+                        .seen_admission_exploration_ids
+                        .contains(&item.compatibility_id),
+                    MAX_ADMISSION_EXPLORATION_OPEN_OR_PENDING,
+                ),
+            };
+            if seen_count >= MAX_COUNTERFACTUAL_SEEN
+                || lane_pending_orders + lane_open_positions >= lane_capacity
+                || already_seen
             {
                 continue;
             }
             let candidate = &item.candidate;
+            if item.lane == CounterfactualLane::AdmissionExploration
+                && (self.teacher.avoids_symbol(&candidate.underlying_symbol, at)
+                    || self.teacher.avoids_structure(
+                        &candidate.underlying_symbol,
+                        candidate.kind,
+                        at,
+                    )
+                    || item.entry_evidence.modeled_probability_profit < 0.55
+                    || item.entry_evidence.modeled_expected_pnl_micros <= 0.0
+                    || item.entry_evidence.expected_return_on_risk < 0.02
+                    || item.entry_evidence.liquidity_score < 50.0
+                    || item
+                        .entry_evidence
+                        .stressed_expected_pnl_micros
+                        .is_none_or(|value| value <= 0.0)
+                    || item
+                        .entry_evidence
+                        .fill_uncertainty_micros
+                        .saturating_mul(10_000)
+                        > candidate.max_loss_micros.saturating_mul(1_500))
+            {
+                continue;
+            }
+            match item.lane {
+                CounterfactualLane::Compatibility => {
+                    self.counterfactual
+                        .seen_compatibility_ids
+                        .insert(item.compatibility_id.clone());
+                }
+                CounterfactualLane::AdmissionExploration => {
+                    self.counterfactual
+                        .seen_admission_exploration_ids
+                        .insert(item.compatibility_id.clone());
+                }
+            }
             let limit = match candidate.price_effect {
                 PriceEffect::Debit => candidate.entry_price_micros.saturating_add(10_000),
                 PriceEffect::Credit => candidate.entry_price_micros.saturating_sub(10_000),
@@ -1765,8 +2016,10 @@ impl LiveSimulationRuntime {
             let request = spread_order_request(
                 candidate,
                 MoverObservationId::derived(&format!(
-                    "compatibility-counterfactual/{}/{}",
-                    item.compatibility_id, at
+                    "research-counterfactual/{}/{}/{}",
+                    item.lane.label(),
+                    item.compatibility_id,
+                    at
                 )),
                 at,
                 1,
@@ -1782,10 +2035,22 @@ impl LiveSimulationRuntime {
                     compatibility_id: item.compatibility_id.clone(),
                     candidate: candidate.clone(),
                     sampling: item.sampling.clone(),
+                    lane: item.lane,
+                    entry_evidence: item.entry_evidence.clone(),
                     events: Vec::new(),
                 },
             );
-            self.counterfactual.submitted = self.counterfactual.submitted.saturating_add(1);
+            match item.lane {
+                CounterfactualLane::Compatibility => {
+                    self.counterfactual.submitted = self.counterfactual.submitted.saturating_add(1);
+                }
+                CounterfactualLane::AdmissionExploration => {
+                    self.counterfactual.admission_exploration_submitted = self
+                        .counterfactual
+                        .admission_exploration_submitted
+                        .saturating_add(1);
+                }
+            }
             self.consume_counterfactual_events(events)?;
         }
         Ok(())
@@ -1822,12 +2087,24 @@ impl LiveSimulationRuntime {
                 .events
                 .last()
                 .map_or_else(Utc::now, |event| event.occurred_at);
+            let policy_version = match order.lane {
+                CounterfactualLane::Compatibility => COUNTERFACTUAL_POLICY_VERSION,
+                CounterfactualLane::AdmissionExploration => ADMISSION_EXPLORATION_POLICY_VERSION,
+            };
             let policy = PositionPolicy {
-                policy_version: COUNTERFACTUAL_POLICY_VERSION.to_owned(),
+                policy_version: policy_version.to_owned(),
                 profit_target_return_on_risk: Some(0.30),
                 stop_loss_return_on_risk: Some(-0.20),
                 invalidation: None,
-                time_exit_at: Some(opened_at + ChronoDuration::minutes(15)),
+                time_exit_at: Some(
+                    opened_at
+                        + match order.lane {
+                            CounterfactualLane::Compatibility => ChronoDuration::minutes(15),
+                            CounterfactualLane::AdmissionExploration => ChronoDuration::seconds(
+                                i64::from(order.entry_evidence.horizon_seconds.clamp(90, 600)),
+                            ),
+                        },
+                ),
                 expiration_exit_at: None,
                 maximum_mark_age_ms: 2_000,
             };
@@ -1844,10 +2121,22 @@ impl LiveSimulationRuntime {
                     compatibility_id: order.compatibility_id.clone(),
                     position,
                     sampling: order.sampling.clone(),
+                    lane: order.lane,
+                    entry_evidence: order.entry_evidence.clone(),
                     last_manager_second: None,
                 },
             );
-            self.counterfactual.filled = self.counterfactual.filled.saturating_add(1);
+            match order.lane {
+                CounterfactualLane::Compatibility => {
+                    self.counterfactual.filled = self.counterfactual.filled.saturating_add(1);
+                }
+                CounterfactualLane::AdmissionExploration => {
+                    self.counterfactual.admission_exploration_filled = self
+                        .counterfactual
+                        .admission_exploration_filled
+                        .saturating_add(1);
+                }
+            }
         }
         Ok(())
     }
@@ -1913,7 +2202,7 @@ impl LiveSimulationRuntime {
                 self.counterfactual
                     .pending_outcomes
                     .push(CounterfactualTradeOutcome {
-                        schema_version: 1,
+                        schema_version: 2,
                         counterfactual_id: format!(
                             "COUNTERFACTUAL/{}/{}",
                             state.compatibility_id, position_id
@@ -1937,12 +2226,31 @@ impl LiveSimulationRuntime {
                         censor_reason: None,
                         exit_trigger: update.decision.trigger,
                         maximum_loss_micros: state.position.maximum_loss_micros,
-                        policy_version: COUNTERFACTUAL_POLICY_VERSION.to_owned(),
-                        sampling_policy: COUNTERFACTUAL_SAMPLING_POLICY_VERSION.to_owned(),
+                        policy_version: match state.lane {
+                            CounterfactualLane::Compatibility => COUNTERFACTUAL_POLICY_VERSION,
+                            CounterfactualLane::AdmissionExploration => {
+                                ADMISSION_EXPLORATION_POLICY_VERSION
+                            }
+                        }
+                        .to_owned(),
+                        sampling_policy: state.sampling.sampling_policy_version.clone(),
                         sampling: state.sampling.clone(),
+                        lane: state.lane,
+                        entry_evidence: state.entry_evidence.clone(),
                         authority: COUNTERFACTUAL_AUTHORITY.to_owned(),
                     });
-                self.counterfactual.completed = self.counterfactual.completed.saturating_add(1);
+                match state.lane {
+                    CounterfactualLane::Compatibility => {
+                        self.counterfactual.completed =
+                            self.counterfactual.completed.saturating_add(1);
+                    }
+                    CounterfactualLane::AdmissionExploration => {
+                        self.counterfactual.admission_exploration_completed = self
+                            .counterfactual
+                            .admission_exploration_completed
+                            .saturating_add(1);
+                    }
+                }
             }
         }
         let closed = self
@@ -1985,7 +2293,7 @@ impl LiveSimulationRuntime {
             self.counterfactual
                 .pending_outcomes
                 .push(CounterfactualTradeOutcome {
-                    schema_version: 1,
+                    schema_version: 2,
                     counterfactual_id: format!(
                         "COUNTERFACTUAL/{}/{}",
                         state.compatibility_id, position_id
@@ -2004,12 +2312,30 @@ impl LiveSimulationRuntime {
                     censor_reason: Some("RESEARCH_DATA_WITHDRAWN_ROSTER_EXIT".to_owned()),
                     exit_trigger: None,
                     maximum_loss_micros: state.position.maximum_loss_micros,
-                    policy_version: COUNTERFACTUAL_POLICY_VERSION.to_owned(),
-                    sampling_policy: COUNTERFACTUAL_SAMPLING_POLICY_VERSION.to_owned(),
+                    policy_version: match state.lane {
+                        CounterfactualLane::Compatibility => COUNTERFACTUAL_POLICY_VERSION,
+                        CounterfactualLane::AdmissionExploration => {
+                            ADMISSION_EXPLORATION_POLICY_VERSION
+                        }
+                    }
+                    .to_owned(),
+                    sampling_policy: state.sampling.sampling_policy_version.clone(),
                     sampling: state.sampling,
+                    lane: state.lane,
+                    entry_evidence: state.entry_evidence,
                     authority: COUNTERFACTUAL_AUTHORITY.to_owned(),
                 });
-            self.counterfactual.censored = self.counterfactual.censored.saturating_add(1);
+            match state.lane {
+                CounterfactualLane::Compatibility => {
+                    self.counterfactual.censored = self.counterfactual.censored.saturating_add(1);
+                }
+                CounterfactualLane::AdmissionExploration => {
+                    self.counterfactual.admission_exploration_censored = self
+                        .counterfactual
+                        .admission_exploration_censored
+                        .saturating_add(1);
+                }
+            }
             if let Some(order_id) = self
                 .counterfactual
                 .orders
@@ -3148,29 +3474,40 @@ impl LiveOptionSurfaces {
         } else {
             &spread_evaluations
         };
-        let counterfactual_spread_evaluations = counterfactual_source
-            .iter()
-            .filter_map(|evaluation| {
-                counterfactual_samples
-                    .get(&evaluation.candidate.candidate_id.to_string())
-                    .and_then(|sampling| {
-                        let compatibility_id = forecast_compatibility
-                            .as_ref()?
-                            .evidence
-                            .iter()
-                            .find(|item| {
-                                item.candidate_id == evaluation.candidate.candidate_id.to_string()
-                            })?
-                            .compatibility_id
-                            .clone();
-                        Some(CounterfactualCandidate {
-                            compatibility_id,
-                            candidate: evaluation.candidate.clone(),
-                            sampling: sampling.clone(),
+        let horizon_seconds = projection.horizon_minutes.unwrap_or(5).saturating_mul(60);
+        let regime = counterfactual_regime(projection);
+        let mut counterfactual_spread_evaluations: Vec<CounterfactualCandidate> =
+            counterfactual_source
+                .iter()
+                .filter_map(|evaluation| {
+                    counterfactual_samples
+                        .get(&evaluation.candidate.candidate_id.to_string())
+                        .and_then(|sampling| {
+                            let compatibility_id = forecast_compatibility
+                                .as_ref()?
+                                .evidence
+                                .iter()
+                                .find(|item| {
+                                    item.candidate_id
+                                        == evaluation.candidate.candidate_id.to_string()
+                                })?
+                                .compatibility_id
+                                .clone();
+                            Some(CounterfactualCandidate {
+                                compatibility_id,
+                                candidate: evaluation.candidate.clone(),
+                                sampling: sampling.clone(),
+                                lane: CounterfactualLane::Compatibility,
+                                entry_evidence: counterfactual_entry_evidence(
+                                    evaluation,
+                                    None,
+                                    horizon_seconds,
+                                    &regime,
+                                ),
+                            })
                         })
-                    })
-            })
-            .collect();
+                })
+                .collect();
         let simulation_spread_evaluations =
             if compatibility_policy.mode == CompatibilityGateMode::Soft {
                 spread_evaluations
@@ -3237,6 +3574,11 @@ impl LiveOptionSurfaces {
             opportunity.shadow_hierarchical_score =
                 Some(score_shadow_hierarchy(opportunity, forecast_quality));
         }
+        counterfactual_spread_evaluations.extend(select_admission_exploration_samples(
+            projection,
+            &strategy_opportunities,
+            &spread_evaluations,
+        ));
         let spreads = if forecast_accepted {
             project_uncalibrated_spreads_for_ui(
                 prediction_id,
@@ -4920,7 +5262,7 @@ impl SessionEngine {
         for outcome in self.simulation.drain_counterfactual_outcomes() {
             let envelope = self.derived_event(
                 session_id,
-                "COUNTERFACTUAL_COMPATIBILITY_TRADE_OUTCOME",
+                "COUNTERFACTUAL_RESEARCH_TRADE_OUTCOME",
                 outcome.closed_at,
                 config_hash.clone(),
                 &outcome,
@@ -5543,8 +5885,20 @@ impl SessionEngine {
                 "submitted": self.simulation.counterfactual.submitted,
                 "filled": self.simulation.counterfactual.filled,
                 "completed": self.simulation.counterfactual.completed,
-                "open": self.simulation.counterfactual.positions.len(),
-                "pending": self.simulation.counterfactual.orders.keys().filter(|order_id| !self.simulation.counterfactual.opened_orders.contains(order_id)).count(),
+                "open": self.simulation.counterfactual.positions.values().filter(|state| state.lane == CounterfactualLane::Compatibility).count(),
+                "pending": self.simulation.counterfactual.orders.iter().filter(|(order_id, order)| order.lane == CounterfactualLane::Compatibility && !self.simulation.counterfactual.opened_orders.contains(order_id)).count(),
+            },
+            "admissionExplorationPopulation": {
+                "authority": COUNTERFACTUAL_AUTHORITY,
+                "policyVersion": ADMISSION_EXPLORATION_POLICY_VERSION,
+                "samplingPolicy": ADMISSION_EXPLORATION_SAMPLING_POLICY_VERSION,
+                "submitted": self.simulation.counterfactual.admission_exploration_submitted,
+                "filled": self.simulation.counterfactual.admission_exploration_filled,
+                "completed": self.simulation.counterfactual.admission_exploration_completed,
+                "censored": self.simulation.counterfactual.admission_exploration_censored,
+                "open": self.simulation.counterfactual.positions.values().filter(|state| state.lane == CounterfactualLane::AdmissionExploration).count(),
+                "pending": self.simulation.counterfactual.orders.iter().filter(|(order_id, order)| order.lane == CounterfactualLane::AdmissionExploration && !self.simulation.counterfactual.opened_orders.contains(order_id)).count(),
+                "promotionState": "SHADOW_ONLY_COLLECTING_EVIDENCE",
             },
             "managementShadow": management_shadow,
             "pendingOrders": pending_orders,
@@ -10248,6 +10602,8 @@ mod tests {
                 compatibility_id: "compatibility-test".to_owned(),
                 candidate: candidate.clone(),
                 sampling: CounterfactualSamplingMetadata::default(),
+                lane: CounterfactualLane::Compatibility,
+                entry_evidence: CounterfactualEntryEvidence::default(),
             }])
             .unwrap();
 
@@ -10281,6 +10637,51 @@ mod tests {
     }
 
     #[test]
+    fn admission_exploration_is_isolated_and_requires_positive_stressed_edge() {
+        let at = Utc.with_ymd_and_hms(2026, 9, 18, 15, 0, 0).unwrap();
+        let mut runtime = LiveSimulationRuntime::new(SimExecutionPolicy::default()).unwrap();
+        let candidate = spread_candidate_for_entry_gate();
+        runtime.last_market_at = Some(at);
+        let mut entry_evidence = CounterfactualEntryEvidence {
+            modeled_probability_profit: 0.62,
+            calibrated_probability_profit: Some(0.16),
+            modeled_expected_pnl_micros: 8_000_000.0,
+            stressed_expected_pnl_micros: None,
+            expected_return_on_risk: 0.08,
+            liquidity_score: 72.0,
+            fill_uncertainty_micros: 1_000_000,
+            horizon_seconds: 300,
+            regime: "TREND_UP".to_owned(),
+        };
+        runtime
+            .consider_counterfactuals(&[CounterfactualCandidate {
+                compatibility_id: "admission-negative-stress".to_owned(),
+                candidate: candidate.clone(),
+                sampling: CounterfactualSamplingMetadata::default(),
+                lane: CounterfactualLane::AdmissionExploration,
+                entry_evidence: entry_evidence.clone(),
+            }])
+            .unwrap();
+        assert_eq!(runtime.counterfactual.admission_exploration_submitted, 0);
+        assert!(runtime.counterfactual.orders.is_empty());
+
+        entry_evidence.stressed_expected_pnl_micros = Some(3_000_000.0);
+        runtime
+            .consider_counterfactuals(&[CounterfactualCandidate {
+                compatibility_id: "admission-positive-stress".to_owned(),
+                candidate,
+                sampling: CounterfactualSamplingMetadata::default(),
+                lane: CounterfactualLane::AdmissionExploration,
+                entry_evidence,
+            }])
+            .unwrap();
+        assert_eq!(runtime.counterfactual.admission_exploration_submitted, 1);
+        assert_eq!(runtime.counterfactual.submitted, 0);
+        assert_eq!(runtime.selected_orders, 0);
+        assert_eq!(runtime.counterfactual.orders.len(), 1);
+    }
+
+    #[test]
     fn counterfactual_is_censored_when_research_market_data_is_withdrawn() {
         let opened_at = Utc.with_ymd_and_hms(2026, 9, 18, 15, 0, 0).unwrap();
         let mut runtime = LiveSimulationRuntime::new(SimExecutionPolicy::default()).unwrap();
@@ -10294,6 +10695,8 @@ mod tests {
                 compatibility_id: "compatibility-censor-test".to_owned(),
                 candidate: candidate.clone(),
                 sampling: CounterfactualSamplingMetadata::default(),
+                lane: CounterfactualLane::Compatibility,
+                entry_evidence: CounterfactualEntryEvidence::default(),
             }])
             .unwrap();
         let fill_at = opened_at + ChronoDuration::seconds(1);

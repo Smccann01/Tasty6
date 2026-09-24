@@ -95,6 +95,14 @@ the authoritative `consider()` binds the exact candidate for SIM submission. Fil
 prefer the canonical sidecar `WaveId` when available, consume cached Wave health for continuation,
 remaining-reward, exhaustion, and reversal exits, and retain the hard 600-second ceiling.
 
+Admission has two deliberately separate lanes. Operating SIM remains fail-closed behind calibrated
+POP, positive EV, risk, teacher, freshness, and `consider()` gates. A bounded
+`ADMISSION_EXPLORATION` lane samples candidates that pass the full shadow economics/freshness
+qualification but are blocked by the calibrated-POP floor. Those orders use an isolated research
+exchange, never enter Daily P&L, and have no broker or operating authority. Completed outcomes feed
+a structure × horizon × regime after-cost edge artifact; promotion remains manual and requires at
+least 100 samples across five trading days with a positive conservative 95% lower bound.
+
 This changed entry timing requires its own `FastWaveActivation` artifact, bound to
 `FAST_WAVE_HOT_TRIGGER_V1`, `FAST_WAVE_MAGAZINE_V2`, and `FAST_WAVE_FIRE_V2`. An older Wave
 activation cannot authorize it. Without that separately qualified artifact, fast decisions are

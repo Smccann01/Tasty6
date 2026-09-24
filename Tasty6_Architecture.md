@@ -129,7 +129,7 @@ differ, the narrower authority always wins.
 | Raw replay | Implemented | Repeatability marker PASS | Available by CLI, not running continuously |
 | Normalized replay | Implemented | Equivalent/repeatable marker PASS | Available by CLI, not running continuously |
 | Journal, manifests, archives, bounded readers, session storage report | Implemented and tested | Large-file bounded-memory measurements and migration report retained | End-of-session learning compilation and verified transient deletion are automatic |
-| Bounded cross-session learning store | Implemented: compressed forecast/outcome joins, explicit censored barrier-survival examples, completed-trade and compatibility-counterfactual examples, terminal/barrier/trade skill maps, shared conformal state, a discrete-time hazard challenger artifact, daily/V3.1.1 evidence reports, V4 model-forecast examples, and a hierarchical skill/residual matrix | Schema 9 records trading date, feature cutoff, censor time, event observation, analytical/challenger probability and touch-time evidence, competing-risk and IV labels, compatibility compute estimates, hierarchy scores, completed bounded counterfactual outcomes, and imported `ModelForecast` vintages; all populations remain hard-bounded | Loaded by the next scheduled sidecar only when its training cutoff predates the forecast; evidence remains shadow-only and grants no promotion authority |
+| Bounded cross-session learning store | Implemented: compressed forecast/outcome joins, explicit censored barrier-survival examples, completed-trade, compatibility-counterfactual, and admission-exploration examples, terminal/barrier/trade skill maps, shared conformal state, a discrete-time hazard challenger artifact, daily/V3.1.1 evidence reports, V4 model-forecast examples, a hierarchical skill/residual matrix, and a segmented after-cost edge artifact | Schema 10 adds research lane, entry raw/calibrated POP, modeled/stressed EV, return on risk, liquidity/fill uncertainty, horizon, and regime to bounded counterfactual outcomes; all populations remain hard-bounded | Loaded by the next scheduled sidecar only when its training cutoff predates the forecast; admission-edge evidence remains shadow-only and grants no promotion authority |
 | Mover ranking and daily 10-up/10-down roster | Implemented and replay-exercised | Raw/normalized mover equivalence PASS | Stopped between sessions; complete-session rotation qualification remains open |
 | Dynamic focused-option subscription state machine | Implemented and connected in-process to `DailyMoverTracker` | Unit/protocol tests, closed-market connectivity smoke, and current regular-hours admissions/hydration exercised | Enabled by default; end-of-session rotation/reconnect/replay qualification is still open |
 | Prediction dispositions and baseline forecasts | Implemented and replay-exercised | Stream completeness demonstrated on retained runs | Published predictions are explicitly unvalidated |
@@ -1137,12 +1137,24 @@ The session engine journals each compatibility population once per symbol and fo
 dedicated `forecast-compatibility.t6j`. The learning compiler imports these observations
 idempotently, joins them to matured barrier outcomes, and bounds the retained population. It reports
 prune rate, remote-barrier/false-prune counterfactuals, rejected positive modeled EV, and estimated
-scenario evaluations saved. A separate research-only simulator samples at most two rejected spreads
-per accepted forecast, uses the conservative fill/fee model and fixed target/stop/time exits, and
-journals completed outcomes to `compatibility-counterfactuals.t6j`. Its exchange, manager, limits,
-and journal are isolated from operating SIM. The compiler retains at most 100,000 such outcomes and
-reports their realized profitable rate and aggregate P&L separately from modeled positive-EV
-conflicts. These are bounded stable-ID samples, not the complete rejected population.
+scenario evaluations saved. A separate research-only simulator contains two named lanes.
+`COMPATIBILITY` samples at most two compatibility-rejected spreads per accepted forecast.
+`ADMISSION_EXPLORATION` samples at most one candidate that passed the complete shadow
+qualification—including positive stressed EV, directional Greeks, freshness, liquidity,
+fill-risk, and teacher exclusions—but is blocked by the operating calibrated-POP floor. Both use
+the conservative fill/fee model and fixed target/stop/time exits and journal completed outcomes to
+`compatibility-counterfactuals.t6j` as `COUNTERFACTUAL_RESEARCH_TRADE_OUTCOME`. Their exchange,
+manager, limits, counters, and journal are isolated from operating SIM and Daily P&L. The compiler
+retains at most 100,000 such outcomes with entry raw/calibrated POP, modeled/stressed EV, return on
+risk, liquidity, fill uncertainty, horizon, and regime. These are bounded deterministic samples,
+not the complete rejected population.
+
+The compiler publishes `after-cost-edge-shadow.json` from completed admission-exploration outcomes.
+It reports global, structure, structure × horizon, and structure × horizon × regime estimates,
+shrinks sparse segments toward the global population, and includes a conservative 95% lower edge
+bound. `REVIEW_ELIGIBLE` requires at least 100 outcomes across five trading days and a positive
+lower bound. The artifact is `SHADOW_ONLY_NO_EXECUTION_AUTHORITY`: it cannot relax the operating POP
+gate or self-promote a setup.
 
 `tasty6-compatibility-qualify` creates the only accepted promotion artifact. SOFT requires at least
 five SHADOW days, 1,000 observations, 100 matured proposed rejects, 200 samples per calibration bin,

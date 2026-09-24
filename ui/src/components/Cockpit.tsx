@@ -309,6 +309,23 @@ function CockpitInstruments({
           </dl>
         </section>
       )}
+      {control.admissionExplorationPopulation && (
+        <section>
+          <h3>Admission exploration · shadow</h3>
+          <p>Qualified economics blocked only by calibrated POP are sampled here. This lane has no operating or broker authority.</p>
+          <dl>
+            <Row label="State" value={control.admissionExplorationPopulation.promotionState.replaceAll('_', ' ')} />
+            <Row
+              label="Submitted / filled / done"
+              value={`${control.admissionExplorationPopulation.submitted} / ${control.admissionExplorationPopulation.filled} / ${control.admissionExplorationPopulation.completed}`}
+            />
+            <Row
+              label="Open / pending / censored"
+              value={`${control.admissionExplorationPopulation.open} / ${control.admissionExplorationPopulation.pending} / ${control.admissionExplorationPopulation.censored}`}
+            />
+          </dl>
+        </section>
+      )}
       <section>
         <h3>Forecast-aware management · shadow</h3>
         {control.managementShadow.length === 0 ? <p>No open positions.</p> : (

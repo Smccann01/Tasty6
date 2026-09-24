@@ -2,6 +2,25 @@
 
 Acceptance gates are recorded here. A later failure or contract change reopens affected gates.
 
+## 2026-09-24 Admission exploration and after-cost edge calibration
+
+- Operating SIM remains fail-closed behind its calibrated POP and existing `consider()` chain.
+  Candidates that pass the complete shadow economics/freshness qualification but miss that POP
+  floor can enter a separately counted `ADMISSION_EXPLORATION` research exchange.
+- Exploration is capped at one deterministic candidate per accepted forecast and four open/pending
+  positions. It obeys teacher exclusions, positive modeled and stressed EV, direction, liquidity,
+  fill-risk, quote, and Greek gates. It has no operating, Daily P&L, or broker authority.
+- Learning schema 10 records the research lane and entry raw/calibrated POP, modeled/stressed EV,
+  return on risk, liquidity, fill uncertainty, horizon, and regime.
+- The compiler publishes a shadow-only after-cost edge artifact at global, structure,
+  structure+horizon, and structure+horizon+regime levels. Review requires 100 completed samples,
+  five evidence days, and a positive conservative 95% lower bound; no self-promotion exists.
+- Preflight accepts schemas 1–10, validates the artifact's research-only authority, and allows an
+  older store to migrate atomically during end-of-session compilation.
+- Verification: the full Rust workspace, strict Clippy, 99 UI tests, and the production UI build
+  pass. Dedicated tests prove research-exchange isolation, stressed-edge rejection, schema import,
+  and insufficient-evidence behavior.
+
 ## 2026-09-24 Wave Attack two-clock operating upgrade
 
 - Moved live option surface preparation, ScenarioSet construction, four-family spread generation,

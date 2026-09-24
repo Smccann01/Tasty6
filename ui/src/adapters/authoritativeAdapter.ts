@@ -286,6 +286,7 @@ function controlPlane(value: unknown): boolean {
     && popCalibration(policy.popCalibration)
     && teacher(value.teacher)
     && compatibilityPopulation(value.compatibilityCounterfactualPopulation)
+    && admissionExplorationPopulation(value.admissionExplorationPopulation)
     && fastEntry(value.fastEntry)
     && funnelNumbers.every((key) => Number.isInteger(funnel[key]) && Number(funnel[key]) >= 0)
     && record(funnel.rejectionReasons)
@@ -405,6 +406,14 @@ function compatibilityPopulation(value: unknown): boolean {
     && nonEmpty(value.policyVersion)
     && nonEmpty(value.samplingPolicy)
     && counts.every((key) => Number.isInteger(value[key]) && Number(value[key]) >= 0)
+}
+
+function admissionExplorationPopulation(value: unknown): boolean {
+  if (value === undefined) return true
+  return compatibilityPopulation(value)
+    && record(value)
+    && Number.isInteger(value.censored) && Number(value.censored) >= 0
+    && ['SHADOW_ONLY_COLLECTING_EVIDENCE', 'REVIEW_ELIGIBLE'].includes(String(value.promotionState))
 }
 
 function forecastAcceptance(value: unknown, predictionId: string | null): boolean {

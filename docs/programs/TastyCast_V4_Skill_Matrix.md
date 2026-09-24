@@ -2,7 +2,7 @@
 
 **Status:** Implemented as research-only V4.1 infrastructure  
 **Authority:** `RESEARCH_ONLY_NO_PROMOTION_AUTHORITY`  
-**Learning schema:** 9
+**Learning schema:** 10
 
 The skill matrix is chronological memory for every model that emits a `ModelForecast`. It does not
 replace `barrier_skill`, the V3.1 `strike-model-evidence.json` report, or the V3.4 router.
