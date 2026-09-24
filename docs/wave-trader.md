@@ -50,12 +50,13 @@ Action Hunter focus + cached forecast         250 ms price/flow tape
 ```
 
 `StagedCandidate`, `ArmedTicket`, `HotTrigger`, and `FireDecision` have immutable IDs and causal
-lineage. Defaults are a 2,000 ms quote TTL, 330,000 ms provider-Greek TTL, 3,000 ms consider/ticket TTL,
+lineage. Defaults are a 5,000 ms magazine quote TTL, 330,000 ms provider-Greek TTL, 3,000 ms consider/ticket TTL,
 250 ms feature buckets, 1,000 ms persistence, 500 ms release, a 30-second absolute entry-age cap,
 an entry in the first 20% of predicted duration, and at least 60 seconds of predicted remainder.
 Any stale or future timestamp blocks the candidate; the hot loop never waits for a refresh.
-The Greek TTL includes a 30-second buffer over DXLink's observed five-minute authoritative cadence;
-it does not relax the independent two-second quote last-look.
+The Greek TTL includes a 30-second buffer over DXLink's observed five-minute authoritative cadence.
+The fire tick independently requires every ticket leg's freshest live quote to be at most two
+seconds old.
 When a direction-matched canonical Wave evaluation exists, its `wave_started_at` drives the
 late-entry clock; a later local trigger cannot make an old wave young again.
 

@@ -114,7 +114,9 @@ pub struct MagazineFreshnessPolicy {
 impl Default for MagazineFreshnessPolicy {
     fn default() -> Self {
         Self {
-            quote_ttl_ms: 2_000,
+            // A warm build may begin between sparse option quote updates. Five seconds keeps the
+            // prebuilt ticket usable without weakening the independent two-second fire last-look.
+            quote_ttl_ms: 5_000,
             ticket_ttl_ms: 3_000,
             consider_ttl_ms: 3_000,
             // DXLink publishes authoritative option Greeks roughly every five minutes. Tickets
@@ -339,7 +341,7 @@ mod tests {
     fn stale_quote_returns_to_staged_instead_of_reusing_optimistically() {
         let now = Utc.timestamp_opt(1_750_000_000, 0).unwrap();
         let mut stale = candidate(now);
-        stale.legs[0].quote_observed_at = now - chrono::Duration::milliseconds(2_001);
+        stale.legs[0].quote_observed_at = now - chrono::Duration::milliseconds(5_001);
         let ArmResult::Staged(staged) =
             arm_candidate(stale, now, MagazineFreshnessPolicy::default())
         else {

@@ -4674,7 +4674,12 @@ impl SessionEngine {
             .candidate
             .legs
             .iter()
-            .map(|leg| leg.quote_observed_at)
+            .map(|leg| {
+                self.simulation
+                    .quotes
+                    .get(&leg.contract_key)
+                    .map_or(leg.quote_observed_at, |quote| quote.received_at)
+            })
             .min()
             .unwrap_or(entry.ticket.armed_at);
         let fire_started = Instant::now();

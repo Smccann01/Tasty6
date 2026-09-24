@@ -12,7 +12,8 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
   closed.
 - Shadow qualification and magazine arming now recognize DXLink's observed five-minute provider
   Greek cadence with a 330-second ceiling. Quote freshness remains independently strict at ten
-  seconds for qualification and two seconds for a fast ticket/fire last-look.
+  seconds for qualification, five seconds for warm magazine construction, and two seconds for the
+  fire-tick last-look against each leg's freshest live quote.
 - The decision rail calls non-executing evidence an `Analyzed expression`. When no structure family
   is authorized, its default analysis stays on the forecast-aligned side and ranks shadow-pass
   evidence ahead of rejected alternatives.
