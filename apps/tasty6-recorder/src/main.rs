@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use chrono::{Duration as ChronoDuration, Utc};
 use clap::{ArgAction, Parser, ValueEnum};
+use journal::JournalReader;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -20,7 +21,7 @@ use tasty6_movers::{
     DailyMoverTracker, DailyTrackingConfig, MoverConfig, MoverEngine, TrackedMover, TrackingReason,
 };
 use tasty6_replay::SnapshotBuilder;
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, time::sleep};
 
 const BUILTIN_MOVER_UNIVERSE: &str = include_str!("../../../config/mover-universe.txt");
 
@@ -296,14 +297,13 @@ async fn run_dynamic_mover_stream(
     duration: Duration,
 ) -> Result<()> {
     let manager = seeded_subscription_manager(initial_roots, selected_options)?;
-    let (event_sender, event_receiver) = mpsc::channel(4_096);
     let (command_sender, command_receiver) = mpsc::channel(64);
+    let event_reader = JournalReader::open_streaming(recorder.normalized_path())?;
     let stream = async {
         run_dxlink_stream_orchestrated(
             quote_token,
             subscription,
             command_receiver,
-            event_sender,
             manager,
             recorder,
             duration,
@@ -323,8 +323,9 @@ async fn run_dynamic_mover_stream(
         position_pins_file,
         research_pins_file,
         code_version,
-        event_receiver,
+        event_reader,
         command_sender,
+        duration,
     );
     tokio::try_join!(stream, control)?;
     Ok(())
@@ -366,8 +367,9 @@ async fn run_mover_option_controller(
     position_pins_file: Option<&PathBuf>,
     research_pins_file: Option<&PathBuf>,
     code_version: &str,
-    mut events: mpsc::Receiver<tasty6_core::EventEnvelope>,
+    mut events: JournalReader,
     commands: mpsc::Sender<OptionRosterCommand>,
+    duration: Duration,
 ) -> Result<()> {
     let symbols = mover_universe
         .iter()
@@ -392,7 +394,19 @@ async fn run_mover_option_controller(
         .iter()
         .map(|symbol| (symbol.to_ascii_uppercase(), Utc::now()))
         .collect::<BTreeMap<_, _>>();
-    while let Some(event) = events.recv().await {
+    let started = tokio::time::Instant::now();
+    while started.elapsed() < duration {
+        let Some(record) = events.read_next_available()? else {
+            sleep(Duration::from_millis(5)).await;
+            continue;
+        };
+        let event = record.to_event()?;
+        if !matches!(
+            event.event_type.as_str(),
+            "MARKET_QUOTE" | "MARKET_TRADE" | "MARKET_GREEKS" | "MARKET_SUMMARY"
+        ) {
+            continue;
+        }
         let snapshot = snapshots.apply(&event)?;
         let observations = mover_engine.apply(&event, &snapshot)?;
         let Some(first) = observations.first() else {

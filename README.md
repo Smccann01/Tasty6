@@ -62,6 +62,12 @@ The UI consumes same-origin, runtime-validated projections. A visible ticker, tr
 or running web server is not market authority by itself. Stale sessions remain inspectable but are
 labeled `STALE`, `DISCONNECTED`, and simulation-paused.
 
+During the regular session, twenty seconds without actual DXLink market data forces the recorder to
+close and reconnect the socket with bounded backoff. The complete current subscription is restored
+in chunks of at most 200 event topics. Mover discovery and option-chain hydration consume the
+durable normalized journal independently, so slow REST work cannot backpressure the sole market
+socket reader. SIM remains paused until the restored feed produces fresh evidence.
+
 ### TastyCast
 
 TastyCast is the operating forecast control. It publishes causal multi-horizon price distributions,

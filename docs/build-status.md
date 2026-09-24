@@ -2,6 +2,26 @@
 
 Acceptance gates are recorded here. A later failure or contract change reopens affected gates.
 
+## 2026-09-24 DXLink stale recovery and recorder isolation
+
+- A regular-session incident left the recorder process and TCP connection alive after DXLink
+  market frames stopped. The old watchdog journaled one `STALE` transition but never closed the
+  socket, so the session could remain frozen indefinitely.
+- The connection state machine now treats twenty seconds without `FEED_DATA` during the declared
+  market activity window as a recoverable failure. It journals `STALE`/`DISCONNECTED`, reconnects
+  with bounded exponential backoff, and declares `RECONNECTED` only after restoring the current
+  subscription. A separate ten-second handshake deadline and five-second socket-write deadline
+  close silent control-plane failures.
+- Full subscription restoration is split into at most 200 event topics per frame. The first frame
+  resets provider state and later frames extend it without reset; the qualified maximum roster is
+  restored without one oversized message.
+- Dynamic mover control no longer receives events through a bounded channel awaited by the socket
+  reader. It independently tails the already-durable normalized journal, so serial REST quote and
+  chain hydration can delay roster preparation but cannot stop DXLink reads or keepalives.
+- The full Rust workspace and strict all-feature Clippy pass. Live regular-session recovery
+  qualification remains open until the rebuilt recorder is deployed and survives both natural
+  roster rotation and an observed or induced reconnect.
+
 ## 2026-09-24 Admission exploration and after-cost edge calibration
 
 - Operating SIM remains fail-closed behind its calibrated POP and existing `consider()` chain.

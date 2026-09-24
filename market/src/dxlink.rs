@@ -17,6 +17,12 @@ use tokio::{
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 const FEED_CHANNEL: u32 = 3;
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const STALE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const MARKET_DATA_STALE_TIMEOUT: Duration = Duration::from_secs(20);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_SUBSCRIPTION_TOPICS_PER_FRAME: usize = 200;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NormalizedMarketEvent {
     pub event_type: String,
@@ -407,7 +413,6 @@ pub async fn run_dxlink_stream_orchestrated(
     quote_token: &QuoteToken,
     subscription: DxlinkSubscription,
     commands: mpsc::Receiver<OptionRosterCommand>,
-    observed_events: mpsc::Sender<EventEnvelope>,
     subscription_manager: OptionSubscriptionManager,
     recorder: &mut MarketRecorder,
     duration: Duration,
@@ -418,7 +423,9 @@ pub async fn run_dxlink_stream_orchestrated(
         subscription,
         StreamControl {
             updates,
-            observed_events: Some(observed_events),
+            // The dynamic mover controller tails the canonical journal independently. Slow REST
+            // hydration must never apply backpressure to the sole DXLink socket reader.
+            observed_events: None,
             commands: Some(commands),
             subscription_manager: Some(subscription_manager),
         },
@@ -441,11 +448,12 @@ async fn run_dxlink_stream_internal(
     validate_subscription(&subscription)?;
     let deadline = Instant::now() + duration;
     let mut reconnect_attempt = 0_u32;
+    let mut reconnect_reason = "initial";
     while Instant::now() < deadline {
         if reconnect_attempt == 0 {
             recorder.record_health("CONNECTING", "initial", Utc::now())?;
         } else {
-            recorder.record_health("RECONNECTING", "stream-ended", Utc::now())?;
+            recorder.record_health("RECONNECTING", reconnect_reason, Utc::now())?;
         }
         match run_connection(
             quote_token,
@@ -459,9 +467,26 @@ async fn run_dxlink_stream_internal(
         {
             Ok(ConnectionExit::Deadline) => return Ok(()),
             Ok(ConnectionExit::Disconnected) | Err(DxlinkError::Transport) => {
-                recorder.record_health("DISCONNECTED", "transport", Utc::now())?;
+                reconnect_reason = "transport-closed";
+                recorder.record_health("DISCONNECTED", reconnect_reason, Utc::now())?;
                 reconnect_attempt = reconnect_attempt.saturating_add(1);
-                let seconds = 1_u64 << reconnect_attempt.min(5);
+                let seconds = 1_u64 << reconnect_attempt.saturating_sub(1).min(5);
+                let wake = (Instant::now() + Duration::from_secs(seconds)).min(deadline);
+                sleep_until(wake).await;
+            }
+            Ok(ConnectionExit::StaleMarketData) => {
+                reconnect_reason = "market-data-timeout";
+                recorder.record_health("DISCONNECTED", reconnect_reason, Utc::now())?;
+                reconnect_attempt = reconnect_attempt.saturating_add(1);
+                let seconds = 1_u64 << reconnect_attempt.saturating_sub(1).min(5);
+                let wake = (Instant::now() + Duration::from_secs(seconds)).min(deadline);
+                sleep_until(wake).await;
+            }
+            Ok(ConnectionExit::HandshakeTimeout) => {
+                reconnect_reason = "handshake-timeout";
+                recorder.record_health("DISCONNECTED", reconnect_reason, Utc::now())?;
+                reconnect_attempt = reconnect_attempt.saturating_add(1);
+                let seconds = 1_u64 << reconnect_attempt.saturating_sub(1).min(5);
                 let wake = (Instant::now() + Duration::from_secs(seconds)).min(deadline);
                 sleep_until(wake).await;
             }
@@ -486,32 +511,34 @@ async fn run_connection(
         .await
         .map_err(|_| DxlinkError::Transport)?
         .map_err(|_| DxlinkError::Transport)?;
-    if reconnecting {
-        recorder.record_health("RECONNECTED", "websocket-reopened", Utc::now())?;
-    } else {
+    if !reconnecting {
         recorder.record_health("CONNECTED", "websocket-open", Utc::now())?;
     }
     send_json(&mut socket, setup_frame()).await?;
-    let start = Instant::now() + Duration::from_secs(30);
-    let mut keepalive = interval_at(start, Duration::from_secs(30));
-    let mut stale_check = interval_at(
-        Instant::now() + Duration::from_secs(5),
-        Duration::from_secs(5),
-    );
+    let connected_at = Instant::now();
+    let start = connected_at + KEEPALIVE_INTERVAL;
+    let mut keepalive = interval_at(start, KEEPALIVE_INTERVAL);
+    let mut stale_check = interval_at(connected_at + STALE_CHECK_INTERVAL, STALE_CHECK_INTERVAL);
     let mut last_market_data = Instant::now();
-    let mut stale_reported = false;
-    let mut handshake = HandshakeState::default();
+    let mut handshake = HandshakeState {
+        reconnecting,
+        ..HandshakeState::default()
+    };
     loop {
         tokio::select! {
             () = sleep_until(deadline) => return Ok(ConnectionExit::Deadline),
             _ = keepalive.tick() => send_json(&mut socket, json!({"type":"KEEPALIVE","channel":0})).await?,
             _ = stale_check.tick() => {
-                if expects_market_activity(subscription, Utc::now())
-                    && last_market_data.elapsed() >= Duration::from_secs(60)
-                    && !stale_reported
-                {
-                    recorder.record_stale_interval(Utc::now())?;
-                    stale_reported = true;
+                if let Some(exit) = liveness_exit(
+                    handshake.subscription_sent,
+                    expects_market_activity(subscription, Utc::now()),
+                    connected_at.elapsed(),
+                    last_market_data.elapsed(),
+                ) {
+                    if exit == ConnectionExit::StaleMarketData {
+                        recorder.record_stale_interval(Utc::now())?;
+                    }
+                    return Ok(exit);
                 }
             }
             Some(delta) = control.updates.recv() => {
@@ -532,16 +559,14 @@ async fn run_connection(
                     Message::Text(text) => {
                         if process_inbound(text.as_bytes().to_vec(), quote_token, subscription, control.observed_events.as_ref(), recorder, &mut socket, &mut handshake).await? {
                             last_market_data = Instant::now();
-                            stale_reported = false;
                         }
                     }
                     Message::Binary(bytes) => {
                         if process_inbound(bytes.to_vec(), quote_token, subscription, control.observed_events.as_ref(), recorder, &mut socket, &mut handshake).await? {
                             last_market_data = Instant::now();
-                            stale_reported = false;
                         }
                     }
-                    Message::Ping(bytes) => socket.send(Message::Pong(bytes)).await.map_err(|_| DxlinkError::Transport)?,
+                    Message::Ping(bytes) => send_message(&mut socket, Message::Pong(bytes)).await?,
                     Message::Close(_) => return Ok(ConnectionExit::Disconnected),
                     Message::Pong(_) | Message::Frame(_) => {}
                 }
@@ -722,7 +747,12 @@ where
             if frame.get("channel").and_then(Value::as_u64) == Some(u64::from(FEED_CHANNEL)) =>
         {
             if !handshake.subscription_sent {
-                send_json(socket, subscription_frame(subscription)).await?;
+                for frame in subscription_frames(subscription) {
+                    send_json(socket, frame).await?;
+                }
+                if handshake.reconnecting {
+                    recorder.record_health("RECONNECTED", "subscription-restored", Utc::now())?;
+                }
                 recorder.record_health("SUBSCRIBED", "bounded-chain", Utc::now())?;
                 handshake.subscription_sent = true;
             }
@@ -737,9 +767,17 @@ async fn send_json<S>(socket: &mut S, value: Value) -> Result<(), DxlinkError>
 where
     S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
 {
-    socket
-        .send(Message::Text(value.to_string().into()))
+    send_message(socket, Message::Text(value.to_string().into())).await
+}
+
+async fn send_message<S>(socket: &mut S, message: Message) -> Result<(), DxlinkError>
+where
+    S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let send = socket.send(message);
+    timeout(SOCKET_WRITE_TIMEOUT, send)
         .await
+        .map_err(|_| DxlinkError::Transport)?
         .map_err(|_| DxlinkError::Transport)
 }
 
@@ -767,7 +805,7 @@ fn feed_setup_frame() -> Value {
     })
 }
 
-fn subscription_frame(subscription: &DxlinkSubscription) -> Value {
+fn subscription_topics(subscription: &DxlinkSubscription) -> Vec<Value> {
     let mut add = Vec::with_capacity(
         subscription.underlying_streamer_symbols.len() * 3
             + subscription.option_streamer_symbols.len() * 3,
@@ -782,7 +820,22 @@ fn subscription_frame(subscription: &DxlinkSubscription) -> Value {
             add.push(json!({"type":event_type,"symbol":symbol}));
         }
     }
-    json!({"type":"FEED_SUBSCRIPTION","channel":FEED_CHANNEL,"reset":true,"add":add})
+    add
+}
+
+fn subscription_frames(subscription: &DxlinkSubscription) -> Vec<Value> {
+    subscription_topics(subscription)
+        .chunks(MAX_SUBSCRIPTION_TOPICS_PER_FRAME)
+        .enumerate()
+        .map(|(index, add)| {
+            json!({
+                "type":"FEED_SUBSCRIPTION",
+                "channel":FEED_CHANNEL,
+                "reset":index == 0,
+                "add":add
+            })
+        })
+        .collect()
 }
 
 fn option_subscription_delta_frame(delta: &OptionSubscriptionDelta) -> Value {
@@ -877,14 +930,36 @@ fn expects_market_activity(subscription: &DxlinkSubscription, at: DateTime<Utc>)
         .is_some_and(|(start, end)| at >= start && at <= end)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ConnectionExit {
     Deadline,
     Disconnected,
+    StaleMarketData,
+    HandshakeTimeout,
+}
+
+fn liveness_exit(
+    subscription_sent: bool,
+    market_activity_expected: bool,
+    connected_elapsed: Duration,
+    market_data_elapsed: Duration,
+) -> Option<ConnectionExit> {
+    if !subscription_sent && connected_elapsed >= HANDSHAKE_TIMEOUT {
+        Some(ConnectionExit::HandshakeTimeout)
+    } else if subscription_sent
+        && market_activity_expected
+        && market_data_elapsed >= MARKET_DATA_STALE_TIMEOUT
+    {
+        Some(ConnectionExit::StaleMarketData)
+    } else {
+        None
+    }
 }
 
 #[derive(Default)]
 struct HandshakeState {
     subscription_sent: bool,
+    reconnecting: bool,
 }
 
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
@@ -1004,7 +1079,9 @@ mod tests {
             activity_start: None,
             activity_end: None,
         };
-        let value = subscription_frame(&subscription);
+        let frames = subscription_frames(&subscription);
+        assert_eq!(frames.len(), 1);
+        let value = &frames[0];
         assert_eq!(value["add"].as_array().unwrap().len(), 12);
         assert_eq!(
             value["add"]
@@ -1014,6 +1091,70 @@ mod tests {
                 .filter(|item| item["symbol"] == "AMD")
                 .count(),
             3
+        );
+    }
+
+    #[test]
+    fn full_subscription_is_chunked_and_only_first_frame_resets() {
+        let subscription = DxlinkSubscription {
+            underlying_streamer_symbols: (0..43).map(|index| format!("S{index}")).collect(),
+            option_streamer_symbols: (0..MAXIMUM_OPTION_STREAM_SYMBOLS)
+                .map(|index| format!(".OPT-{index}"))
+                .collect(),
+            activity_start: None,
+            activity_end: None,
+        };
+        let frames = subscription_frames(&subscription);
+        assert_eq!(frames.len(), 5);
+        assert_eq!(
+            frames
+                .iter()
+                .map(|frame| frame["add"].as_array().unwrap().len())
+                .sum::<usize>(),
+            43 * 3 + MAXIMUM_OPTION_STREAM_SYMBOLS * 3
+        );
+        assert!(frames[0]["reset"].as_bool().unwrap());
+        assert!(
+            frames[1..]
+                .iter()
+                .all(|frame| !frame["reset"].as_bool().unwrap())
+        );
+        assert!(frames.iter().all(|frame| {
+            frame["add"].as_array().unwrap().len() <= MAX_SUBSCRIPTION_TOPICS_PER_FRAME
+        }));
+    }
+
+    #[test]
+    fn subscribed_active_connection_exits_when_market_data_is_stale() {
+        assert_eq!(
+            liveness_exit(
+                true,
+                true,
+                Duration::from_secs(25),
+                MARKET_DATA_STALE_TIMEOUT,
+            ),
+            Some(ConnectionExit::StaleMarketData)
+        );
+    }
+
+    #[test]
+    fn quiet_market_does_not_trigger_market_data_reconnect() {
+        assert_eq!(
+            liveness_exit(
+                true,
+                false,
+                Duration::from_secs(120),
+                Duration::from_secs(120),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn incomplete_handshake_has_an_independent_deadline() {
+        assert_eq!(
+            liveness_exit(false, true, HANDSHAKE_TIMEOUT, Duration::from_secs(0),),
+            Some(ConnectionExit::HandshakeTimeout)
         );
     }
 

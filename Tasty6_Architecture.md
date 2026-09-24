@@ -805,9 +805,21 @@ up to 100 discovery underlyings
  prediction + chain + option modeling
 ```
 
-[`market/src/subscription.rs`](market/src/subscription.rs) implements the bounded lifecycle `DISCOVERY_ONLY → HYDRATING → OPTION_ACTIVE/PINNED_POSITION → RELEASING/UNSUBSCRIBED`. It emits minimal add/remove deltas, enforces twenty roots, twelve contracts per root, and 240 option symbols, and defers release while a position pin exists. [`market/src/dxlink.rs`](market/src/dxlink.rs) applies those deltas without a feed reset, journals every accepted transition, and reconnects with the latest complete subscription.
+[`market/src/subscription.rs`](market/src/subscription.rs) implements the bounded lifecycle `DISCOVERY_ONLY → HYDRATING → OPTION_ACTIVE/PINNED_POSITION → RELEASING/UNSUBSCRIBED`. It emits minimal add/remove deltas, enforces twenty roots, twelve contracts per root, and 240 option symbols, and defers release while a position pin exists. [`market/src/dxlink.rs`](market/src/dxlink.rs) applies those deltas without a feed reset and journals every accepted transition. Complete initial/reconnect subscriptions are split into no more than 200 event topics per provider frame; only the first chunk resets provider state.
 
-The recorder now runs `MoverEngine → DailyMoverTracker → raw-first REST hydration → OptionSubscriptionManager → DXLink delta` in-process. A short real closed-market smoke proved feed connectivity and bounded journaling, but did not create an actual admission/release because no candidate satisfied the persistent session-mover rule during that sample. Full regular-session qualification is still required.
+The sole DXLink reader owns raw capture, canonical normalization, keepalive, subscription mutation,
+and transport recovery. During the declared regular-session activity window, twenty seconds without
+actual `FEED_DATA` journals `STALE`, closes the socket, and enters bounded reconnect backoff. A
+ten-second incomplete-handshake deadline and five-second write deadline cover silent control-plane
+failures. Reconnect retains the latest complete subscription and publishes `RECONNECTED` only after
+that subscription has been restored; SIM remains fail-closed until quotes and Greeks are fresh.
+
+`MoverEngine → DailyMoverTracker → raw-first REST hydration → OptionSubscriptionManager → DXLink
+delta` remains in-process but no longer sits on the socket's event-delivery path. The mover
+controller independently tails the durable normalized journal. REST quote/chain hydration may
+therefore delay a warm roster update without blocking socket reads, keepalives, or canonical
+journaling. The 2026-09-24 regular-session freeze that motivated this boundary is retained as
+incident evidence; rebuilt live reconnect qualification is required before closing the gate.
 
 The recorder also accepts `--position-pins-file`, reloads it on every mover frame, and fails closed on missing or malformed configured input. It accepts `symbols[]`, a string array, or open rows from `positions[]`; closed rows do not pin. `run-read-only-market-session.sh` creates and shares this file with the session engine. The continuous SIM position manager now atomically publishes its open symbols into that shared file; live broker positions remain a physically separate, unavailable authority.
 

@@ -330,7 +330,7 @@ impl MarketRecorder {
     /// Returns an error when the health event cannot be journaled.
     pub fn record_stale_interval(&mut self, at: DateTime<Utc>) -> Result<(), RecorderError> {
         self.metrics.stale_intervals += 1;
-        self.record_health("STALE", "no-inbound-frame-within-threshold", at)
+        self.record_health("STALE", "no-market-data-within-threshold", at)
     }
 
     /// Persists the cumulative integrity counters for the current recorder process.
