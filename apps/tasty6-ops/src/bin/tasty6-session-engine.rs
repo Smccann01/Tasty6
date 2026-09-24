@@ -5471,6 +5471,7 @@ impl SessionEngine {
             if let Some(warmed) = self.fast_entry.warm_projections.get(symbol) {
                 apply_warm_option_projection(&mut projection, warmed);
             }
+            attach_wave_chart(&mut projection, self.fast_entry.oi_landscapes.get(symbol))?;
             published.insert(symbol.clone(), projection);
         }
         if connected {
@@ -8285,6 +8286,12 @@ fn align_actual_history_to_forecast(
         point.minute += offset_minutes;
     }
     projection.actual.retain(|point| point.minute <= 0.0);
+    for point in &mut projection.volume_history {
+        point.minute += offset_minutes;
+    }
+    projection
+        .volume_history
+        .retain(|point| point.minute <= 0.0);
     if let Some(last) = projection.actual.last_mut()
         && last.minute.abs() <= 1e-9
     {
@@ -8295,6 +8302,183 @@ fn align_actual_history_to_forecast(
             price: source_price,
         });
     }
+}
+
+const WAVE_CHART_AUTHORITY: &str = "DISPLAY_ONLY_AUTHORITATIVE_EVIDENCE_NO_EXECUTION_AUTHORITY";
+
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn attach_wave_chart(
+    projection: &mut ReplayUiProjection,
+    oi_landscape: Option<&OiLandscape>,
+) -> Result<()> {
+    let Some(tastycast_value) = projection.tastycast.as_ref() else {
+        return Ok(());
+    };
+    let forecast: TastyCastForecast = serde_json::from_value(tastycast_value.clone())
+        .context("Wave Chart requires a valid TastyCast forecast")?;
+    if forecast.symbol != projection.symbol {
+        bail!("Wave Chart TastyCast symbol mismatch")
+    }
+    let required_horizons = [60_u32, 300, 900, 1_800];
+    if !required_horizons.iter().all(|seconds| {
+        forecast
+            .horizons
+            .iter()
+            .any(|horizon| horizon.horizon_seconds == *seconds && !horizon.path.is_empty())
+    }) {
+        return Ok(());
+    }
+
+    let wave_evaluation = projection
+        .wave_trader
+        .as_ref()
+        .and_then(|value| serde_json::from_value::<WaveEvaluation>(value.clone()).ok());
+    let wave_forecast = wave_evaluation
+        .as_ref()
+        .and_then(|evaluation| evaluation.forecast.as_ref());
+    let direction = wave_forecast
+        .map(|value| value.direction)
+        .or_else(|| wave_evaluation.as_ref().map(|value| value.wave.direction))
+        .unwrap_or(WaveDirection::None);
+    let current_price = forecast.source_price;
+
+    let horizons = required_horizons
+        .into_iter()
+        .filter_map(|seconds| {
+            let horizon = forecast
+                .horizons
+                .iter()
+                .find(|candidate| candidate.horizon_seconds == seconds)?;
+            let race = wave_forecast.and_then(|wave| {
+                wave.barrier_races
+                    .iter()
+                    .find(|candidate| candidate.horizon_seconds == seconds)
+            });
+            let (target_level, adverse_level) = race.map_or((None, None), |race| {
+                let target_move = current_price * f64::from(race.target_bps) / 10_000.0;
+                let adverse_move = current_price * f64::from(race.adverse_bps) / 10_000.0;
+                match direction {
+                    WaveDirection::Up => (
+                        Some(current_price + target_move),
+                        Some(current_price - adverse_move),
+                    ),
+                    WaveDirection::Down => (
+                        Some(current_price - target_move),
+                        Some(current_price + adverse_move),
+                    ),
+                    WaveDirection::None => (None, None),
+                }
+            });
+            let continuation_probability =
+                wave_forecast.and_then(|wave| wave.continuation_at(seconds));
+            Some(json!({
+                "horizonSeconds": seconds,
+                "role": match seconds {
+                    60 => "IGNITION",
+                    300 => "PRIMARY",
+                    _ => "CONTEXT",
+                },
+                "probabilityUp": horizon.probability_up,
+                "directionAgreement": horizon.direction_agreement,
+                "forecastPath": horizon.path,
+                "targetLevel": target_level,
+                "adverseLevel": adverse_level,
+                "probabilityTargetFirst": race.map(|value| value.probability_target_first),
+                "probabilityAdverseFirst": race.map(|value| value.probability_adverse_first),
+                "probabilityNeither": race.map(|value| value.probability_neither),
+                "continuationProbability": continuation_probability,
+            }))
+        })
+        .collect::<Vec<_>>();
+
+    let wave = wave_evaluation.as_ref().map(|evaluation| {
+        let wave_forecast = evaluation.forecast.as_ref();
+        let expected_peak_at = wave_forecast.map(|value| {
+            value.wave_started_at + ChronoDuration::seconds(i64::from(value.predicted_peak_seconds))
+        });
+        let expected_peak_price = wave_forecast.and_then(|value| {
+            let movement = current_price * value.expected_remaining_mfe_bps / 10_000.0;
+            match value.direction {
+                WaveDirection::Up => Some(current_price + movement),
+                WaveDirection::Down => Some(current_price - movement),
+                WaveDirection::None => None,
+            }
+        });
+        let expected_peak_minute = wave_forecast.map(|value| {
+            f64::from(
+                value
+                    .predicted_peak_seconds
+                    .saturating_sub(value.wave_age_seconds),
+            ) / 60.0
+        });
+        json!({
+            "waveId": evaluation.wave.wave_id,
+            "state": evaluation.wave.state,
+            "direction": evaluation.wave.direction,
+            "condition": evaluation.wave.condition,
+            "waveAgeSeconds": wave_forecast.map(|value| value.wave_age_seconds),
+            "confidence": wave_forecast.map(|value| value.confidence),
+            "expectedRemainingMfeBps": wave_forecast.map(|value| value.expected_remaining_mfe_bps),
+            "expectedRemainingMaeBps": wave_forecast.map(|value| value.expected_remaining_mae_bps),
+            "predictedPeakSeconds": wave_forecast.map(|value| value.predicted_peak_seconds),
+            "expectedRemainingSeconds": wave_forecast.map(|value| value.expected_remaining_seconds),
+            "expectedPeakAt": expected_peak_at,
+            "expectedPeakMinute": expected_peak_minute,
+            "expectedPeakPrice": expected_peak_price,
+            "quality": wave_forecast.map(|value| value.quality),
+            "reasonCodes": wave_forecast.map_or_else(
+                || evaluation.wave.reason_codes.clone(),
+                |value| value.reason_codes.clone(),
+            ),
+        })
+    });
+
+    let oi_zones = oi_landscape
+        .into_iter()
+        .flat_map(|landscape| {
+            [
+                ("CALL", landscape.nearest_call_cluster.as_ref()),
+                ("PUT", landscape.nearest_put_cluster.as_ref()),
+            ]
+        })
+        .filter_map(|(side, cluster)| {
+            let cluster = cluster?;
+            let price = cluster.strike_micros as f64 / 1_000_000.0;
+            let half_width = (forecast.source_price * 0.000_5).max(0.01);
+            Some(json!({
+                "side": side,
+                "lowerPrice": price - half_width,
+                "upperPrice": price + half_width,
+                "openInterest": cluster.open_interest,
+                "expiration": cluster.expiration,
+                "label": format!("{side} OI · {}", cluster.open_interest),
+            }))
+        })
+        .collect::<Vec<_>>();
+
+    let selected_attack = projection
+        .strategy_opportunities
+        .iter()
+        .find(|value| value.get("forecastFit").and_then(Value::as_str) == Some("MATCH"))
+        .or_else(|| projection.strategy_opportunities.first())
+        .cloned();
+    projection.wave_chart = Some(json!({
+        "schemaVersion": 2,
+        "contractVersion": "WAVE_CHART_V2",
+        "authority": WAVE_CHART_AUTHORITY,
+        "symbol": projection.symbol,
+        "currentPrice": current_price,
+        "observedAt": forecast.decision_timestamp,
+        "defaultHorizonSeconds": 300,
+        "maximumWaveHoldSeconds": 600,
+        "actualHistory": projection.actual,
+        "volumeHistory": projection.volume_history,
+        "horizons": horizons,
+        "wave": wave,
+        "oiZones": oi_zones,
+        "selectedAttack": selected_attack,
+    }));
+    Ok(())
 }
 
 fn structure_advice_kinds(projection: &ReplayUiProjection) -> (Option<&str>, Option<&str>) {
@@ -11603,6 +11787,20 @@ mod tests {
                 price: 102.0,
             },
         ];
+        projection.volume_history = vec![
+            tasty6_replay::UiVolumePoint {
+                minute: -0.5,
+                volume: 100.0,
+                relative_volume: 1.0,
+                volume_velocity_z: 0.0,
+            },
+            tasty6_replay::UiVolumePoint {
+                minute: 0.0,
+                volume: 200.0,
+                relative_volume: 2.0,
+                volume_velocity_z: 1.0,
+            },
+        ];
 
         align_actual_history_to_forecast(&mut projection, forecast_decision, 100.0);
 
@@ -11610,6 +11808,8 @@ mod tests {
         assert!((projection.actual[0].minute + 0.25).abs() < 1e-9);
         assert!(projection.actual[1].minute.abs() < f64::EPSILON);
         assert!((projection.actual[1].price - 100.0).abs() < f64::EPSILON);
+        assert_eq!(projection.volume_history.len(), 1);
+        assert!((projection.volume_history[0].minute + 0.25).abs() < 1e-9);
     }
 
     #[test]

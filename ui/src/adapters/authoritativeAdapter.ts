@@ -132,6 +132,7 @@ function isAuthoritativeView(value: unknown): value is PredictiveTradeView {
     || !view.positions.every(position)
     || (view.tastycast !== undefined && !tastycast(view.tastycast, view.symbol))
     || (view.waveTrader !== undefined && !waveTrader(view.waveTrader, view.symbol))
+    || (view.waveChart !== undefined && !waveChart(view.waveChart, view.symbol))
     || (view.forecastAcceptance !== undefined && !forecastAcceptance(view.forecastAcceptance, view.predictionId))
     || (view.forecastCompatibility !== undefined && !forecastCompatibilitySummary(view.forecastCompatibility, view.predictionId))
     || (view.research !== undefined && !researchReport(view.research))
@@ -250,6 +251,79 @@ function waveTrader(value: unknown, expectedSymbol: string): boolean {
     && Number(value.forecast.expected_remaining_seconds) <= 600
     && ['LOW', 'MEDIUM', 'HIGH'].includes(String(value.forecast.quality))
     && probability(value.forecast.confidence)
+}
+
+function waveChart(value: unknown, expectedSymbol: string): boolean {
+  if (!record(value)) return false
+  const allowedHorizons = new Set([60, 300, 900, 1800])
+  const states = new Set(['DORMANT', 'IGNITION_UP', 'IGNITION_DOWN', 'EXPANSION_UP', 'EXPANSION_DOWN', 'CONTINUATION_UP', 'CONTINUATION_DOWN', 'EXHAUSTION_UP', 'EXHAUSTION_DOWN', 'REVERSAL_UP', 'REVERSAL_DOWN', 'CHOP', 'TERMINATED'])
+  const directions = new Set(['DOWN', 'NONE', 'UP'])
+  const conditions = new Set(['IGNITION', 'BREAKOUT_EXPANSION', 'MOMENTUM_CONTINUATION', 'SQUEEZE_EXPANSION', 'EXHAUSTION_REVERSAL', 'CHOP_NO_EDGE'])
+  if (value.schemaVersion !== 2
+    || value.contractVersion !== 'WAVE_CHART_V2'
+    || value.authority !== 'DISPLAY_ONLY_AUTHORITATIVE_EVIDENCE_NO_EXECUTION_AUTHORITY'
+    || value.symbol !== expectedSymbol
+    || !finite(value.currentPrice) || Number(value.currentPrice) <= 0
+    || !validTimestamp(value.observedAt)
+    || value.defaultHorizonSeconds !== 300
+    || value.maximumWaveHoldSeconds !== 600
+    || !Array.isArray(value.actualHistory)
+    || value.actualHistory.length === 0
+    || !value.actualHistory.every((point) => pricePoint(point) && point.minute <= 0)
+    || !Array.isArray(value.volumeHistory)
+    || !value.volumeHistory.every((point) => record(point)
+      && finite(point.minute) && Number(point.minute) <= 0
+      && finite(point.volume) && Number(point.volume) > 0
+      && finite(point.relativeVolume) && Number(point.relativeVolume) >= 0
+      && finite(point.volumeVelocityZ))
+    || !Array.isArray(value.horizons)
+    || value.horizons.length !== 4
+    || !unique(value.horizons.map((horizon) => record(horizon) ? String(horizon.horizonSeconds) : ''))
+    || !value.horizons.every((horizon) => record(horizon)
+      && allowedHorizons.has(Number(horizon.horizonSeconds))
+      && ((horizon.horizonSeconds === 60 && horizon.role === 'IGNITION')
+        || (horizon.horizonSeconds === 300 && horizon.role === 'PRIMARY')
+        || ([900, 1800].includes(Number(horizon.horizonSeconds)) && horizon.role === 'CONTEXT'))
+      && probability(horizon.probabilityUp)
+      && probability(horizon.directionAgreement)
+      && Array.isArray(horizon.forecastPath)
+      && horizon.forecastPath.length > 0
+      && horizon.forecastPath.every(forecastPoint)
+      && finiteOrNull(horizon.targetLevel)
+      && finiteOrNull(horizon.adverseLevel)
+      && probabilityOrNull(horizon.probabilityTargetFirst)
+      && probabilityOrNull(horizon.probabilityAdverseFirst)
+      && probabilityOrNull(horizon.probabilityNeither)
+      && probabilityOrNull(horizon.continuationProbability))
+    || !Array.isArray(value.oiZones)
+    || !value.oiZones.every((zone) => record(zone)
+      && (zone.side === 'CALL' || zone.side === 'PUT')
+      && finite(zone.lowerPrice) && finite(zone.upperPrice)
+      && Number(zone.lowerPrice) > 0 && Number(zone.upperPrice) >= Number(zone.lowerPrice)
+      && nonnegativeInteger(zone.openInterest)
+      && nonEmpty(zone.expiration)
+      && nonEmpty(zone.label))
+    || !(value.selectedAttack === null || strategyOpportunity(value.selectedAttack))) return false
+  if (value.wave === null) return true
+  if (!record(value.wave)) return false
+  const wave = value.wave
+  return (wave.waveId === null || nonEmpty(wave.waveId))
+    && states.has(String(wave.state))
+    && directions.has(String(wave.direction))
+    && conditions.has(String(wave.condition))
+    && (wave.waveAgeSeconds === null || nonnegativeInteger(wave.waveAgeSeconds))
+    && probabilityOrNull(wave.confidence)
+    && finiteOrNull(wave.expectedRemainingMfeBps)
+    && finiteOrNull(wave.expectedRemainingMaeBps)
+    && (wave.predictedPeakSeconds === null || nonnegativeInteger(wave.predictedPeakSeconds))
+    && (wave.expectedRemainingSeconds === null
+      || (nonnegativeInteger(wave.expectedRemainingSeconds) && Number(wave.expectedRemainingSeconds) <= 600))
+    && (wave.expectedPeakAt === null || validTimestamp(wave.expectedPeakAt))
+    && finiteOrNull(wave.expectedPeakMinute)
+    && finiteOrNull(wave.expectedPeakPrice)
+    && (wave.quality === null || ['LOW', 'MEDIUM', 'HIGH'].includes(String(wave.quality)))
+    && Array.isArray(wave.reasonCodes)
+    && wave.reasonCodes.every(nonEmpty)
 }
 
 function controlPlane(value: unknown): boolean {

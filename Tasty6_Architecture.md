@@ -150,7 +150,7 @@ differ, the narrower authority always wins.
 | Validated setup registry and promotion policy | Implemented and tested | No active validated setup exists | Registry provides no deployment authority |
 | Shadow gate, health/risk checks, live twin, automation approval | Implemented as tools | No qualifying shadow campaign | Cannot promote without an active setup |
 | ARM lease, broker reconciliation, atomic two-leg order checks | Implemented and safety-tested | Read-only production reconciliation previously exercised; no submission acceptance | Not exposed by the default read-only UI path. The ARM service and broker-write gateway must be started separately. |
-| React operating UI | Implemented, tested, and built: chart-first workspace, ticker search, Models and Wave tabs, structure-advice rail, strategy-family comparison, Spread Lab, open-trade maturity, research, and Operations | Runtime adapter fails closed; same-origin projections only; component and browser suites cover search, option dual-path, Wave authority, and Spread Lab | Available on loopback when its service is active. Search pins allowlisted tickers and may fall back to recorded `/views/<SYMBOL>.json`. Hidden dock tabs stay in the DOM; chart paths are downsampled; dock updates may defer behind the live chart. |
+| React operating UI | Implemented, tested, and built: Wave Chart V2 as the primary live chart, one-click Option/Research chart modes, ticker search, Models and Wave tabs, structure-advice rail, strategy-family comparison, Spread Lab, open-trade maturity, research, and Operations | Runtime adapter fails closed; same-origin projections only; component and browser suites cover the four Wave horizons, observed-only volume, barrier/peak/attack rendering, legacy option dual-path, Wave authority, and Spread Lab | Available on loopback when its service is active. Wave defaults to 5m; 15m/30m are labeled context-only and never extend the 600-second hold ceiling. Search pins allowlisted tickers and may fall back to recorded `/views/<SYMBOL>.json`. Hidden dock tabs stay in the DOM; chart paths are downsampled; dock updates may defer behind the live chart. |
 | Read-only projection server and context enforcement | Implemented and tested | 250 ms stream/health smoke and UI browser suite pass | When active, rejects context requests not echoed by the projection; it cannot activate LIVE or manufacture latency. |
 | Continuous read-only/SIM session engine | Implemented as `tasty6-session-engine`; tails a growing normalized journal, rebuilds bounded snapshots, movers and predictions, evaluates fresh options/spreads, selects bounded SIM candidates, processes deterministic fills/positions, maintains pins, and atomically publishes focused views plus in-progress research | Component/replay evidence passes; complete regular-session closed-loop qualification remains pending | Publishes `ACTIVE_SIMULATION_EXECUTION` when the full SIM loop is attached; broker-write remains `NONE` |
 | Performance telemetry and warm recovery | Bounded stage histograms, RSS/thread/counter gauges, exact-offset compact checkpoint restore, projection dedupe, and cached contract-scenario batch evaluation are implemented and tested | Retained 32,939-record cold/warm smoke restored byte offset 56,009,101 with zero historical records reread; complete-session and maximum-load qualification remain pending | Telemetry cannot grant market, model, SIM, or broker authority. |
@@ -1595,7 +1595,8 @@ the active authoritative producer. The complete base projection owns portfolio-w
 positions, and research once; compact per-symbol files contain local chart/forecast/option evidence,
 and the server merges shared fields (`movers`, `positions`, `research`, optional `controlPlane`,
 optional `discoveryUniverse`) and derives current per-symbol freshness before runtime
-validation and delivery. `tastycast`, `structureAdvice`, `v4ForecastCenter`, and `waveTrader` stay
+validation and delivery. `tastycast`, `structureAdvice`, `v4ForecastCenter`, `waveTrader`, and
+`waveChart` stay
 on the symbol-local projection. A stale symbol loses option/spread evidence and cannot appear
 simulation active. This server transports analytical authority; it does not create forecasts,
 trades, or run prediction models.
@@ -1633,7 +1634,24 @@ When deliberately launched, `tasty6-session-engine` is the producer behind this 
 
 Data states are `REPLAY`, `HYBRID_READ_ONLY`, `LIVE_HEALTHY`, `STALE`, and `UNAVAILABLE`. A projection is a read model, never the authoritative journal or broker record.
 
-The UI contains authority/context controls, an independent `SIM ENGINE ACTIVE` / `SIM EVIDENCE REPLAY` / `SIM ENGINE OFFLINE` capability badge, ARM control, selected symbol with ticker search and Forecast, top/bottom movers, forecast metrics, predictive chart, workspace dock, Spread Lab, SIM/LIVE position monitor, and research dashboard. The independent badge prevents a selected `SIM` venue from being mistaken for a connected simulated-order loop.
+The UI contains authority/context controls, an independent `SIM ENGINE ACTIVE` / `SIM EVIDENCE REPLAY` / `SIM ENGINE OFFLINE` capability badge, ARM control, selected symbol with ticker search and Forecast, top/bottom movers, forecast metrics, Wave Chart V2, workspace dock, Spread Lab, SIM/LIVE position monitor, and research dashboard. The independent badge prevents a selected `SIM` venue from being mistaken for a connected simulated-order loop.
+
+`waveChart` is the versioned `WAVE_CHART_V2` browser contract. The session engine—not React—joins
+the four exact 60/300/900/1800-second TastyCast paths, causal price history, observed one-second
+trade-volume buckets, optional Wave state/remaining excursion/peak timing, exact Wave barrier
+races, nearest OI clusters, and the highest-ranked published matching strategy. The contract fixes
+5m as the default and 600 seconds as the maximum Wave hold. React only selects one published
+horizon and maps those values to pixels. Future volume is never projected. Missing or malformed
+Wave Chart evidence cannot be reconstructed in the browser: current projections open the Wave
+mode, while older projections retain their authoritative Option view and show a stand-down message
+if the operator explicitly selects Wave.
+
+The primary chart has three modes. **Wave** shows the actual/forecast split, P25–P75 and P10–P90
+bands, real volume only on the observed side, target/adverse levels, expected peak/trough, faint OI
+terrain, barrier-race probabilities, lifecycle, and the selected attack card. **Option** retains the
+selected contract/position P&L overlays. **Research** retains the underlying distribution chart
+without implying that option paths or Wave execution authority exist. The 1m and 5m buttons are
+ignition/primary trading views; 15m and 30m are visibly context-only.
 
 Workspace dock tabs, in order: Overview (served TastyCast ensemble and analytical strike map),
 Models (served ensemble members plus optional V4 Forecast Center), Wave (optional validated Wave

@@ -28,6 +28,10 @@ pub struct ReplayUiProjection {
     pub freshness_ms: u64,
     pub market_state: Option<String>,
     pub actual: Vec<UiPricePoint>,
+    /// Causal, observed trade volume retained for Wave Chart rendering. This is internal
+    /// projection evidence and is only emitted through the versioned `waveChart` contract.
+    #[serde(default, skip_serializing)]
+    pub volume_history: Vec<UiVolumePoint>,
     pub forecast: Vec<Value>,
     pub movers: Vec<UiMover>,
     #[serde(default)]
@@ -46,6 +50,9 @@ pub struct ReplayUiProjection {
     /// This object is display/research evidence and never grants broker-write authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wave_trader: Option<Value>,
+    /// Versioned operator-facing Wave Chart contract assembled by the session engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wave_chart: Option<Value>,
     /// Versioned causal gate between the underlying forecast and new trade-expression search.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forecast_acceptance: Option<Value>,
@@ -197,6 +204,15 @@ pub struct UiPricePoint {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct UiVolumePoint {
+    pub minute: f64,
+    pub volume: f64,
+    pub relative_volume: f64,
+    pub volume_velocity_z: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UiMover {
     pub symbol: String,
     pub direction: String,
@@ -267,6 +283,8 @@ struct PredictionPoint {
 pub struct ReplayUiProjectionBuilder {
     symbol: String,
     prices: VecDeque<(DateTime<Utc>, f64)>,
+    #[serde(default)]
+    volumes: VecDeque<(DateTime<Utc>, f64)>,
     latest: Option<MarketSnapshot>,
     movers: BTreeMap<(String, u32), VecDeque<MoverPoint>>,
     mover_stream_attached: bool,
@@ -284,6 +302,7 @@ impl ReplayUiProjectionBuilder {
         Self {
             symbol: symbol.into().to_ascii_uppercase(),
             prices: VecDeque::with_capacity(UI_PRICE_HISTORY_MAX_SAMPLES),
+            volumes: VecDeque::with_capacity(UI_PRICE_HISTORY_MAX_SAMPLES),
             latest: None,
             movers: BTreeMap::new(),
             mover_stream_attached: false,
@@ -336,6 +355,21 @@ impl ReplayUiProjectionBuilder {
                 let _ = self.prices.pop_back();
             }
             self.prices.push_back((event.decision_timestamp, price));
+            if event.event_type == "MARKET_TRADE"
+                && let Some(size) = event_trade_size(event, &self.symbol)
+            {
+                if self
+                    .volumes
+                    .back()
+                    .is_some_and(|(at, _)| at.timestamp() == event.decision_timestamp.timestamp())
+                {
+                    if let Some((_, bucket_volume)) = self.volumes.back_mut() {
+                        *bucket_volume += size;
+                    }
+                } else {
+                    self.volumes.push_back((event.decision_timestamp, size));
+                }
+            }
             let retain_after =
                 event.decision_timestamp - chrono::Duration::seconds(UI_PRICE_HISTORY_SECONDS);
             while self
@@ -347,6 +381,16 @@ impl ReplayUiProjectionBuilder {
             }
             while self.prices.len() > UI_PRICE_HISTORY_MAX_SAMPLES {
                 let _ = self.prices.pop_front();
+            }
+            while self
+                .volumes
+                .front()
+                .is_some_and(|(at, _)| *at < retain_after)
+            {
+                let _ = self.volumes.pop_front();
+            }
+            while self.volumes.len() > UI_PRICE_HISTORY_MAX_SAMPLES {
+                let _ = self.volumes.pop_front();
             }
         }
         self.latest = Some(snapshot.clone());
@@ -608,6 +652,7 @@ impl ReplayUiProjectionBuilder {
                 })
                 .collect()
         };
+        let volume_history = ui_volume_history(self.volumes, now);
         let regular_state = effective_regular_market_state(&latest, now);
         let overnight_permitted = latest
             .reference
@@ -679,6 +724,7 @@ impl ReplayUiProjectionBuilder {
             freshness_ms: 0,
             market_state,
             actual,
+            volume_history,
             forecast: prediction.map_or_else(Vec::new, |value| value.forecast),
             movers,
             option_chain: self.option_chain,
@@ -688,6 +734,7 @@ impl ReplayUiProjectionBuilder {
             positions: Vec::new(),
             tastycast: None,
             wave_trader: None,
+            wave_chart: None,
             forecast_acceptance: None,
             forecast_compatibility: None,
             research: None,
@@ -842,6 +889,68 @@ fn event_price(event: &EventEnvelope, symbol: &str) -> Option<f64> {
         }
         _ => None,
     }
+}
+
+fn event_trade_size(event: &EventEnvelope, symbol: &str) -> Option<f64> {
+    if event.payload.get("symbol")?.as_str()? != symbol || event.event_type != "MARKET_TRADE" {
+        return None;
+    }
+    let fields = event.payload.get("fields")?;
+    ["size", "lastSize", "quantity"]
+        .into_iter()
+        .find_map(|field| fields.get(field).and_then(number))
+        .filter(|size| size.is_finite() && *size > 0.0)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn ui_volume_history(
+    volumes: VecDeque<(DateTime<Utc>, f64)>,
+    now: DateTime<Utc>,
+) -> Vec<UiVolumePoint> {
+    let mut prior_volumes = Vec::<f64>::with_capacity(volumes.len());
+    let mut prior_deltas = Vec::<f64>::with_capacity(volumes.len());
+    let mut previous = None;
+    volumes
+        .into_iter()
+        .map(|(at, volume)| {
+            let baseline = if prior_volumes.is_empty() {
+                volume
+            } else {
+                prior_volumes.iter().sum::<f64>() / prior_volumes.len() as f64
+            };
+            let relative_volume = if baseline > 0.0 {
+                volume / baseline
+            } else {
+                1.0
+            };
+            let delta = previous.map_or(0.0, |last| volume - last);
+            let volume_velocity_z = if prior_deltas.len() < 2 {
+                0.0
+            } else {
+                let mean = prior_deltas.iter().sum::<f64>() / prior_deltas.len() as f64;
+                let variance = prior_deltas
+                    .iter()
+                    .map(|sample| (sample - mean).powi(2))
+                    .sum::<f64>()
+                    / prior_deltas.len() as f64;
+                let standard_deviation = variance.sqrt();
+                if standard_deviation > f64::EPSILON {
+                    (delta - mean) / standard_deviation
+                } else {
+                    0.0
+                }
+            };
+            prior_volumes.push(volume);
+            prior_deltas.push(delta);
+            previous = Some(volume);
+            UiVolumePoint {
+                minute: (at - now).num_milliseconds() as f64 / 60_000.0,
+                volume,
+                relative_volume,
+                volume_velocity_z,
+            }
+        })
+        .collect()
 }
 
 fn snapshot_price(snapshot: &MarketSnapshot, symbol: &str) -> Option<f64> {
@@ -1010,7 +1119,7 @@ mod tests {
                 code_version: "test".to_owned(),
                 payload: serde_json::json!({
                     "symbol":"SPY",
-                    "fields":{"price":650.0 + f64::from(second) / 100.0}
+                    "fields":{"price":650.0 + f64::from(second) / 100.0, "size": 100.0 + f64::from(second)}
                 }),
             };
             let snapshot = snapshots.apply(&event).unwrap();
@@ -1019,8 +1128,21 @@ mod tests {
 
         let projection = builder.finish().unwrap();
         assert_eq!(projection.actual.len(), UI_PRICE_HISTORY_MAX_SAMPLES);
+        assert_eq!(
+            projection.volume_history.len(),
+            UI_PRICE_HISTORY_MAX_SAMPLES
+        );
         assert!((projection.actual[0].minute + 10.0).abs() < f64::EPSILON);
         assert!(projection.actual.last().unwrap().minute.abs() < f64::EPSILON);
+        assert!((projection.volume_history[0].minute + 10.0).abs() < f64::EPSILON);
+        assert!(
+            projection
+                .volume_history
+                .iter()
+                .all(|point| point.volume > 0.0
+                    && point.relative_volume.is_finite()
+                    && point.volume_velocity_z.is_finite())
+        );
     }
 
     #[test]

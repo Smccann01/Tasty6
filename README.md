@@ -49,7 +49,9 @@ result can be traced back to the evidence that produced it.
 
 The React UI provides:
 
-- a market chart, session state, daily mover rail, and symbol search;
+- Wave Chart V2 with a clear actual/forecast split, observed-volume bars, 1m/5m attack horizons,
+  15m/30m context, forecast bands, Wave peak/trough, barrier race, OI terrain, lifecycle, and the
+  backend-selected attack; the prior option and research chart remains one click away;
 - TastyCast paths, horizon probabilities, interval evidence, and model weights;
 - a V4 Forecast Center for frozen A0–A5 research controls and campaign evidence;
 - a Wave workspace for action, wave state, barrier race, attack, and management evidence;

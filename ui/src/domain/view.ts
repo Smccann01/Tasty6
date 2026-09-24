@@ -930,6 +930,67 @@ export interface WaveTraderView {
   authority: 'SIM_RESEARCH_ONLY_NO_BROKER_WRITE_AUTHORITY'
 }
 
+export interface WaveChartVolumePointView {
+  minute: number
+  volume: number
+  relativeVolume: number
+  volumeVelocityZ: number
+}
+
+export interface WaveChartHorizonView {
+  horizonSeconds: 60 | 300 | 900 | 1800
+  role: 'IGNITION' | 'PRIMARY' | 'CONTEXT'
+  probabilityUp: number
+  directionAgreement: number
+  forecastPath: ForecastPoint[]
+  targetLevel: number | null
+  adverseLevel: number | null
+  probabilityTargetFirst: number | null
+  probabilityAdverseFirst: number | null
+  probabilityNeither: number | null
+  continuationProbability: number | null
+}
+
+export interface WaveChartView {
+  schemaVersion: 2
+  contractVersion: 'WAVE_CHART_V2'
+  authority: 'DISPLAY_ONLY_AUTHORITATIVE_EVIDENCE_NO_EXECUTION_AUTHORITY'
+  symbol: string
+  currentPrice: number
+  observedAt: string
+  defaultHorizonSeconds: 300
+  maximumWaveHoldSeconds: 600
+  actualHistory: PricePoint[]
+  volumeHistory: WaveChartVolumePointView[]
+  horizons: WaveChartHorizonView[]
+  wave: null | {
+    waveId: string | null
+    state: WaveStateView
+    direction: 'DOWN' | 'NONE' | 'UP'
+    condition: 'IGNITION' | 'BREAKOUT_EXPANSION' | 'MOMENTUM_CONTINUATION' | 'SQUEEZE_EXPANSION' | 'EXHAUSTION_REVERSAL' | 'CHOP_NO_EDGE'
+    waveAgeSeconds: number | null
+    confidence: number | null
+    expectedRemainingMfeBps: number | null
+    expectedRemainingMaeBps: number | null
+    predictedPeakSeconds: number | null
+    expectedRemainingSeconds: number | null
+    expectedPeakAt: string | null
+    expectedPeakMinute: number | null
+    expectedPeakPrice: number | null
+    quality: 'LOW' | 'MEDIUM' | 'HIGH' | null
+    reasonCodes: string[]
+  }
+  oiZones: Array<{
+    side: 'CALL' | 'PUT'
+    lowerPrice: number
+    upperPrice: number
+    openInterest: number
+    expiration: string
+    label: string
+  }>
+  selectedAttack: StrategyOpportunityView | null
+}
+
 export interface PredictiveTradeView {
   provenance: {
     dataState: DataState
@@ -970,6 +1031,7 @@ export interface PredictiveTradeView {
   positions: PositionView[]
   tastycast?: TastyCastView
   waveTrader?: WaveTraderView
+  waveChart?: WaveChartView
   forecastAcceptance?: ForecastAcceptanceView
   forecastCompatibility?: ForecastCompatibilitySummaryView
   research?: ResearchReportView
@@ -1002,7 +1064,7 @@ export interface RunStateView {
 
 export interface ForecastStructureAdviceView {
   schemaVersion: 1
-  policyVersion: 'TASTYCAST_STRUCTURE_ADVICE_V1' | 'TASTYCAST_STRUCTURE_ADVICE_V2'
+  policyVersion: 'TASTYCAST_STRUCTURE_ADVICE_V1' | 'TASTYCAST_STRUCTURE_ADVICE_V2' | 'TASTYCAST_STRUCTURE_ADVICE_V3_MAGAZINE_STAGING'
   authority: 'SHADOW_STRUCTURE_ADVICE_NO_EXECUTION_AUTHORITY'
   forecastId: string
   horizonSeconds: number

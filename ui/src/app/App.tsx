@@ -3,7 +3,7 @@ import type { ReactNode } from 'react'
 import { authoritativeAdapter, parseAuthoritativeView } from '../adapters/authoritativeAdapter'
 import { MoverRail } from '../components/MoverRail'
 import { MetricCards } from '../components/MetricCards'
-import { PredictiveChart } from '../components/PredictiveChart'
+import { WaveChartV2 } from '../components/WaveChartV2'
 import { StrikeLadder } from '../components/StrikeLadder'
 import { AnimatedNumber } from '../components/AnimatedNumber'
 import { LiveArmControl } from '../components/LiveArmControl'
@@ -241,8 +241,6 @@ function ContractApplication({ view, moverSelected, onMoverSelect, forecastStatu
   )
   const selected = pairs.find((pair) => pair.pairId === scan.selectedPairId) ?? pairs[0]
   const [selectedPosition, selectPosition] = useSelectedPosition(view)
-  const [analysisHorizon, setAnalysisHorizon] = useState((view.horizonMinutes ?? 5) * 60)
-  const chartView = analysisHorizonView(view, analysisHorizon)
   const forecastAccepted = view.forecastAcceptance?.disposition.startsWith('ACCEPTED_') ?? false
   const opportunities = forecastAccepted ? (view.strategyOpportunities ?? []) : []
   const expressionView = forecastAccepted ? view : { ...view, spreads: [] }
@@ -278,7 +276,6 @@ function ContractApplication({ view, moverSelected, onMoverSelect, forecastStatu
   return (
     <ApplicationShell view={view} forecastStatus={forecastStatus} onTickerSelect={onTickerSelect} proposalSymbol={proposalSymbol} onProposalClose={onProposalClose} {...context} actions={(
       <>
-        <AnalysisHorizonControl view={view} value={analysisHorizon} onChange={setAnalysisHorizon} />
         <label className="pair-select">
           <span>Strike pair</span>
           <select aria-label="Strike pair" value={selected.pairId} onChange={(event) => dispatch({ type: 'SELECT', pairId: event.target.value })}>
@@ -301,11 +298,11 @@ function ContractApplication({ view, moverSelected, onMoverSelect, forecastStatu
         <Cockpit control={dockView.controlPlane} positions={dockView.positions} onClose={() => setCockpitOpen(false)} />
       ) : (
       <div className="primary-workspace">
-        <PredictiveChart
+        <WaveChartV2
           key={`${view.symbol}:${selectedPosition?.positionId ?? `${selected.call.contractId}:${selected.put.contractId}`}`}
-          view={chartView}
-          callContract={analysisHorizon === (view.horizonMinutes ?? 5) * 60 ? selected.call : undefined}
-          putContract={analysisHorizon === (view.horizonMinutes ?? 5) * 60 ? selected.put : undefined}
+          view={view}
+          callContract={selected.call}
+          putContract={selected.put}
           position={selectedPosition}
           onPause={() => dispatch({ type: 'PAUSE' })}
           onResume={() => window.setTimeout(() => dispatch({ type: 'RESUME' }), 650)}
@@ -357,8 +354,6 @@ function ReplayApplication({ view, moverSelected, onMoverSelect, forecastStatus,
   const dockView = useDeferredValue(view)
   const [cockpitOpen, setCockpitOpen] = useState(false)
   const [selectedPosition, selectPosition] = useSelectedPosition(view)
-  const [analysisHorizon, setAnalysisHorizon] = useState((view.horizonMinutes ?? 5) * 60)
-  const chartView = analysisHorizonView(view, analysisHorizon)
   const pairs = optionReferencePairs(view.optionChain ?? [], view.underlyingPrice)
   const [scan, dispatch] = useReducer(
     (state: ReturnType<typeof initialScanState>, event: Parameters<typeof reduceScan>[1]) =>
@@ -394,7 +389,6 @@ function ReplayApplication({ view, moverSelected, onMoverSelect, forecastStatus,
   return (
     <ApplicationShell view={view} forecastStatus={forecastStatus} onTickerSelect={onTickerSelect} proposalSymbol={proposalSymbol} onProposalClose={onProposalClose} {...context} actions={(
       <>
-        <AnalysisHorizonControl view={view} value={analysisHorizon} onChange={setAnalysisHorizon} />
         <label className="pair-select">
           <span>Strike pair</span>
           <select
@@ -423,9 +417,9 @@ function ReplayApplication({ view, moverSelected, onMoverSelect, forecastStatus,
         <Cockpit control={dockView.controlPlane} positions={dockView.positions} onClose={() => setCockpitOpen(false)} />
       ) : (
       <div className="primary-workspace">
-        <PredictiveChart
+        <WaveChartV2
           key={`${view.symbol}:${selectedPosition?.positionId ?? `${selected?.call.contractId ?? 'underlying'}:${selected?.put.contractId ?? ''}`}`}
-          view={chartView}
+          view={view}
           callReference={selected?.call}
           putReference={selected?.put}
           position={selectedPosition}
@@ -537,39 +531,6 @@ export function defaultStrategyKey(
 
 function strategyIsBullish(kind: StrategyOpportunityView['kind']): boolean {
   return kind === 'LONG_CALL' || kind === 'BULL_CALL_DEBIT' || kind === 'BULL_PUT_CREDIT'
-}
-
-function AnalysisHorizonControl({
-  view,
-  value,
-  onChange,
-}: {
-  view: PredictiveTradeView
-  value: number
-  onChange: (value: number) => void
-}) {
-  const horizons = view.tastycast?.horizons ?? []
-  if (horizons.length < 2) return null
-  return (
-    <label className="pair-select analysis-horizon-select">
-      <span>Analysis horizon</span>
-      <select aria-label="Analysis horizon" value={value} onChange={(event) => onChange(Number(event.target.value))}>
-        {horizons.map((horizon) => <option key={horizon.horizonSeconds} value={horizon.horizonSeconds}>{horizon.horizonSeconds / 60}m</option>)}
-      </select>
-    </label>
-  )
-}
-
-function analysisHorizonView(view: PredictiveTradeView, horizonSeconds: number): PredictiveTradeView {
-  const horizon = view.tastycast?.horizons.find((candidate) => candidate.horizonSeconds === horizonSeconds)
-  if (!horizon || horizonSeconds === (view.horizonMinutes ?? 5) * 60) return view
-  return {
-    ...view,
-    horizonMinutes: horizonSeconds / 60,
-    forecast: horizon.path,
-    modelUpProbability: horizon.probabilityUp,
-    confidence: horizon.directionAgreement,
-  }
 }
 
 function ApplicationShell({
