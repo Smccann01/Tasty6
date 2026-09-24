@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 pub const STRUCTURE_ADVICE_POLICY_VERSION: &str = "TASTYCAST_STRUCTURE_ADVICE_V1";
 pub const STRUCTURE_ADVICE_POLICY_VERSION_V2: &str = "TASTYCAST_STRUCTURE_ADVICE_V2";
+pub const STRUCTURE_ADVICE_POLICY_VERSION_V3: &str =
+    "TASTYCAST_STRUCTURE_ADVICE_V3_MAGAZINE_STAGING";
 pub const STRUCTURE_ADVICE_AUTHORITY: &str = "SHADOW_STRUCTURE_ADVICE_NO_EXECUTION_AUTHORITY";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -176,6 +178,66 @@ pub fn advise_structure_v2(
         forecast,
         acceptance,
         STRUCTURE_ADVICE_POLICY_VERSION_V2,
+        advised_kind,
+        alternate_kind,
+        gate,
+        reason_codes,
+        probability_up,
+        upside_touch,
+        downside_touch,
+        v4_notes,
+    )
+}
+
+/// Names a direction-aligned family for prebuilt magazine staging whenever the served forecast is
+/// accepted. Legacy Run evidence remains visible as confirmation context but cannot delay trade
+/// construction; execution still requires `consider()` and the independent fire/risk gates.
+#[must_use]
+pub fn advise_structure_v3(
+    forecast: &TastyCastForecast,
+    acceptance: &ForecastAcceptance,
+    run: &RunState,
+    v4_notes: Vec<StructureAdviceNote>,
+) -> ForecastStructureAdvice {
+    let probability_up = forecast
+        .horizon(acceptance.horizon_seconds)
+        .map_or(0.5, |horizon| horizon.probability_up);
+    let (upside_touch, downside_touch) = barrier_touches(forecast, acceptance.horizon_seconds);
+    let mut reason_codes = acceptance.reason_codes.clone();
+    reason_codes.extend(run.reason_codes.iter().cloned());
+    let (advised_kind, alternate_kind, gate) = if acceptance.accepted() {
+        reason_codes.push("STRUCTURE_STAGED_BEFORE_IGNITION".to_owned());
+        reason_codes.push("RUN_CONFIRMATION_IS_NOT_CONSTRUCTION_AUTHORITY".to_owned());
+        match acceptance.archetype {
+            ForecastArchetype::StrongBullish | ForecastArchetype::ModerateBullish => (
+                StructureKind::BullPutCredit,
+                Some(StructureKind::BullCallDebit),
+                StructureAdviceGate::ExpressionsOpen,
+            ),
+            ForecastArchetype::StrongBearish | ForecastArchetype::ModerateBearish => (
+                StructureKind::BearCallCredit,
+                Some(StructureKind::BearPutDebit),
+                StructureAdviceGate::ExpressionsOpen,
+            ),
+            ForecastArchetype::Neutral | ForecastArchetype::Uncertain => (
+                StructureKind::None,
+                None,
+                StructureAdviceGate::ExpressionsClosed,
+            ),
+        }
+    } else {
+        reason_codes.push("STRUCTURE_NONE_WHILE_EXPRESSIONS_CLOSED".to_owned());
+        (
+            StructureKind::None,
+            None,
+            StructureAdviceGate::ExpressionsClosed,
+        )
+    };
+
+    finish_advice(
+        forecast,
+        acceptance,
+        STRUCTURE_ADVICE_POLICY_VERSION_V3,
         advised_kind,
         alternate_kind,
         gate,
@@ -467,6 +529,42 @@ mod tests {
                 .reason_codes
                 .iter()
                 .any(|reason| reason == "STRUCTURE_NONE_WHILE_RUN_NOT_ARMED")
+        );
+    }
+
+    #[test]
+    fn v3_idle_run_stages_an_accepted_forecast_without_granting_authority() {
+        let input = samples(80, 0.02);
+        let mut forecast = forecast_at(
+            &TastyCastConfig::default(),
+            "AMD",
+            &input,
+            input.last().unwrap().timestamp,
+        )
+        .unwrap();
+        forecast.quality = ForecastQuality::High;
+        forecast.regime_confidence = 0.9;
+        forecast.source_age_ms = 0;
+        let horizon = forecast
+            .horizons
+            .iter_mut()
+            .find(|item| item.horizon_seconds == 300)
+            .unwrap();
+        horizon.probability_up = 0.82;
+        horizon.direction_agreement = 0.95;
+        let acceptance = assess_forecast(&forecast, 300).unwrap();
+        let run = crate::RunState::idle(forecast.regime, "MOMENTUM_DISAGREES", Some(-0.01));
+        let advice = advise_structure_v3(&forecast, &acceptance, &run, Vec::new());
+        assert_eq!(advice.policy_version, STRUCTURE_ADVICE_POLICY_VERSION_V3);
+        assert_eq!(advice.advised_kind, StructureKind::BullPutCredit);
+        assert_eq!(advice.alternate_kind, Some(StructureKind::BullCallDebit));
+        assert_eq!(advice.gate, StructureAdviceGate::ExpressionsOpen);
+        assert_eq!(advice.authority, STRUCTURE_ADVICE_AUTHORITY);
+        assert!(
+            advice
+                .reason_codes
+                .iter()
+                .any(|reason| reason == "RUN_CONFIRMATION_IS_NOT_CONSTRUCTION_AUTHORITY")
         );
     }
 

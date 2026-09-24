@@ -47,7 +47,7 @@ const MAX_DAILY_REPORTS: usize = 366;
 const CONFORMAL_VERSION: &str = "TASTYCAST_ADAPTIVE_CONFORMAL_V2";
 const MINIMUM_CONFORMAL_SAMPLES: usize = 30;
 const MAXIMUM_CONFORMAL_SAMPLES_PER_HORIZON: usize = 512;
-const DIRECTION_CALIBRATION_VERSION: &str = "TASTYCAST_DIRECTION_CALIBRATION_V1";
+const DIRECTION_CALIBRATION_VERSION: &str = "TASTYCAST_DIRECTION_CALIBRATION_V2_PRIOR_DAY_MONOTONE";
 const MINIMUM_DIRECTION_SAMPLES: usize = 30;
 const MAXIMUM_DIRECTION_SAMPLES_PER_HORIZON: usize = 512;
 const HAZARD_THINNING_POLICY_VERSION: &str = "SYMBOL_SIDE_DISTANCE_60_SECOND_BUCKET_V1";
@@ -2124,20 +2124,39 @@ fn rebuild_direction_state(connection: &Connection, learning_root: &Path) -> Res
         MAXIMUM_DIRECTION_SAMPLES_PER_HORIZON,
     )?;
     let mut statement = connection.prepare(
-        "SELECT horizon_seconds,probability_up,realized_return
+        "SELECT trading_date,symbol,horizon_seconds,forecast_payload_zstd,realized_return
          FROM forecast_examples
          WHERE realized_return IS NOT NULL
-         ORDER BY outcome_timestamp,forecast_id",
+         ORDER BY trading_date,symbol,horizon_seconds,sample_rank,forecast_id",
     )?;
     let rows = statement.query_map([], |row| {
         Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, f64>(1)?,
-            row.get::<_, f64>(2)?,
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, Vec<u8>>(3)?,
+            row.get::<_, f64>(4)?,
         ))
     })?;
+    let mut retained_blocks = BTreeSet::new();
     for row in rows {
-        let (horizon, probability_up, realized_return) = row?;
+        let (trading_date, symbol, horizon, compressed, realized_return) = row?;
+        let payload: Value =
+            serde_json::from_slice(&zstd::stream::decode_all(compressed.as_slice())?)?;
+        let Some(probability_up) = payload
+            .get("horizon")
+            .and_then(|value| value.get("rawProbabilityUp"))
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
+        else {
+            continue;
+        };
+        let Some(bin) = direction_calibration_bin(probability_up) else {
+            continue;
+        };
+        if !retained_blocks.insert((trading_date, symbol, horizon, bin)) {
+            continue;
+        }
         calibrator.observe_probability(u32::try_from(horizon)?, probability_up, realized_return)?;
     }
     atomic_json(
@@ -2146,6 +2165,13 @@ fn rebuild_direction_state(connection: &Connection, learning_root: &Path) -> Res
             .join("adaptive-direction-state.json"),
         &calibrator,
     )
+}
+
+fn direction_calibration_bin(probability_up: f64) -> Option<u8> {
+    [0.0, 0.45, 0.50, 0.55, 0.65, 1.000_000_1]
+        .windows(2)
+        .position(|edges| probability_up >= edges[0] && probability_up < edges[1])
+        .and_then(|index| u8::try_from(index).ok())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -4485,6 +4511,49 @@ mod tests {
         assert_eq!(sample_rank("forecast/1"), sample_rank("forecast/1"));
         assert_ne!(sample_rank("forecast/1"), sample_rank("forecast/2"));
         assert!(sample_rank("forecast/1") >= 0);
+    }
+
+    #[test]
+    fn direction_state_uses_raw_probability_and_one_symbol_day_bin_observation() {
+        let directory = tempdir().unwrap();
+        let connection = Connection::open_in_memory().unwrap();
+        initialize_schema(&connection).unwrap();
+        for (id, raw_probability, served_probability, rank) in
+            [("first", 0.90, 0.10, 1_i64), ("second", 0.92, 0.20, 2_i64)]
+        {
+            let payload = zstd_json(&json!({
+                "horizon": {"rawProbabilityUp": raw_probability}
+            }))
+            .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO forecast_examples(
+                       forecast_id,horizon_seconds,session_id,trading_date,symbol,
+                       decision_timestamp,ensemble_version,config_hash,regime,quality,
+                       probability_up,expected_return,direction_agreement,forecast_dispersion,
+                       sample_rank,forecast_payload_zstd,outcome_timestamp,realized_return
+                     ) VALUES(?,300,'session','2026-09-24','SPY','2026-09-24T14:30:00Z',
+                              'ensemble','config','TREND_UP','HIGH',?,0.01,0.8,0.1,?,?,
+                              '2026-09-24T14:35:00Z',0.01)",
+                    params![id, served_probability, rank, payload],
+                )
+                .unwrap();
+        }
+        fs::create_dir_all(directory.path().join("calibration")).unwrap();
+        rebuild_direction_state(&connection, directory.path()).unwrap();
+        let state: Value = serde_json::from_slice(
+            &fs::read(
+                directory
+                    .path()
+                    .join("calibration/adaptive-direction-state.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let observations = state["buckets"]["300"].as_array().unwrap();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0]["probabilityUp"], 0.90);
+        assert_eq!(state["version"], DIRECTION_CALIBRATION_VERSION);
     }
 
     #[test]

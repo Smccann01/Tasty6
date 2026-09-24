@@ -55,7 +55,7 @@ use tasty6_simulation::{
     SimExchange, SimExecutionEvent, SimFillPolicy, SimMarketQuote, reconstruct_execution,
     spread_order_request,
 };
-use tasty6_tastycast::structure_advice::{advise_structure_v2, v4_structure_notes};
+use tasty6_tastycast::structure_advice::{advise_structure_v3, v4_structure_notes};
 use tasty6_tastycast::v4::frozen_v3_controls;
 use tasty6_tastycast::v4_campaign::{V4_CAMPAIGN_STATE_AUTHORITY, V4CampaignState};
 use tasty6_tastycast::v4_skill::{
@@ -8776,7 +8776,7 @@ fn attach_structure_advice(projection: &mut ReplayUiProjection) -> Result<()> {
         return Ok(());
     };
     let run = detect_run(&forecast, &acceptance);
-    let advice = advise_structure_v2(
+    let advice = advise_structure_v3(
         &forecast,
         &acceptance,
         &run,

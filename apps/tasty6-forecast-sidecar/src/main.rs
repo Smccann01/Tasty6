@@ -38,7 +38,7 @@ const MAX_RECORDS_PER_SLICE: u64 = 2_000;
 const CONFORMAL_VERSION: &str = "TASTYCAST_ADAPTIVE_CONFORMAL_V2";
 const MINIMUM_CONFORMAL_SAMPLES: usize = 30;
 const MAXIMUM_CONFORMAL_SAMPLES_PER_HORIZON: usize = 512;
-const DIRECTION_CALIBRATION_VERSION: &str = "TASTYCAST_DIRECTION_CALIBRATION_V1";
+const DIRECTION_CALIBRATION_VERSION: &str = "TASTYCAST_DIRECTION_CALIBRATION_V2_PRIOR_DAY_MONOTONE";
 const MINIMUM_DIRECTION_SAMPLES: usize = 30;
 const MAXIMUM_DIRECTION_SAMPLES_PER_HORIZON: usize = 512;
 const MINIMUM_MODEL_SKILL_SAMPLES: usize = 30;
@@ -1062,7 +1062,6 @@ impl Sidecar {
             self.outcome_journal
                 .append(&JournalRecord::from_event(&envelope)?)?;
             self.conformal.observe(&item.horizon, realized_return)?;
-            self.direction.observe(&item.horizon, realized_return)?;
             self.skill.observe(&item.horizon, realized_return)?;
             self.residual
                 .observe(&item.factor_snapshot, realized_return - item.raw_expected);
@@ -1075,12 +1074,6 @@ impl Sidecar {
                     .calibration_state_dir
                     .join("adaptive-conformal-state.json"),
                 &self.conformal,
-            )?;
-            atomic_json(
-                &self
-                    .calibration_state_dir
-                    .join("adaptive-direction-state.json"),
-                &self.direction,
             )?;
             atomic_json(
                 &self.calibration_state_dir.join("adaptive-model-skill.json"),

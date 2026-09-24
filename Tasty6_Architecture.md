@@ -140,7 +140,7 @@ differ, the narrower authority always wins.
 | Delayed outcomes and forecast metrics | Terminal scores plus realized path volatility, upside/downside excursion, forecast-aligned MFE/MAE, source-cross pattern, interquartile touch/first-touch, terminal direction, every standardized barrier touch, and first-touch time are implemented | Unit-tested with bounded barrier examples and skill-map compilation; representative longitudinal evidence remains incomplete | No qualified multi-regime barrier calibration or learned first-passage promotion claim. |
 | Immutable `ScenarioSet` and option repricing | Implemented, tested, and connected to the live read-only session engine | Fresh real quote/Greek frames have produced lineage-consistent contract projections for admitted movers; SPY remains blocked when Greeks are stale | Selected admitted movers publish authoritative `SCENARIO_EVALUATED_UNCALIBRATED` contracts; stale symbols remain reference-only |
 | Forecast acceptance and archetype | Implemented and tested as `TASTYCAST_FORECAST_ACCEPTANCE_V1`; it uses only causal underlying-forecast evidence and cannot inspect option economics | Unit and UI contract tests cover accepted/abstained decisions, score integrity, lineage, and fail-closed legacy payloads | Runs only on current causal forecast evidence; abstention closes new expression/SIM entry while preserving research and existing-position management. |
-| Forecast structure advice | Implemented as `TASTYCAST_STRUCTURE_ADVICE_V1` in [`tastycast/src/structure_advice.rs`](tastycast/src/structure_advice.rs); session engine attaches `structureAdvice` after TastyCast and V4 | Unit tests cover chop/abstain → `NONE`, accepted strong-bull → `BULL_PUT_CREDIT` with debit alternate, and V4 notes that cannot change `advisedKind`. Adapter rejects a tradable kind while `EXPRESSIONS_CLOSED`. | Authority is `SHADOW_STRUCTURE_ADVICE_NO_EXECUTION_AUTHORITY`. It names a family; it cannot open expression search, prune, or authorize LIVE. |
+| Forecast structure advice | Implemented as `TASTYCAST_STRUCTURE_ADVICE_V3_MAGAZINE_STAGING` in [`tastycast/src/structure_advice.rs`](tastycast/src/structure_advice.rs); session engine attaches `structureAdvice` after TastyCast and V4 | Unit tests cover abstain → `NONE`, accepted forecast + idle Run → direction-aligned credit-first staging with a debit alternate, and V4 notes that cannot change `advisedKind`. Adapter rejects a tradable kind while `EXPRESSIONS_CLOSED`. | Authority is `SHADOW_STRUCTURE_ADVICE_NO_EXECUTION_AUTHORITY`. It names a pre-ignition family; it cannot prune, authorize LIVE, or bypass `consider()`/fire/risk gates. |
 | Forecast compatibility filter | Independently versioned SHADOW, SOFT, and HARD policies plus bounded journaling, learning, calibration, qualification, and expiring activation artifacts are implemented for long contracts and all four vertical families | Unit, producer, compiler, qualifier, adapter, and UI tests cover debit/credit objectives, uncertainty bounds, missing evidence, lineage, counts, and stale activation | Current mode remains SHADOW until the five-day SOFT qualification passes. SOFT affects SIM eligibility only; HARD requires a separate twenty-day SOFT campaign and prunes qualified spreads only. No broker-write authority is granted. |
 | Trade qualification sidecar | A deterministic SHADOW policy verifies forecast direction, frozen-ScenarioSet economics, net leg Greeks, stressed execution cost, freshness, liquidity, and forecast compatibility for every expression. The independent sidecar reproduces engine decisions and retains only bounded latest state. | Policy tests, engine compile, UI validation, and mismatch detection are implemented; chronological outcome qualification has not started | Results are `SHADOW_ONLY_UNVALIDATED` and cannot filter SIM orders until a separate promotion campaign proves improved after-cost outcomes. |
 | Four defined-risk vertical families, evaluation, Pareto/rank views | Implemented and tested; live vertical generation/evaluation is attached to the same ScenarioSet as single contracts and is now gated by forecast acceptance | Live UI audit exercised all four vertical families plus long calls/puts before the new gate; Spread Lab component tests pass with published evidence and fail closed with none | New operating expressions/spreads require an accepted forecast. The Spread Lab is a viewer of published two-leg evaluations, not a browser-side optimizer. Missing current evidence produces zero structures. |
@@ -1015,9 +1015,13 @@ least 10% normalized direction edge, 55% model consensus, 45% regime confidence,
 no older than five seconds. Low and Abstain add `FORECAST_QUALITY_BELOW_ACCEPTABLE` and abstain.
 The three dispositions are `ACCEPTED_CALIBRATED`,
 `ACCEPTED_UNCALIBRATED`, and `ABSTAIN`. An uncalibrated acceptance authorizes bounded SIM research
-only; it does not claim validated edge. `ACCEPTED_CALIBRATED` is emitted when the online direction
-calibrator is Active with enough matured samples for that horizon. Conformal interval evidence
-never promotes this disposition on its own; it contributes only interval-coverage quality and adds
+only; it does not claim validated edge. `ACCEPTED_CALIBRATED` is emitted only when the frozen
+prior-day direction calibrator has enough matured samples both for the horizon and the selected
+probability bin. The compiler retains at most one raw-probability observation per trading day ×
+symbol × horizon × bin and fits a weighted monotone map. Same-session outcomes cannot rewrite the
+served direction map. If calibration would cross 50% and reverse the raw direction, acceptance
+fails closed with `DIRECTION_CALIBRATION_REVERSED_SIGNAL`. Conformal interval evidence never
+promotes this disposition on its own; it contributes only interval-coverage quality and adds
 `INTERVAL_CALIBRATED_DIRECTION_UNCALIBRATED`. Archetypes are `STRONG_BULLISH`, `MODERATE_BULLISH`,
 `NEUTRAL`, `MODERATE_BEARISH`, `STRONG_BEARISH`, or `UNCERTAIN`.
 
@@ -1070,19 +1074,18 @@ displayed spreads.
 
 After acceptance, the session engine attaches `structureAdvice`
 ([`tastycast/src/structure_advice.rs`](tastycast/src/structure_advice.rs), policy
-`TASTYCAST_STRUCTURE_ADVICE_V1`). This is a **structure identity**, not a price and not a SIM
-selector. It copies the V1 archetype and nearest 1.0σ upside/downside analytical touch
-probabilities from the served barrier surface:
+`TASTYCAST_STRUCTURE_ADVICE_V3_MAGAZINE_STAGING`). This is a **structure identity**, not a price and
+not a SIM selector. It names a family before ignition so legacy Run confirmation cannot delay
+construction. Run evidence remains attached as cached confirmation context; `consider()`, forecast
+acceptance, option economics, risk, and fire gates retain authority.
 
-| Archetype (and V1 accepted) | `advisedKind` | Alternate |
+| Archetype (accepted) | `advisedKind` | Alternate |
 |---|---|---|
-| `STRONG_BULLISH` | `LONG_CALL` | `BULL_CALL_DEBIT` |
-| `MODERATE_BULLISH` | `BULL_PUT_CREDIT` | `BULL_CALL_DEBIT` |
-| `STRONG_BEARISH` | `LONG_PUT` | `BEAR_PUT_DEBIT` |
-| `MODERATE_BEARISH` | `BEAR_CALL_CREDIT` | `BEAR_PUT_DEBIT` |
-| `NEUTRAL` / `UNCERTAIN` / V1 `ABSTAIN` | `NONE` | none |
+| `STRONG_BULLISH` / `MODERATE_BULLISH` | `BULL_PUT_CREDIT` | `BULL_CALL_DEBIT` |
+| `STRONG_BEARISH` / `MODERATE_BEARISH` | `BEAR_CALL_CREDIT` | `BEAR_PUT_DEBIT` |
+| `NEUTRAL` / `UNCERTAIN` / `ABSTAIN` | `NONE` | none |
 
-`gate` is `EXPRESSIONS_OPEN` only when V1 accepted; otherwise `EXPRESSIONS_CLOSED` and
+`gate` is `EXPRESSIONS_OPEN` only when the forecast is accepted; otherwise `EXPRESSIONS_CLOSED` and
 `advisedKind` must be `NONE`. The adapter rejects a tradable kind while the gate is closed.
 Authority is `SHADOW_STRUCTURE_ADVICE_NO_EXECUTION_AUTHORITY`. A strike-map disagreement with
 direction adds `FORECAST_STRIKE_MAP_DISAGREES` and does not flip the family. Optional `v4Notes`
@@ -1262,8 +1265,8 @@ The warm path retains up to four candidates for each symbol and direction. Every
 source snapshot/evaluation, exact contract IDs and quantities, bid/ask timestamps, Greek timestamps,
 maximum loss, remaining-move requirement, age-indexed remaining-excursion curve, configuration hash,
 and the complete cached static `consider()`
-disposition. `arm_candidate` moves a row to `ARMED` only while quote age is at most 2 seconds,
-Greeks age at most 75 seconds, and the consider snapshot and ticket are at most 3 seconds old.
+disposition. `arm_candidate` moves a row to `ARMED` only while quote age is at most 5 seconds,
+Greeks age at most 330 seconds, and the consider snapshot and ticket are at most 3 seconds old.
 Rotten evidence becomes `BLOCKED`; there is no optimistic reuse.
 
 Fast construction is deliberately two-sided even while TastyCast is `ABSTAIN`. The veto controls
@@ -1274,7 +1277,8 @@ The hot actor has no TastyCast, V4, GBDT, TimesFM, chain crawl, Pareto search, o
 It emits `FIRE_UP`, `FIRE_DOWN`, or `HOLD` from price/volume acceleration, option participation,
 call/put delta flow, and optional IV acceleration, with 250 ms buckets, one-second persistence, a
 500 ms maximum sample gap, and a 500 ms release. A fire requires a
-direction-matched live ticket, fresh cached TastyCast acceptance/data health, current quote,
+direction-matched live ticket, fresh cached TastyCast acceptance/data health, a two-second live
+quote last-look for every leg,
 sufficient remaining excursion and time, first-20%-of-wave entry, no prior fire for the WaveId, and
 a bounded dynamic portfolio last-look. The authoritative SIM state then executes the unchanged
 `consider()` against the exact candidate; any race fails closed. Fast-entry audit writes are queued

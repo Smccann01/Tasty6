@@ -2,6 +2,19 @@
 
 Acceptance gates are recorded here. A later failure or contract change reopens affected gates.
 
+## 2026-09-24 Calibration stability and pre-ignition structure repair
+
+- Direction calibration is now compiled from raw probabilities with at most one observation per
+  trading day × symbol × horizon × probability bin, fitted through weighted monotone PAVA, and
+  frozen during the live session.
+- A direction bin must independently meet the sample floor. Calibration that would reverse the raw
+  side across 50% causes an explicit `DIRECTION_CALIBRATION_REVERSED_SIGNAL` abstention.
+- `TASTYCAST_STRUCTURE_ADVICE_V3_MAGAZINE_STAGING` opens direction-aligned, credit-first family
+  staging for an accepted forecast even when legacy Run momentum disagrees. Run remains evidence;
+  it no longer owns construction timing.
+- POP, after-cost expectancy, risk, cached-veto, fire freshness, and final `consider()` gates remain
+  unchanged. Fast Wave remains shadow-only pending its governed campaign.
+
 ## 2026-09-24 Admission reachability and operator truthfulness repair
 
 - Candidate preflight now retains the concrete `consider()` rejection instead of overwriting it

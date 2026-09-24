@@ -1206,9 +1206,8 @@ pub fn assess_forecast(
     const MINIMUM_SCORE: f64 = 0.60;
     let horizon = forecast.horizon(horizon_seconds)?;
     let direction_edge = ((horizon.probability_up - 0.5).abs() * 2.0).clamp(0.0, 1.0);
-    let direction_calibrated = horizon.direction_calibration.as_ref().is_some_and(|state| {
-        state.status == ConformalStatus::Active && state.sample_size >= state.minimum_samples
-    });
+    let direction_calibrated = direction_is_calibrated(horizon);
+    let calibration_reversed_direction = direction_calibrated && direction_was_reversed(horizon);
     // Conformal state calibrates interval coverage only. It does not calibrate the direction
     // probability, so it must never promote this forecast to `AcceptedCalibrated`. Direction
     // auto-calibration may promote once it has enough matured outcomes.
@@ -1252,9 +1251,12 @@ pub fn assess_forecast(
     if overall_score < MINIMUM_SCORE {
         reason_codes.push("OVERALL_SCORE_BELOW_60_PERCENT".to_owned());
     }
+    if calibration_reversed_direction {
+        reason_codes.push("DIRECTION_CALIBRATION_REVERSED_SIGNAL".to_owned());
+    }
     let disposition = if reason_codes.is_empty() {
         if direction_calibrated {
-            reason_codes.push("DIRECTION_CALIBRATED_ONLINE".to_owned());
+            reason_codes.push("DIRECTION_CALIBRATED_PRIOR_DAY".to_owned());
             ForecastAcceptanceDisposition::AcceptedCalibrated
         } else {
             if horizon
@@ -1302,6 +1304,20 @@ pub fn assess_forecast(
             data_quality,
         },
         reason_codes,
+    })
+}
+
+fn direction_was_reversed(horizon: &HorizonForecast) -> bool {
+    horizon.raw_probability_up.is_some_and(|raw| {
+        (raw - 0.5).abs() > f64::EPSILON
+            && (horizon.probability_up - 0.5).abs() > f64::EPSILON
+            && (raw - 0.5).is_sign_positive() != (horizon.probability_up - 0.5).is_sign_positive()
+    })
+}
+
+fn direction_is_calibrated(horizon: &HorizonForecast) -> bool {
+    horizon.direction_calibration.as_ref().is_some_and(|state| {
+        state.status == ConformalStatus::Active && state.sample_size >= state.minimum_samples
     })
 }
 
@@ -1815,8 +1831,8 @@ struct DirectionObservation {
     realized_up: bool,
 }
 
-/// Bounded online direction-probability calibrator. Observations may be added only after their
-/// forecast horizon has elapsed; applying this state to a later forecast is causal.
+/// Bounded direction-probability calibrator. Production state is compiled from matured prior-day
+/// evidence; applying that frozen state to a later forecast is causal.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdaptiveDirectionCalibrator {
@@ -1935,11 +1951,12 @@ impl AdaptiveDirectionCalibrator {
             }
             let observations = self.buckets.get(&horizon.horizon_seconds);
             let sample_size = observations.map_or(0, VecDeque::len);
-            let active = sample_size >= self.minimum_samples;
-            let mapped = observations
-                .filter(|_| active)
-                .map(|values| calibrated_direction_probability(values, horizon.probability_up));
-            if let Some(calibrated) = mapped {
+            let mapped = observations.and_then(|values| {
+                calibrated_direction_probability(values, horizon.probability_up)
+            });
+            let active = sample_size >= self.minimum_samples
+                && mapped.is_some_and(|(_, bin_samples)| bin_samples >= self.minimum_samples);
+            if let Some((calibrated, _)) = mapped.filter(|_| active) {
                 horizon.probability_up = calibrated;
             }
             horizon.direction_calibration = Some(DirectionHorizonCalibration {
@@ -2111,7 +2128,7 @@ const DIRECTION_CALIBRATION_EDGES: [f64; 6] = [0.0, 0.45, 0.50, 0.55, 0.65, 1.00
 fn calibrated_direction_probability(
     observations: &VecDeque<DirectionObservation>,
     probability_up: f64,
-) -> f64 {
+) -> Option<(f64, usize)> {
     let mut counts = [(0_u32, 0_u32); 5];
     for item in observations {
         if let Some(index) = direction_bin(item.probability_up) {
@@ -2121,9 +2138,29 @@ fn calibrated_direction_probability(
             }
         }
     }
-    let index = direction_bin(probability_up).unwrap_or(2);
-    let (wins, n) = counts[index];
-    ((f64::from(wins) + 1.0) / (f64::from(n) + 2.0)).clamp(0.02, 0.98)
+    let index = direction_bin(probability_up)?;
+    let mut blocks = Vec::<(usize, usize, f64, f64)>::new();
+    for (bin, (wins, n)) in counts.iter().copied().enumerate() {
+        if n == 0 {
+            continue;
+        }
+        blocks.push((bin, bin, f64::from(wins) + 1.0, f64::from(n) + 2.0));
+        while blocks.len() >= 2 {
+            let right = blocks[blocks.len() - 1];
+            let left = blocks[blocks.len() - 2];
+            if left.2 / left.3 <= right.2 / right.3 {
+                break;
+            }
+            let _ = blocks.pop();
+            let _ = blocks.pop();
+            blocks.push((left.0, right.1, left.2 + right.2, left.3 + right.3));
+        }
+    }
+    let calibrated = blocks
+        .iter()
+        .find(|block| block.0 <= index && index <= block.1)
+        .map(|block| (block.2 / block.3).clamp(0.02, 0.98))?;
+    Some((calibrated, counts[index].1 as usize))
 }
 
 fn direction_bin(probability_up: f64) -> Option<usize> {
@@ -3459,7 +3496,99 @@ mod tests {
             acceptance
                 .reason_codes
                 .iter()
-                .any(|reason| reason == "DIRECTION_CALIBRATED_ONLINE")
+                .any(|reason| reason == "DIRECTION_CALIBRATED_PRIOR_DAY")
+        );
+    }
+
+    #[test]
+    fn direction_calibration_is_monotone_and_requires_samples_in_the_selected_bin() {
+        let mut contradictory = VecDeque::new();
+        for _ in 0..20 {
+            contradictory.push_back(DirectionObservation {
+                probability_up: 0.20,
+                realized_up: true,
+            });
+            contradictory.push_back(DirectionObservation {
+                probability_up: 0.90,
+                realized_up: false,
+            });
+        }
+        let low = calibrated_direction_probability(&contradictory, 0.20)
+            .unwrap()
+            .0;
+        let high = calibrated_direction_probability(&contradictory, 0.90)
+            .unwrap()
+            .0;
+        assert!(low <= high);
+
+        let input = samples(80, 0.01);
+        let mut forecast = forecast_at(
+            &TastyCastConfig::default(),
+            "SPY",
+            &input,
+            input.last().unwrap().timestamp,
+        )
+        .unwrap();
+        let selected = forecast
+            .horizons
+            .iter_mut()
+            .find(|horizon| horizon.horizon_seconds == 300)
+            .unwrap();
+        selected.probability_up = 0.90;
+        selected.raw_probability_up = Some(0.90);
+        let mut calibrator = AdaptiveDirectionCalibrator::new("direction-test-v2", 10, 64).unwrap();
+        for _ in 0..20 {
+            calibrator.observe_probability(300, 0.20, 0.01).unwrap();
+        }
+        calibrator.observe_probability(300, 0.90, -0.01).unwrap();
+        calibrator.apply(&mut forecast).unwrap();
+        let selected = forecast.horizon(300).unwrap();
+        assert_eq!(
+            selected.direction_calibration.as_ref().unwrap().status,
+            ConformalStatus::Warming
+        );
+        assert!((selected.probability_up - 0.90).abs() <= f64::EPSILON);
+    }
+
+    #[test]
+    fn accepted_gate_abstains_when_calibration_reverses_direction() {
+        let input = samples(80, 0.02);
+        let mut forecast = forecast_at(
+            &TastyCastConfig::default(),
+            "SPY",
+            &input,
+            input.last().unwrap().timestamp,
+        )
+        .unwrap();
+        forecast.quality = ForecastQuality::High;
+        forecast.regime_confidence = 0.9;
+        forecast.source_age_ms = 0;
+        let horizon = forecast
+            .horizons
+            .iter_mut()
+            .find(|horizon| horizon.horizon_seconds == 300)
+            .unwrap();
+        horizon.raw_probability_up = Some(0.80);
+        horizon.probability_up = 0.30;
+        horizon.direction_agreement = 0.95;
+        horizon.direction_calibration = Some(DirectionHorizonCalibration {
+            version: "direction-test-v2".to_owned(),
+            status: ConformalStatus::Active,
+            sample_size: 30,
+            minimum_samples: 30,
+            brier_score: Some(0.25),
+            reliability_error: Some(0.05),
+        });
+        let acceptance = assess_forecast(&forecast, 300).unwrap();
+        assert_eq!(
+            acceptance.disposition,
+            ForecastAcceptanceDisposition::Abstain
+        );
+        assert!(
+            acceptance
+                .reason_codes
+                .iter()
+                .any(|reason| reason == "DIRECTION_CALIBRATION_REVERSED_SIGNAL")
         );
     }
 
