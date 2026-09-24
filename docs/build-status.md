@@ -15,6 +15,10 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
 - Full subscription restoration is split into at most 200 event topics per frame. The first frame
   resets provider state and later frames extend it without reset; the qualified maximum roster is
   restored without one oversized message.
+- Controlled qualification also reproduced DXLink's `ERROR` response on a half-open connection.
+  Protocol errors now enter the same bounded reconnect path and replay the current authoritative
+  subscription instead of terminating the recorder; repeated errors remain rate-limited by
+  backoff.
 - Dynamic mover control no longer receives events through a bounded channel awaited by the socket
   reader. It independently tails the already-durable normalized journal, so serial REST quote and
   chain hydration can delay roster preparation but cannot stop DXLink reads or keepalives.

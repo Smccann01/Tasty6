@@ -466,7 +466,7 @@ async fn run_dxlink_stream_internal(
         .await
         {
             Ok(ConnectionExit::Deadline) => return Ok(()),
-            Ok(ConnectionExit::Disconnected) | Err(DxlinkError::Transport) => {
+            Ok(ConnectionExit::Disconnected) => {
                 reconnect_reason = "transport-closed";
                 recorder.record_health("DISCONNECTED", reconnect_reason, Utc::now())?;
                 reconnect_attempt = reconnect_attempt.saturating_add(1);
@@ -490,7 +490,17 @@ async fn run_dxlink_stream_internal(
                 let wake = (Instant::now() + Duration::from_secs(seconds)).min(deadline);
                 sleep_until(wake).await;
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                let Some(reason) = reconnect_reason_for_error(&error) else {
+                    return Err(error);
+                };
+                reconnect_reason = reason;
+                recorder.record_health("DISCONNECTED", reconnect_reason, Utc::now())?;
+                reconnect_attempt = reconnect_attempt.saturating_add(1);
+                let seconds = 1_u64 << reconnect_attempt.saturating_sub(1).min(5);
+                let wake = (Instant::now() + Duration::from_secs(seconds)).min(deadline);
+                sleep_until(wake).await;
+            }
         }
     }
     Ok(())
@@ -956,6 +966,17 @@ fn liveness_exit(
     }
 }
 
+fn reconnect_reason_for_error(error: &DxlinkError) -> Option<&'static str> {
+    match error {
+        DxlinkError::Transport => Some("transport-closed"),
+        // DXLink can answer an expired or half-open connection with an ERROR control frame. The
+        // bounded current subscription is safe to replay; backoff prevents a malformed request
+        // from creating a tight reconnect loop.
+        DxlinkError::Protocol => Some("protocol-error"),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 struct HandshakeState {
     subscription_sent: bool,
@@ -1155,6 +1176,22 @@ mod tests {
         assert_eq!(
             liveness_exit(false, true, HANDSHAKE_TIMEOUT, Duration::from_secs(0),),
             Some(ConnectionExit::HandshakeTimeout)
+        );
+    }
+
+    #[test]
+    fn transport_and_protocol_failures_are_reconnectable_but_contract_errors_are_not() {
+        assert_eq!(
+            reconnect_reason_for_error(&DxlinkError::Transport),
+            Some("transport-closed")
+        );
+        assert_eq!(
+            reconnect_reason_for_error(&DxlinkError::Protocol),
+            Some("protocol-error")
+        );
+        assert_eq!(
+            reconnect_reason_for_error(&DxlinkError::InvalidSubscription),
+            None
         );
     }
 

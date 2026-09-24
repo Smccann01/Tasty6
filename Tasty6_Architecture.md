@@ -812,7 +812,9 @@ and transport recovery. During the declared regular-session activity window, twe
 actual `FEED_DATA` journals `STALE`, closes the socket, and enters bounded reconnect backoff. A
 ten-second incomplete-handshake deadline and five-second write deadline cover silent control-plane
 failures. Reconnect retains the latest complete subscription and publishes `RECONNECTED` only after
-that subscription has been restored; SIM remains fail-closed until quotes and Greeks are fresh.
+that subscription has been restored. A provider `ERROR` frame from an expired or half-open
+connection is also reconnectable with the same bounded backoff rather than process-fatal; SIM
+remains fail-closed until quotes and Greeks are fresh.
 
 `MoverEngine → DailyMoverTracker → raw-first REST hydration → OptionSubscriptionManager → DXLink
 delta` remains in-process but no longer sits on the socket's event-delivery path. The mover
