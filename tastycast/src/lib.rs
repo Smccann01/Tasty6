@@ -1207,7 +1207,7 @@ pub fn assess_forecast(
     let horizon = forecast.horizon(horizon_seconds)?;
     let direction_edge = ((horizon.probability_up - 0.5).abs() * 2.0).clamp(0.0, 1.0);
     let direction_calibrated = direction_is_calibrated(horizon);
-    let calibration_reversed_direction = direction_calibrated && direction_was_reversed(horizon);
+    let calibration_reversed_direction = direction_was_reversed(horizon);
     // Conformal state calibrates interval coverage only. It does not calibrate the direction
     // probability, so it must never promote this forecast to `AcceptedCalibrated`. Direction
     // auto-calibration may promote once it has enough matured outcomes.
@@ -3551,7 +3551,7 @@ mod tests {
     }
 
     #[test]
-    fn accepted_gate_abstains_when_calibration_reverses_direction() {
+    fn acceptance_abstains_when_served_probability_reverses_raw_direction() {
         let input = samples(80, 0.02);
         let mut forecast = forecast_at(
             &TastyCastConfig::default(),
@@ -3573,8 +3573,8 @@ mod tests {
         horizon.direction_agreement = 0.95;
         horizon.direction_calibration = Some(DirectionHorizonCalibration {
             version: "direction-test-v2".to_owned(),
-            status: ConformalStatus::Active,
-            sample_size: 30,
+            status: ConformalStatus::Warming,
+            sample_size: 0,
             minimum_samples: 30,
             brier_score: Some(0.25),
             reliability_error: Some(0.05),

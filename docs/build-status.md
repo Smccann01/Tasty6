@@ -9,6 +9,8 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
   frozen during the live session.
 - A direction bin must independently meet the sample floor. Calibration that would reverse the raw
   side across 50% causes an explicit `DIRECTION_CALIBRATION_REVERSED_SIGNAL` abstention.
+- The unqualified V1 factor-residual learner is now research-only: it may collect matured outcomes,
+  but its correlated minute-level bins cannot rewrite served expected return or direction.
 - `TASTYCAST_STRUCTURE_ADVICE_V3_MAGAZINE_STAGING` opens direction-aligned, credit-first family
   staging for an accepted forecast even when legacy Run momentum disagrees. Run remains evidence;
   it no longer owns construction timing.

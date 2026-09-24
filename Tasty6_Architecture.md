@@ -1025,6 +1025,11 @@ promotes this disposition on its own; it contributes only interval-coverage qual
 `INTERVAL_CALIBRATED_DIRECTION_UNCALIBRATED`. Archetypes are `STRONG_BULLISH`, `MODERATE_BULLISH`,
 `NEUTRAL`, `MODERATE_BEARISH`, `STRONG_BEARISH`, or `UNCERTAIN`.
 
+The V1 factor-residual learner continues to collect matured research evidence, but it has no served
+forecast authority. Its correlated minute-level bins have not passed a day-block campaign, so it
+cannot rewrite served expected return or `probabilityUp`. `rawProbabilityUp` therefore remains the
+auditable pre-calibration direction baseline.
+
 The operating invariant is:
 
 ```text

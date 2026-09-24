@@ -26,11 +26,11 @@ use tasty6_tastycast::{
     CrossMarketFeature, FACTOR_RESIDUAL_VERSION, FactorSnapshot, FeatureConditionedHazardArtifact,
     ForecastScore, HorizonForecast, JointPriceIvModelArtifact, MODEL_SKILL_VERSION,
     MarketStateSnapshot, ShadowPathChallenger, TastyCastConfig, TastyCastError, TastyCastForecast,
-    after_hours_chop_skip, apply_factor_residual, assess_uncertainty,
-    attach_barrier_hazard_challenger, attach_barrier_router, attach_barrier_surface,
-    attach_competing_risk_challenger, attach_cross_market_context,
-    attach_feature_conditioned_hazard, attach_joint_price_iv_challenger, attach_market_state,
-    attach_shadow_path_challenger, forecast_at_with_skill, score_horizon,
+    after_hours_chop_skip, assess_uncertainty, attach_barrier_hazard_challenger,
+    attach_barrier_router, attach_barrier_surface, attach_competing_risk_challenger,
+    attach_cross_market_context, attach_feature_conditioned_hazard,
+    attach_joint_price_iv_challenger, attach_market_state, attach_shadow_path_challenger,
+    forecast_at_with_skill, score_horizon,
 };
 
 const MAX_SAMPLES_PER_SYMBOL: usize = 2_100;
@@ -686,17 +686,9 @@ impl Sidecar {
                 }
                 self.conformal.apply(&mut forecast)?;
                 self.direction.apply(&mut forecast)?;
-                let own = trailing_return(&contiguous.iter().collect::<Vec<_>>(), decision, 300);
-                let spy_samples = self
-                    .samples
-                    .get("SPY")
-                    .into_iter()
-                    .flatten()
-                    .filter(|sample| sample.timestamp <= decision)
-                    .collect::<Vec<_>>();
-                let spy = trailing_return(&spy_samples, decision, 300);
-                let snapshot = FactorSnapshot::from_forecast(&forecast, own, spy);
-                apply_factor_residual(&mut forecast, &self.residual, &snapshot)?;
+                // V1 factor residuals remain a research learner only. They are updated below from
+                // matured outcomes, but cannot rewrite the served probability or expected return;
+                // their minute-level correlated samples have not passed a day-block campaign.
                 attach_barrier_surface(&mut forecast)?;
                 if let Some(model) = self.barrier_hazard_model.as_ref() {
                     // A same-day or future artifact is deliberately ignored. The analytical
