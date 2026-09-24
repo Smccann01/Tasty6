@@ -13,6 +13,9 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
 - Live option `MARKET_SUMMARY.openInterest` and current Greeks now build bounded OI terrain on the
   warm worker. The terrain is attached to Action snapshots and exposed to operators; it remains
   structural context, never a directional fire-tick trigger.
+- Live warm-up exposed and closed the upstream subscription half of that contract: both initial and
+  dynamically rotated option symbols now request DXLink `Summary` alongside Quote and Greeks, so
+  `openInterest` can actually reach the warm OI builder.
 - Both directional shelves are constructed under `ABSTAIN`; the cached TastyCast direction controls
   arming/firing. Tickets carry an age-indexed remaining-excursion curve sourced from WaveForecast
   when available and a conservative deterministic fallback otherwise.
