@@ -248,7 +248,7 @@ mod tests {
             .to_utc();
         (0..80)
             .map(|index| PriceSample {
-                timestamp: start + chrono::Duration::seconds(i64::try_from(index).unwrap()),
+                timestamp: start + chrono::Duration::seconds(i64::from(index)),
                 price: 100.0 + drift * f64::from(index),
                 snapshot_id: SnapshotId::derived(&format!("fs-{index}")),
             })

@@ -765,6 +765,7 @@ fn refresh_symbol_authority(
             object.insert(key.to_owned(), Value::Array(Vec::new()));
         }
         object.remove("forecastCompatibility");
+        object.remove("waveTrader");
     }
     Ok(())
 }
@@ -1067,7 +1068,8 @@ mod tests {
             "contracts": [{"candidateId":"old"}],
             "spreads": [{"candidateId":"old"}],
             "strategyOpportunities": [{"opportunityId":"old"}],
-            "forecastCompatibility": {"observations":1}
+            "forecastCompatibility": {"observations":1},
+            "waveTrader": {"authority":"SIM_RESEARCH_ONLY_NO_BROKER_WRITE_AUTHORITY"}
         });
         let base = serde_json::json!({
             "operatingContext": {"connectionState":"CONNECTED"},
@@ -1089,5 +1091,6 @@ mod tests {
         );
         assert_eq!(local["contracts"].as_array().unwrap().len(), 0);
         assert!(local.get("forecastCompatibility").is_none());
+        assert!(local.get("waveTrader").is_none());
     }
 }

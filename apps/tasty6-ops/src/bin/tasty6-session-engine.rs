@@ -63,6 +63,10 @@ use tasty6_tastycast::{
     BarrierSide, ForecastAcceptance, RunDirection, RunState, TastyCastForecast, assess_forecast,
     detect_run,
 };
+use tasty6_wave::{
+    AttackDisposition as WaveAttackDisposition, Direction as WaveDirection, WAVE_AUTHORITY,
+    WaveActivation, WaveEvaluation, validate_wave_activation,
+};
 
 const BUILTIN_MOVER_UNIVERSE: &str = include_str!("../../../../config/mover-universe.txt");
 const PRICE_HISTORY_SECONDS: i64 = 900;
@@ -151,6 +155,12 @@ struct Arguments {
     /// Optional state directory published by the read-only `TastyCast` sidecar.
     #[arg(long)]
     tastycast_state_dir: Option<PathBuf>,
+    /// Optional state directory published by the SIM/research-only Wave Trader sidecar.
+    #[arg(long)]
+    wave_state_dir: Option<PathBuf>,
+    /// Optional governed Wave activation. Without it Wave evidence remains display/shadow only.
+    #[arg(long)]
+    wave_activation: Option<PathBuf>,
     /// Optional shared, bounded archive of completed SIM trades used for cross-session research.
     #[arg(long)]
     research_trade_ledger_file: Option<PathBuf>,
@@ -634,6 +644,8 @@ struct SimulationEvidence {
     advised_kinds: Vec<SpreadKind>,
     horizon_seconds: u32,
     run_state: RunDirection,
+    wave_activation_required: bool,
+    wave_candidate_key: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1100,6 +1112,7 @@ impl LiveSimulationRuntime {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn consider(
         &mut self,
         symbol: &str,
@@ -1109,6 +1122,32 @@ impl LiveSimulationRuntime {
         advised_kinds: &[SpreadKind],
         horizon_seconds: u32,
         run_state: RunDirection,
+    ) -> Result<()> {
+        self.consider_with_wave(
+            symbol,
+            probability_up,
+            evaluations,
+            forecast_accepted,
+            advised_kinds,
+            horizon_seconds,
+            run_state,
+            false,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn consider_with_wave(
+        &mut self,
+        symbol: &str,
+        probability_up: Option<f64>,
+        evaluations: &[SpreadEvaluation],
+        forecast_accepted: bool,
+        advised_kinds: &[SpreadKind],
+        horizon_seconds: u32,
+        run_state: RunDirection,
+        wave_activation_required: bool,
+        wave_candidate_key: Option<&str>,
     ) -> Result<()> {
         self.refresh_position_probabilities(evaluations);
         self.proposal_book.insert(
@@ -1129,6 +1168,10 @@ impl LiveSimulationRuntime {
         if !forecast_accepted {
             self.increment_funnel("FORECAST_REJECTED", 1);
             self.record_selection_rejection("FORECAST_NOT_ACCEPTED");
+            return Ok(());
+        }
+        if wave_activation_required && wave_candidate_key.is_none() {
+            self.record_selection_rejection("QUALIFIED_WAVE_GATE_REJECTED");
             return Ok(());
         }
         self.increment_funnel("FORECAST_ACCEPTED", 1);
@@ -1213,7 +1256,11 @@ impl LiveSimulationRuntime {
         );
         let mut eligible = Vec::new();
         for evaluation in evaluations {
-            let reason = if !direction_matches(evaluation.candidate.kind) {
+            let reason = if wave_candidate_key
+                .is_some_and(|candidate| evaluation.candidate.candidate_id.to_string() != candidate)
+            {
+                Some("WAVE_CANDIDATE_MISMATCH")
+            } else if !direction_matches(evaluation.candidate.kind) {
                 Some(if advised_kinds.is_empty() && !run_skip_quality {
                     "FORECAST_DIRECTION_MISMATCH"
                 } else {
@@ -2932,6 +2979,8 @@ struct SessionEngine {
     position_pins_file: Option<PathBuf>,
     research_pins_file: Option<PathBuf>,
     tastycast_state_dir: Option<PathBuf>,
+    wave_state_dir: Option<PathBuf>,
+    wave_activation: Option<WaveActivation>,
     research_trade_ledger_file: Option<PathBuf>,
     pop_calibration_path: Option<PathBuf>,
     pop_calibration: Option<CalibrationCurve>,
@@ -3026,6 +3075,7 @@ impl SessionEngine {
         prediction_config_template.validate()?;
         let compatibility_activation =
             load_compatibility_activation(arguments.forecast_compatibility_activation.as_deref())?;
+        let wave_activation = load_wave_activation(arguments.wave_activation.as_deref())?;
         let compatibility_policy = compatibility_activation
             .as_ref()
             .map(ForecastCompatibilityPolicy::from_activation)
@@ -3055,6 +3105,7 @@ impl SessionEngine {
             "operating_policy_bundle": policy_bundle,
             "forecast_compatibility_policy": compatibility_policy.policy_version,
             "forecast_compatibility_activation": compatibility_activation,
+            "wave_activation": wave_activation,
         }))?;
         let mut focused_symbols = BTreeSet::new();
         focused_symbols.insert(primary_symbol.clone());
@@ -3128,6 +3179,8 @@ impl SessionEngine {
             position_pins_file: arguments.position_pins_file.clone(),
             research_pins_file: arguments.research_pins_file.clone(),
             tastycast_state_dir: arguments.tastycast_state_dir.clone(),
+            wave_state_dir: arguments.wave_state_dir.clone(),
+            wave_activation,
             research_trade_ledger_file: arguments.research_trade_ledger_file.clone(),
             pop_calibration_path,
             pop_calibration,
@@ -3979,6 +4032,18 @@ impl SessionEngine {
                 }),
             )?;
         }
+        if let Some(root) = self.wave_state_dir.as_deref() {
+            self.projection_writer.write_json(
+                &root.join("focus.json"),
+                &json!({
+                    "schemaVersion": 1,
+                    "authority": WAVE_AUTHORITY,
+                    "symbols": predictive_focus,
+                    "movers": predictive_movers,
+                    "generatedAt": now
+                }),
+            )?;
+        }
         let mut published = BTreeMap::new();
         let mut simulation_evidence = Vec::new();
         let mut accepted_forecast_pins = BTreeSet::new();
@@ -4016,6 +4081,14 @@ impl SessionEngine {
                 accepted_forecast_pins.insert(symbol.clone());
             }
             projection.discovery_universe = Some(self.discovery_universe.clone());
+            attach_wave_trader(
+                &mut projection,
+                self.wave_state_dir.as_deref(),
+                self.wave_activation.as_ref(),
+                symbol,
+                now,
+                self.last_snapshot_at,
+            )?;
             apply_strike_gate_acceptance_authority(
                 &mut projection,
                 self.compatibility_policy,
@@ -4056,15 +4129,23 @@ impl SessionEngine {
                 self.performance
                     .record("strategy_projection", timings.strategy_projection);
                 self.persist_compatibility_projection(&projection, timings)?;
+                let qualified_wave =
+                    qualified_wave_candidate(&projection, self.wave_activation.as_ref())?;
                 simulation_evidence.push(SimulationEvidence {
                     symbol: symbol.clone(),
-                    probability_up: projection.model_up_probability,
+                    probability_up: qualified_wave
+                        .as_ref()
+                        .map_or(projection.model_up_probability, |(_, probability_up)| {
+                            Some(*probability_up)
+                        }),
                     evaluations,
                     counterfactuals,
                     forecast_accepted: forecast_is_accepted(&projection),
                     advised_kinds: structure_advice_spread_kinds(&projection),
                     horizon_seconds: forecast_horizon_seconds(&projection),
                     run_state: projection_run_direction(&projection),
+                    wave_activation_required: self.wave_activation.is_some(),
+                    wave_candidate_key: qualified_wave.map(|(candidate, _)| candidate),
                 });
                 self.simulation.forecast_gates.insert(
                     symbol.clone(),
@@ -4079,7 +4160,7 @@ impl SessionEngine {
         if simulation_active {
             let selection_started = Instant::now();
             for evidence in &simulation_evidence {
-                self.simulation.consider(
+                self.simulation.consider_with_wave(
                     &evidence.symbol,
                     evidence.probability_up,
                     &evidence.evaluations,
@@ -4087,6 +4168,8 @@ impl SessionEngine {
                     &evidence.advised_kinds,
                     evidence.horizon_seconds,
                     evidence.run_state,
+                    evidence.wave_activation_required,
+                    evidence.wave_candidate_key.as_deref(),
                 )?;
                 if evidence.forecast_accepted {
                     self.simulation
@@ -6139,6 +6222,73 @@ fn load_v4_campaign_state(path: &Path) -> Result<V4CampaignState> {
     Ok(state)
 }
 
+fn attach_wave_trader(
+    projection: &mut ReplayUiProjection,
+    state_dir: Option<&Path>,
+    activation: Option<&WaveActivation>,
+    symbol: &str,
+    now: DateTime<Utc>,
+    engine_source_at: Option<DateTime<Utc>>,
+) -> Result<()> {
+    let Some(state_dir) = state_dir else {
+        return Ok(());
+    };
+    let path = state_dir.join("latest").join(format!("{symbol}.json"));
+    let Ok(metadata) = fs::metadata(&path) else {
+        return Ok(());
+    };
+    if metadata.len() > 2 * 1024 * 1024 {
+        bail!("Wave Trader latest evidence exceeds the bounded size limit")
+    }
+    let bytes = fs::read(&path)
+        .with_context(|| format!("read Wave Trader projection {}", path.display()))?;
+    let evaluation: WaveEvaluation = serde_json::from_slice(&bytes)
+        .with_context(|| format!("invalid Wave Trader projection {}", path.display()))?;
+    if evaluation.action.symbol != symbol || evaluation.wave.symbol != symbol {
+        bail!("Wave Trader symbol mismatch for {symbol}")
+    }
+    if evaluation.authority != WAVE_AUTHORITY
+        || evaluation.action.authority != WAVE_AUTHORITY
+        || evaluation.wave.authority != WAVE_AUTHORITY
+        || evaluation.attack.authority != WAVE_AUTHORITY
+        || evaluation
+            .forecast
+            .as_ref()
+            .is_some_and(|forecast| forecast.authority != WAVE_AUTHORITY)
+    {
+        bail!("Wave Trader evidence attempted to exceed shadow/SIM authority")
+    }
+    if let Some(activation) = activation {
+        validate_wave_evaluation_activation(&evaluation, activation)?;
+    }
+    let observed_at = evaluation.action.observed_at;
+    if evaluation.wave.observed_at != observed_at || (now - observed_at).num_milliseconds() > 30_000
+    {
+        return Ok(());
+    }
+    let Some(engine_source_at) = engine_source_at else {
+        return Ok(());
+    };
+    if observed_at > engine_source_at + ChronoDuration::seconds(1) {
+        return Ok(());
+    }
+    let mut value = serde_json::to_value(evaluation)?;
+    if let Some(activation) = activation
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert(
+            "activation".to_owned(),
+            json!({
+                "activation_id": activation.activation_id,
+                "execution_scope": activation.execution_scope,
+                "authority": activation.authority,
+            }),
+        );
+    }
+    projection.wave_trader = Some(value);
+    Ok(())
+}
+
 #[allow(clippy::cast_precision_loss)]
 fn align_actual_history_to_forecast(
     projection: &mut ReplayUiProjection,
@@ -6233,7 +6383,7 @@ fn spread_cycle_score(
         .map(|evaluation| evaluation.expected_return_on_risk)
         .collect::<Vec<_>>();
     let target_stop_edge =
-        ((item.probability_target - item.probability_stop + 1.0) / 2.0).clamp(0.0, 1.0);
+        f64::midpoint(item.probability_target - item.probability_stop, 1.0).clamp(0.0, 1.0);
     policy.ranking_expected_value * normalize_scores(item.expected_pnl_micros, &expected_values)
         + policy.ranking_probability_profit * (0.70 * selection_pop(item) + 0.30 * target_stop_edge)
         + policy.ranking_return_on_risk * normalize_scores(item.expected_return_on_risk, &returns)
@@ -7205,7 +7355,87 @@ fn load_compatibility_activation(
     Ok(Some(activation))
 }
 
+fn load_wave_activation(path: Option<&Path>) -> Result<Option<WaveActivation>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let metadata = fs::metadata(path)
+        .with_context(|| format!("Wave activation {} is unavailable", path.display()))?;
+    if !metadata.is_file() || metadata.len() > 1024 * 1024 {
+        bail!("Wave activation must be a bounded regular file")
+    }
+    let activation: WaveActivation = serde_json::from_slice(&fs::read(path)?)?;
+    validate_wave_activation(&activation)?;
+    if activation.activated_at > Utc::now() + ChronoDuration::seconds(1) {
+        bail!("Wave activation is future-dated")
+    }
+    Ok(Some(activation))
+}
+
+fn qualified_wave_candidate(
+    projection: &ReplayUiProjection,
+    activation: Option<&WaveActivation>,
+) -> Result<Option<(String, f64)>> {
+    let Some(activation) = activation else {
+        return Ok(None);
+    };
+    let Some(value) = projection.wave_trader.as_ref() else {
+        return Ok(None);
+    };
+    let evaluation: WaveEvaluation = serde_json::from_value(value.clone())?;
+    validate_wave_evaluation_activation(&evaluation, activation)?;
+    if evaluation.attack.disposition != WaveAttackDisposition::SimEligible {
+        return Ok(None);
+    }
+    let candidate = evaluation
+        .attack
+        .candidate
+        .as_ref()
+        .context("SIM-eligible Wave decision has no candidate")?;
+    let probability_up = match evaluation.wave.direction {
+        WaveDirection::Up => 1.0,
+        WaveDirection::Down => 0.0,
+        WaveDirection::None => bail!("SIM-eligible Wave decision has no direction"),
+    };
+    if candidate.contract.contract_key.trim().is_empty() {
+        bail!("SIM-eligible Wave decision has no candidate key")
+    }
+    Ok(Some((
+        candidate.contract.contract_key.clone(),
+        probability_up,
+    )))
+}
+
+fn validate_wave_evaluation_activation(
+    evaluation: &WaveEvaluation,
+    activation: &WaveActivation,
+) -> Result<()> {
+    if evaluation.wave.config_hash != activation.configuration_hash
+        || evaluation.action.scoring_version != activation.action_policy_version
+        || evaluation.wave.detector_version != activation.wave_detector_version
+        || evaluation
+            .forecast
+            .as_ref()
+            .is_some_and(|forecast| forecast.forecast_version != activation.forecast_version)
+        || evaluation
+            .attack
+            .candidate
+            .as_ref()
+            .is_some_and(|candidate| {
+                candidate.selector_version != activation.option_selector_version
+            })
+    {
+        bail!("Wave evidence does not match the governed activation")
+    }
+    Ok(())
+}
+
 #[cfg(test)]
+#[allow(
+    clippy::cloned_ref_to_slice_refs,
+    clippy::float_cmp,
+    clippy::unnecessary_get_then_check
+)]
 mod tests {
     use super::*;
     use chrono::TimeZone;
@@ -8572,6 +8802,8 @@ mod tests {
             position_pins_file: None,
             research_pins_file: None,
             tastycast_state_dir: None,
+            wave_state_dir: None,
+            wave_activation: None,
             research_trade_ledger_file: None,
             strike_model_evidence_file: None,
             skill_matrix_file: None,
@@ -8647,6 +8879,8 @@ mod tests {
             position_pins_file: None,
             research_pins_file: None,
             tastycast_state_dir: None,
+            wave_state_dir: None,
+            wave_activation: None,
             research_trade_ledger_file: None,
             strike_model_evidence_file: None,
             skill_matrix_file: None,

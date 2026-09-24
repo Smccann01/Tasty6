@@ -60,7 +60,7 @@ impl OptionModelPolicy {
         }
     }
 
-    /// Live SIM surfaces: quotes still have to be recent, but DXLink Greeks are sparse.
+    /// Live SIM surfaces: quotes still have to be recent, but `DXLink` Greeks are sparse.
     #[must_use]
     pub fn live_sim() -> Self {
         Self {

@@ -316,7 +316,7 @@ mod tests {
 
         fn benchmark_gpu(&self, input: &[f32]) -> Result<Duration, AcceleratorDisableReason> {
             let _ = input;
-            self.gpu_ms.map(|ms| Duration::from_millis(ms))
+            self.gpu_ms.map(Duration::from_millis)
         }
     }
 

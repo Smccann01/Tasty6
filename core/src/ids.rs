@@ -78,6 +78,12 @@ canonical_id!(LiveFillId);
 canonical_id!(LivePositionId);
 canonical_id!(EvidenceBundleId);
 canonical_id!(IncidentId);
+canonical_id!(ActionSnapshotId);
+canonical_id!(WaveId);
+canonical_id!(AttackCandidateId);
+canonical_id!(WaveOutcomeId);
+canonical_id!(TradeWaveOutcomeId);
+canonical_id!(TacticalAssessmentId);
 
 #[cfg(test)]
 mod tests {

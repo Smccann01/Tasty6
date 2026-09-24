@@ -42,6 +42,10 @@ pub struct ReplayUiProjection {
     /// Optional read-only ensemble evidence supplied by the independent `TastyCast` sidecar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tastycast: Option<Value>,
+    /// Optional SIM/research-only Wave Trader evidence supplied by the independent sidecar.
+    /// This object is display/research evidence and never grants broker-write authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wave_trader: Option<Value>,
     /// Versioned causal gate between the underlying forecast and new trade-expression search.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forecast_acceptance: Option<Value>,
@@ -683,6 +687,7 @@ impl ReplayUiProjectionBuilder {
             strategy_opportunities: Vec::new(),
             positions: Vec::new(),
             tastycast: None,
+            wave_trader: None,
             forecast_acceptance: None,
             forecast_compatibility: None,
             research: None,

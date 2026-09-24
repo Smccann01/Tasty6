@@ -2708,6 +2708,7 @@ dependencies = [
  "tasty6-replay",
  "tasty6-simulation",
  "tasty6-tastycast",
+ "tasty6-wave",
  "tempfile",
  "tokio",
  "uuid",
@@ -2917,6 +2918,32 @@ dependencies = [
  "clap",
  "serde_json",
  "tasty6-core",
+]
+
+[[package]]
+name = "tasty6-wave"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tasty6-core",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "tasty6-wave-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tasty6-core",
+ "tasty6-wave",
 ]
 
 [[package]]

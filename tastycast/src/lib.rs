@@ -2975,8 +2975,7 @@ mod tests {
         .unwrap();
         let agr_300 = forecast
             .horizon(300)
-            .map(|item| item.direction_agreement)
-            .unwrap_or(0.0);
+            .map_or(0.0, |item| item.direction_agreement);
         match forecast.quality {
             ForecastQuality::High => {
                 assert!(agr_300 >= 0.78);
@@ -3028,7 +3027,7 @@ mod tests {
         let rth_close_edt = DateTime::parse_from_rfc3339("2026-09-18T20:00:00Z")
             .unwrap()
             .to_utc();
-        let rth_open_est = DateTime::parse_from_rfc3339("2026-01-16T14:30:00Z")
+        let winter_rth_open = DateTime::parse_from_rfc3339("2026-01-16T14:30:00Z")
             .unwrap()
             .to_utc();
         let after_hours = DateTime::parse_from_rfc3339("2026-09-18T21:00:00Z")
@@ -3045,7 +3044,7 @@ mod tests {
         assert!(is_us_equity_regular_hours(
             rth_close_edt - Duration::seconds(60)
         ));
-        assert!(is_us_equity_regular_hours(rth_open_est));
+        assert!(is_us_equity_regular_hours(winter_rth_open));
         assert!(!is_us_equity_regular_hours(after_hours));
     }
 
@@ -3415,9 +3414,11 @@ mod tests {
                 .status,
             ConformalStatus::Warming
         );
-        assert_eq!(
-            warming_horizon.raw_probability_up.unwrap(),
-            raw.horizon(300).unwrap().probability_up
+        assert!(
+            (warming_horizon.raw_probability_up.unwrap()
+                - raw.horizon(300).unwrap().probability_up)
+                .abs()
+                <= f64::EPSILON
         );
 
         for _ in 0..5 {

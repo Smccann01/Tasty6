@@ -17,6 +17,8 @@ const TRANSIENT_CURRENT_SESSION_PATHS: &[&str] = &[
     "tastycast/model-forecasts.t6j",
     "tastycast/outcomes.t6j",
     "tastycast/latest",
+    "wave/evaluations.jsonl",
+    "wave/latest",
     "ui/views",
 ];
 

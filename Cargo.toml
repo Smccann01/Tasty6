@@ -24,6 +24,8 @@ members = [
     "platform",
     "apps/tasty6-ops",
     "apps/tasty6-forecast-sidecar",
+    "wave",
+    "apps/tasty6-wave",
 ]
 resolver = "3"
 

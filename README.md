@@ -10,8 +10,14 @@ Tasty 6 is a prediction-first options-trading research laboratory. The authorita
 - `docs/programs/TastyCast_V4_Master_Program.md` — frozen V4 research/shadow forecasting program.
 - `docs/programs/TastyCast_V4_Skill_Matrix.md` — V4.1 hierarchical skill and residual-correlation memory.
 - `docs/programs/TastyCast_V4_Campaign_Manifest.md` — V4.2 campaign identity and sequential promotion.
+- `docs/wave-trader.md` — SIM/research-only Wave Trader contracts, operating path, and authority gates.
 
 The implementation is a Rust modular monolith. Python may be introduced later for offline research, but authoritative event processing, replay, risk, and execution state remain in the deterministic Rust core.
+
+The new `tasty6-wave` crate implements the deterministic SCAN → DETECT → FOCUS → ATTACK →
+MANAGE → LEARN path as an isolated challenger. It is intentionally not connected to broker writes
+or promoted into the continuous session engine. The `tasty6-wave` executable accepts chronological
+causal JSONL frames for replay and SIM research; see `docs/wave-trader.md`.
 
 ## Current build
 
@@ -147,6 +153,12 @@ atomically publishes focused views into the existing SSE UI. It always reports P
 write `NONE`; it does not start ARM or the live gateway. Fresh option contracts and spreads remain
 unavailable until the captured quote/Greek evidence satisfies the strict ScenarioSet authority
 contract.
+
+The Wave Trader upgrade is an isolated SIM/research challenger. Its deterministic replay, model
+research, OpenAI shadow analysis, identical-tape qualification, and governed SIM activation commands
+are documented in [`docs/wave-trader.md`](docs/wave-trader.md). A Wave sidecar can publish bounded
+latest evidence for the session engine and dedicated UI workspace; it cannot grant broker-write
+authority or bypass the existing `consider()`/risk path.
 
 An experimental causal-baseline evaluator can score a sufficiently long recorded after-hours replay without inventing UI forecasts or opening the formal Build 4 gate:
 

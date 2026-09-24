@@ -1,0 +1,23 @@
+[package]
+name = "tasty6-wave-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "tasty6-wave"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tasty6-core = { path = "../../core" }
+tasty6-wave = { path = "../../wave" }
+
+[lints]
+workspace = true

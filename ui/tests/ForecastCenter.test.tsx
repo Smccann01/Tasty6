@@ -150,10 +150,9 @@ describe('authoritative V4 Forecast Center contract', () => {
     expect(parsed.discoveryUniverse).toContain('AMD')
   })
 
-  it('accepts the recorded AMD detail projection used as a search fallback', () => {
-    const view = JSON.parse(
-      readFileSync(resolve(process.cwd(), 'public/views/AMD.json'), 'utf8'),
-    ) as unknown
+  it('accepts an AMD detail projection used as a search fallback', () => {
+    const view = marketOnlyTestView()
+    view.symbol = 'AMD'
     expect(parseAuthoritativeView(view).symbol).toBe('AMD')
   })
 

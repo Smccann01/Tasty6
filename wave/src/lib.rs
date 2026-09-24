@@ -1,0 +1,53 @@
+//! Deterministic, SIM-only Wave Trader operating domain.
+//!
+//! This crate deliberately has no broker, network, or wall-clock dependency. It turns bounded,
+//! causal market evidence into attention, wave, forecast, and attack decisions. The existing
+//! `TastyCast` path remains the comparison control until chronological qualification promotes a
+//! Wave Trader component outside this crate.
+
+mod action;
+mod attack;
+mod detector;
+mod engine;
+mod focus;
+mod forecast;
+mod inference;
+mod label;
+mod learning;
+mod management;
+mod models;
+mod oi;
+mod outcome;
+mod qualification;
+mod radar;
+mod research_agents;
+mod tactical;
+mod types;
+
+pub use action::*;
+pub use attack::*;
+pub use detector::*;
+pub use engine::*;
+pub use focus::*;
+pub use forecast::*;
+pub use inference::*;
+pub use label::*;
+pub use learning::*;
+pub use management::*;
+pub use models::*;
+pub use oi::*;
+pub use outcome::*;
+pub use qualification::*;
+pub use radar::*;
+pub use research_agents::*;
+pub use tactical::*;
+pub use types::*;
+
+/// The initial Wave Trader can emit SIM and research decisions only.
+pub const WAVE_AUTHORITY: &str = "SIM_RESEARCH_ONLY_NO_BROKER_WRITE_AUTHORITY";
+/// Tactical language-model assessments are context only.
+pub const TACTICAL_AUTHORITY: &str = "SHADOW_ONLY_NO_EXECUTION_AUTHORITY";
+/// Frozen short operating horizons. Longer horizons remain contextual research.
+pub const OPERATING_HORIZONS_SECONDS: [u32; 6] = [30, 60, 120, 180, 300, 600];
+/// A Wave Trader position may never intentionally remain open beyond this age.
+pub const MAXIMUM_HOLD_SECONDS: u32 = 600;

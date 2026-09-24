@@ -2,6 +2,39 @@
 
 Acceptance gates are recorded here. A later failure or contract change reopens affected gates.
 
+## 2026-09-23 Wave Trader deterministic operating slice
+
+- Added an isolated `tasty6-wave` domain crate and JSONL replay executable implementing the
+  SCAN → DETECT → FOCUS → ATTACK → MANAGE → LEARN challenger path. Its published authority is
+  always `SIM_RESEARCH_ONLY_NO_BROKER_WRITE_AUTHORITY`; TastyCast remains the operating control.
+- Froze serializable action, wave identity/state/forecast, remaining-value, playbook, attack,
+  health, outcome, failure-attribution, tactical-shadow, and inference-backend contracts. Added
+  stable namespaced IDs for their lineage.
+- Added causal 5/15/30/60-second flow windows, OI terrain, abnormal-change ActionScore, bounded
+  20/5/3 focus allocation, hysteretic wave-state transitions, separate deterministic specialist
+  controls, and 30/60/120/180/300/600-second barrier races.
+- Added after-cost real-contract selection with neutral single-leg/vertical competition and an
+  ordered attack gate that cannot bypass the existing `consider()` result. Added risk-first wave
+  management with the hard 600-second ceiling.
+- Added post-hoc MFE/MAE, peak-time, barrier-first, false-ignition, and option-capture labels,
+  separate trade-wave outcomes, and diagnostic failure attribution. Future observations enter only
+  this label path.
+- Added accelerator selection that requires warmed output equivalence and a valid CPU fallback.
+  The tactical-assessment contract remains `SHADOW_ONLY_NO_EXECUTION_AUTHORITY`.
+- Added the repaired horizon/factor residual learner, chronological logistic controls, deterministic
+  GBDT challengers, strict holdout evaluation, identical-opportunity campaign qualification, all
+  required economic/timing/safety metrics, and a no-bypass content-bound SIM activation artifact.
+- Added the OpenAI tactical Responses tool loop with an exact read-only allowlist and strict output,
+  plus bounded ignition/contract/exit analysts and a supervisor that can only propose replay
+  experiments. Both paths use `store: false`; neither has policy, promotion, risk, or execution tools.
+- Added Wave sidecar state publication, session-engine causal/authority validation, storage retention,
+  runtime UI contract validation, and a dedicated operator Wave view. TastyCast remains untouched as
+  the control.
+- Verification: all 29 Wave domain tests, three OpenAI-host tests, and all 67 UI tests pass; focused
+  and full-workspace strict Clippy pass; the complete Rust workspace test suite, UI typecheck/lint,
+  optimized UI build, and optimized Rust workspace build pass. No empirical M18 qualification
+  result, position-manager activation, or broker authority is claimed.
+
 ## 2026-09-20 TastyCast V4 Research Forecast Center
 
 - The session engine can attach a research-only `v4ForecastCenter` projection from the current

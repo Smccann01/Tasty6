@@ -13,6 +13,7 @@ import { PositionMonitor } from '../components/PositionMonitor'
 import { ResearchDashboard } from '../components/ResearchDashboard'
 import { TastyCastPanel } from '../components/TastyCastPanel'
 import { ForecastModels, ensembleModelCount } from '../components/ForecastModels'
+import { WaveTraderPanel } from '../components/WaveTraderPanel'
 import { StrategyRibbon } from '../components/StrategyRibbon'
 import { WorkspaceDock } from '../components/WorkspaceDock'
 import { DecisionRail } from '../components/DecisionRail'
@@ -322,6 +323,7 @@ function ContractApplication({ view, moverSelected, onMoverSelect, forecastStatu
             count: ensembleModelCount(dockView),
             content: <ForecastModels view={dockView} />,
           },
+          { id: 'WAVE', label: 'Wave', content: <WaveTraderPanel evaluation={view.waveTrader} /> },
           {
             id: 'STRATEGIES',
             label: 'Expressions',
@@ -443,6 +445,7 @@ function ReplayApplication({ view, moverSelected, onMoverSelect, forecastStatus,
             count: ensembleModelCount(dockView),
             content: <ForecastModels view={dockView} />,
           },
+          { id: 'WAVE', label: 'Wave', content: <WaveTraderPanel evaluation={view.waveTrader} /> },
           {
             id: 'STRATEGIES',
             label: 'Expressions',

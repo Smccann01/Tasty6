@@ -30,6 +30,7 @@ tasty6-positions = { path = "../../positions" }
 tasty6-replay = { path = "../../replay" }
 tasty6-simulation = { path = "../../simulation" }
 tasty6-tastycast = { path = "../../tastycast" }
+tasty6-wave = { path = "../../wave" }
 journal = { package = "tasty6-journal", path = "../../journal" }
 tokio.workspace = true
 

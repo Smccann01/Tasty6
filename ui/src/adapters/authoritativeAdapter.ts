@@ -131,6 +131,7 @@ function isAuthoritativeView(value: unknown): value is PredictiveTradeView {
     || !Array.isArray(view.positions)
     || !view.positions.every(position)
     || (view.tastycast !== undefined && !tastycast(view.tastycast, view.symbol))
+    || (view.waveTrader !== undefined && !waveTrader(view.waveTrader, view.symbol))
     || (view.forecastAcceptance !== undefined && !forecastAcceptance(view.forecastAcceptance, view.predictionId))
     || (view.forecastCompatibility !== undefined && !forecastCompatibilitySummary(view.forecastCompatibility, view.predictionId))
     || (view.research !== undefined && !researchReport(view.research))
@@ -192,6 +193,63 @@ function isAuthoritativeView(value: unknown): value is PredictiveTradeView {
     && unique((view.strategyOpportunities ?? []).map((item) => item.opportunityId))
     && unique((view.strategyOpportunities ?? []).map((item) => item.strategyKey))
     && unique(view.positions.map((item) => item.positionId))
+}
+
+function waveTrader(value: unknown, expectedSymbol: string): boolean {
+  if (!record(value) || !record(value.action) || !record(value.wave) || !record(value.attack)) return false
+  const authority = 'SIM_RESEARCH_ONLY_NO_BROKER_WRITE_AUTHORITY'
+  const states = new Set(['DORMANT', 'IGNITION_UP', 'IGNITION_DOWN', 'EXPANSION_UP', 'EXPANSION_DOWN', 'CONTINUATION_UP', 'CONTINUATION_DOWN', 'EXHAUSTION_UP', 'EXHAUSTION_DOWN', 'REVERSAL_UP', 'REVERSAL_DOWN', 'CHOP', 'TERMINATED'])
+  const directions = new Set(['DOWN', 'NONE', 'UP'])
+  const conditions = new Set(['IGNITION', 'BREAKOUT_EXPANSION', 'MOMENTUM_CONTINUATION', 'SQUEEZE_EXPANSION', 'EXHAUSTION_REVERSAL', 'CHOP_NO_EDGE'])
+  const reasons = (candidate: unknown) => Array.isArray(candidate) && candidate.every(nonEmpty)
+  const probabilities = (candidate: unknown) => Array.isArray(candidate)
+    && candidate.length <= 6
+    && candidate.every((item) => record(item)
+      && Number.isInteger(item.horizon_seconds)
+      && Number(item.horizon_seconds) > 0
+      && probability(item.probability))
+  if (value.authority !== authority
+    || (value.activation !== undefined
+      && (!record(value.activation)
+        || !nonEmpty(value.activation.activation_id)
+        || value.activation.execution_scope !== 'SIM_OPERATING_SELECTION_GATE'
+        || value.activation.authority !== 'QUALIFIED_SIM_ACTIVATION_NO_BROKER_WRITE_AUTHORITY'))
+    || value.action.authority !== authority
+    || value.wave.authority !== authority
+    || value.attack.authority !== authority
+    || value.action.symbol !== expectedSymbol
+    || value.wave.symbol !== expectedSymbol
+    || !validTimestamp(value.action.observed_at)
+    || !validTimestamp(value.wave.observed_at)
+    || !finite(value.action.score) || Number(value.action.score) < 0 || Number(value.action.score) > 100
+    || !['QUIET', 'BUILDING', 'SURGING'].includes(String(value.action.state))
+    || !directions.has(String(value.action.direction_bias))
+    || !finite(value.action.liquidity_score) || Number(value.action.liquidity_score) < 0 || Number(value.action.liquidity_score) > 100
+    || !reasons(value.action.reason_codes)
+    || !(value.wave.wave_id === null || nonEmpty(value.wave.wave_id))
+    || !states.has(String(value.wave.state))
+    || !directions.has(String(value.wave.direction))
+    || !conditions.has(String(value.wave.condition))
+    || !reasons(value.wave.reason_codes)
+    || !['OBSERVE_ONLY', 'REJECTED', 'SIM_ELIGIBLE'].includes(String(value.attack.disposition))
+    || !reasons(value.attack.reason_codes)) return false
+  if (value.forecast === null) return true
+  if (!record(value.forecast)) return false
+  return value.forecast.authority === authority
+    && nonEmpty(value.forecast.wave_id)
+    && value.forecast.wave_id === value.wave.wave_id
+    && validTimestamp(value.forecast.forecast_at)
+    && nonnegativeInteger(value.forecast.wave_age_seconds)
+    && probabilities(value.forecast.continuation)
+    && probabilities(value.forecast.exhaustion)
+    && probabilities(value.forecast.reversal)
+    && finite(value.forecast.expected_remaining_mfe_bps)
+    && finite(value.forecast.expected_remaining_mae_bps)
+    && nonnegativeInteger(value.forecast.predicted_peak_seconds)
+    && nonnegativeInteger(value.forecast.expected_remaining_seconds)
+    && Number(value.forecast.expected_remaining_seconds) <= 600
+    && ['LOW', 'MEDIUM', 'HIGH'].includes(String(value.forecast.quality))
+    && probability(value.forecast.confidence)
 }
 
 function controlPlane(value: unknown): boolean {

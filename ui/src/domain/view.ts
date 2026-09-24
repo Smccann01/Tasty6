@@ -839,6 +839,62 @@ export interface ControlPlaneView {
   }
 }
 
+export type WaveStateView = 'DORMANT' | 'IGNITION_UP' | 'IGNITION_DOWN' | 'EXPANSION_UP' | 'EXPANSION_DOWN' | 'CONTINUATION_UP' | 'CONTINUATION_DOWN' | 'EXHAUSTION_UP' | 'EXHAUSTION_DOWN' | 'REVERSAL_UP' | 'REVERSAL_DOWN' | 'CHOP' | 'TERMINATED'
+
+export interface WaveProbabilityView {
+  horizon_seconds: number
+  probability: number
+}
+
+export interface WaveTraderView {
+  activation?: {
+    activation_id: string
+    execution_scope: 'SIM_OPERATING_SELECTION_GATE'
+    authority: 'QUALIFIED_SIM_ACTIVATION_NO_BROKER_WRITE_AUTHORITY'
+  }
+  action: {
+    symbol: string
+    observed_at: string
+    score: number
+    state: 'QUIET' | 'BUILDING' | 'SURGING'
+    direction_bias: 'DOWN' | 'NONE' | 'UP'
+    liquidity_score: number
+    reason_codes: string[]
+    authority: 'SIM_RESEARCH_ONLY_NO_BROKER_WRITE_AUTHORITY'
+  }
+  wave: {
+    wave_id: string | null
+    symbol: string
+    observed_at: string
+    state: WaveStateView
+    direction: 'DOWN' | 'NONE' | 'UP'
+    condition: 'IGNITION' | 'BREAKOUT_EXPANSION' | 'MOMENTUM_CONTINUATION' | 'SQUEEZE_EXPANSION' | 'EXHAUSTION_REVERSAL' | 'CHOP_NO_EDGE'
+    reason_codes: string[]
+    authority: 'SIM_RESEARCH_ONLY_NO_BROKER_WRITE_AUTHORITY'
+  }
+  forecast: null | {
+    wave_id: string
+    forecast_at: string
+    wave_age_seconds: number
+    continuation: WaveProbabilityView[]
+    exhaustion: WaveProbabilityView[]
+    reversal: WaveProbabilityView[]
+    expected_remaining_mfe_bps: number
+    expected_remaining_mae_bps: number
+    predicted_peak_seconds: number
+    expected_remaining_seconds: number
+    quality: 'LOW' | 'MEDIUM' | 'HIGH'
+    confidence: number
+    authority: 'SIM_RESEARCH_ONLY_NO_BROKER_WRITE_AUTHORITY'
+  }
+  attack: {
+    disposition: 'OBSERVE_ONLY' | 'REJECTED' | 'SIM_ELIGIBLE'
+    reason_codes: string[]
+    authority: 'SIM_RESEARCH_ONLY_NO_BROKER_WRITE_AUTHORITY'
+  }
+  authority: 'SIM_RESEARCH_ONLY_NO_BROKER_WRITE_AUTHORITY'
+}
+
 export interface PredictiveTradeView {
   provenance: {
     dataState: DataState
@@ -878,6 +934,7 @@ export interface PredictiveTradeView {
   strategyOpportunities?: StrategyOpportunityView[]
   positions: PositionView[]
   tastycast?: TastyCastView
+  waveTrader?: WaveTraderView
   forecastAcceptance?: ForecastAcceptanceView
   forecastCompatibility?: ForecastCompatibilitySummaryView
   research?: ResearchReportView
