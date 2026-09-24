@@ -317,6 +317,8 @@ function fastEntry(value: unknown): boolean {
     || !nonEmpty(value.authority)
     || !Array.isArray(value.oiLandscapeSymbols)
     || !value.oiLandscapeSymbols.every(nonEmpty)
+    || !record(value.blockReasons)
+    || !Object.entries(value.blockReasons).every(([reason, count]) => nonEmpty(reason) && Number.isInteger(count) && Number(count) >= 0)
     || typeof value.warmBuildInFlight !== 'boolean') return false
   const counts = ['armed', 'staged', 'blocked', 'warmBuildFailures', 'fireDecisions', 'shadowEligible', 'simSubmissions']
   const optionalMetrics = ['medianRawCrossingToQualifiedMs', 'p95IngestToDecisionMs', 'p99HotEvaluationMicros', 'p95DecisionToSubmitMs']

@@ -105,6 +105,7 @@ function CockpitInstruments({
   const policy = control.policy.simExecution
   const trade = control.policy.forecastTrade
   const reasons = Object.entries(control.funnel.rejectionReasons).sort((left, right) => right[1] - left[1])
+  const fastBlockReasons = Object.entries(control.fastEntry?.blockReasons ?? {}).sort((left, right) => right[1] - left[1])
   const openSim = positions.filter((position) => position.source === 'SIM' && position.status !== 'CLOSED')
   const overlay = control.policy.overlay
   return (
@@ -231,6 +232,13 @@ function CockpitInstruments({
               ? `Attack lane: ${control.fastEntry.focus?.attack.join(', ')}`
               : 'No symbol has earned the attack lane.'}
           </p>
+          <div className="operator-reasons" aria-label="Wave magazine block reasons">
+            {fastBlockReasons.length === 0
+              ? <span>No magazine blocks published</span>
+              : fastBlockReasons.slice(0, 8).map(([reason, count]) => (
+                <span key={reason}><b>{count.toLocaleString()}</b>{reason.replaceAll('_', ' ')}</span>
+              ))}
+          </div>
         </section>
       ) : null}
       <section>

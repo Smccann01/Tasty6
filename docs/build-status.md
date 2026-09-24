@@ -16,8 +16,10 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
 - The decision rail calls non-executing evidence an `Analyzed expression`. When no structure family
   is authorized, its default analysis stays on the forecast-aligned side and ranks shadow-pass
   evidence ahead of rejected alternatives.
+- Cockpit publishes the concrete Wave magazine block counts—such as POP, expectancy, quote
+  freshness, and cached-veto failures—next to armed/staged/blocked state.
 - Fast Wave remains shadow-only until its governed campaign qualifies; no activation or broker
-  capability was added. The full Rust workspace, strict Clippy, 102 UI tests, and production UI
+  capability was added. The full Rust workspace, strict Clippy, 103 UI tests, and production UI
   build pass.
 
 ## 2026-09-24 DXLink stale recovery and recorder isolation

@@ -823,6 +823,7 @@ export interface FastEntryControlView {
   armed: number
   staged: number
   blocked: number
+  blockReasons: Record<string, number>
   warmBuildInFlight: boolean
   warmBuildFailures: number
   medianRawCrossingToQualifiedMs: number | null

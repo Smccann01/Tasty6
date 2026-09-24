@@ -34,6 +34,38 @@ describe('Cockpit', () => {
     expect(() => parseAuthoritativeView(illegal)).toThrow(/runtime contract/)
   })
 
+  it('shows the concrete reasons keeping the Wave magazine from arming', () => {
+    const control = controlPlaneTestView()
+    control.fastEntry = {
+      runtimeVersion: 'FAST_WAVE_RUNTIME_V2_TWO_CLOCK',
+      activationState: 'SHADOW_ONLY',
+      focus: { watch: ['SPY'], hot: ['SPY'], attack: [], allocator_version: 'test-focus-v1' },
+      oiLandscapeSymbols: ['SPY'],
+      magazineGeneration: 'test-generation',
+      magazineBuiltAt: '2026-09-21T16:00:00Z',
+      armed: 0,
+      staged: 0,
+      blocked: 8,
+      blockReasons: { MODELED_POP_BELOW_LIMIT: 4, NON_POSITIVE_EXPECTED_PNL: 4 },
+      warmBuildInFlight: false,
+      warmBuildFailures: 0,
+      medianRawCrossingToQualifiedMs: null,
+      p95IngestToDecisionMs: null,
+      p99HotEvaluationMicros: null,
+      p95DecisionToSubmitMs: null,
+      fireDecisions: 0,
+      shadowEligible: 0,
+      simSubmissions: 0,
+      authority: 'SHADOW_ONLY_NO_EXECUTION_AUTHORITY',
+    }
+    const view = marketOnlyTestView()
+    view.controlPlane = control
+    expect(parseAuthoritativeView(view).controlPlane?.fastEntry?.blockReasons.MODELED_POP_BELOW_LIMIT).toBe(4)
+    render(<Cockpit control={control} positions={[]} onClose={() => undefined} />)
+    expect(screen.getByText('MODELED POP BELOW LIMIT')).toBeInTheDocument()
+    expect(screen.getByText('NON POSITIVE EXPECTED PNL')).toBeInTheDocument()
+  })
+
   it('queues an audited pause with the published operator endpoint', async () => {
     const user = userEvent.setup()
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({

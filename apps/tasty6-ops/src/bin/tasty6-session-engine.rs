@@ -66,7 +66,7 @@ use tasty6_tastycast::{
     detect_run,
 };
 use tasty6_wave::{
-    ActionHunterPolicy, ActionScore, ActionSnapshot, ArmResult, ArmedTicket,
+    ActionHunterPolicy, ActionScore, ActionSnapshot, ArmBlockReason, ArmResult, ArmedTicket,
     AttackDisposition as WaveAttackDisposition, CachedVeto, ConsiderSnapshot, ContractLegRef,
     Direction as WaveDirection, DynamicFireState, FAST_WAVE_AUTHORITY, FIRE_POLICY_VERSION,
     FastEntryLatencyMetrics, FastWaveActivation, FireDecision, FireDisposition, FireGatePolicy,
@@ -108,6 +108,20 @@ const ADMISSION_EXPLORATION_POP_CEILING: f64 = 0.55;
 const FAST_WAVE_RUNTIME_VERSION: &str = "FAST_WAVE_RUNTIME_V2_TWO_CLOCK";
 const FAST_WAVE_DECISION_HISTORY_LIMIT: usize = 256;
 const FAST_WAVE_PENDING_AUDIT_LIMIT: usize = 4_096;
+
+const fn arm_block_reason_code(reason: &ArmBlockReason) -> &'static str {
+    match reason {
+        ArmBlockReason::DirectionMissing => "DIRECTION_MISSING",
+        ArmBlockReason::EmptyLegs => "EMPTY_LEGS",
+        ArmBlockReason::ConsiderRejected => "CONSIDER_REJECTED",
+        ArmBlockReason::CachedVetoClosed => "CACHED_VETO_CLOSED",
+        ArmBlockReason::RemainingExcursionInvalid => "REMAINING_EXCURSION_INVALID",
+        ArmBlockReason::FutureTimestamp => "FUTURE_TIMESTAMP",
+        ArmBlockReason::QuoteStale => "QUOTE_STALE",
+        ArmBlockReason::GreeksStale => "GREEKS_STALE",
+        ArmBlockReason::ConsiderStale => "CONSIDER_STALE",
+    }
+}
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum ModelArgument {
@@ -5856,6 +5870,34 @@ impl SessionEngine {
                 })
             })
             .collect::<Vec<_>>();
+        let mut fast_block_reasons = BTreeMap::<String, u64>::new();
+        if let Some(magazine) = self.fast_entry.magazine.as_ref() {
+            for (candidate, reasons) in magazine
+                .blocked
+                .iter()
+                .map(|item| (&item.candidate, &item.reasons))
+                .chain(
+                    magazine
+                        .staged
+                        .iter()
+                        .map(|item| (&item.candidate, &item.reasons)),
+                )
+            {
+                for reason in reasons {
+                    if *reason == ArmBlockReason::ConsiderRejected
+                        && !candidate.consider.reason_codes.is_empty()
+                    {
+                        for code in &candidate.consider.reason_codes {
+                            *fast_block_reasons.entry(code.clone()).or_default() += 1;
+                        }
+                    } else {
+                        *fast_block_reasons
+                            .entry(arm_block_reason_code(reason).to_owned())
+                            .or_default() += 1;
+                    }
+                }
+            }
+        }
         json!({
             "schemaVersion": 1,
             "runId": self.run_id,
@@ -5937,6 +5979,7 @@ impl SessionEngine {
                 "armed": self.fast_entry.magazine.as_ref().map_or(0, |magazine| magazine.tickets.iter().filter(|ticket| ticket.armed_at <= now && now <= ticket.armed_until).count()),
                 "staged": self.fast_entry.magazine.as_ref().map_or(0, |magazine| magazine.staged.len()),
                 "blocked": self.fast_entry.magazine.as_ref().map_or(0, |magazine| magazine.blocked.len()),
+                "blockReasons": fast_block_reasons,
                 "warmBuildInFlight": self.fast_entry.warm_job.is_some(),
                 "warmBuildFailures": self.fast_entry.warm_failures,
                 "pendingDecisionJournals": self.fast_entry.pending_decisions.len(),
