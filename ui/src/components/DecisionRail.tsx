@@ -140,11 +140,17 @@ function PairDecision({ pair, horizon }: { pair: ContractPairView; horizon: numb
 
 function StructureAdviceCard({ advice }: { advice: ForecastStructureAdviceView }) {
   const family = advice.advisedKind.replaceAll('_', ' ')
+  const policyLabel = advice.policyVersion.includes('_V3_')
+    ? 'V3'
+    : advice.policyVersion.endsWith('_V2') ? 'V2' : 'V1'
+  const gateLabel = advice.gate === 'EXPRESSIONS_CLOSED'
+    ? 'CLOSED'
+    : policyLabel === 'V3' ? 'STAGED' : 'ACCEPTED'
   return (
     <section className="decision-card structure-advice" aria-label="Forecast structure advice">
       <header>
         <span>Structure</span>
-        <b>{advice.gate === 'EXPRESSIONS_OPEN' ? 'V1 ACCEPTED' : 'V1 CLOSED'}</b>
+        <b>{policyLabel} {gateLabel}</b>
       </header>
       <h3>{family}</h3>
       <p>{advice.archetype.replaceAll('_', ' ')} · {advice.authority.replaceAll('_', ' ')}</p>

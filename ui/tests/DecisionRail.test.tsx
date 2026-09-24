@@ -58,6 +58,8 @@ describe('DecisionRail structure advice', () => {
     expect(parseAuthoritativeView(view).structureAdvice?.advisedKind).toBe('NONE')
     view.structureAdvice.policyVersion = 'TASTYCAST_STRUCTURE_ADVICE_V3_MAGAZINE_STAGING'
     expect(parseAuthoritativeView(view).structureAdvice?.policyVersion).toBe('TASTYCAST_STRUCTURE_ADVICE_V3_MAGAZINE_STAGING')
+    render(<DecisionRail view={view} />)
+    expect(screen.getByText('V3 CLOSED')).toBeInTheDocument()
     const illegal = structuredClone(view)
     illegal.structureAdvice = advice('LONG_CALL', 'EXPRESSIONS_CLOSED')
     expect(() => parseAuthoritativeView(illegal)).toThrow(/runtime contract/)
