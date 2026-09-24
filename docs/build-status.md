@@ -16,6 +16,8 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
 - Live warm-up exposed and closed the upstream subscription half of that contract: both initial and
   dynamically rotated option symbols now request DXLink `Summary` alongside Quote and Greeks, so
   `openInterest` can actually reach the warm OI builder.
+- The live status helper now prefers the runtime projection over the checked-in stale UI fixture,
+  and V3.1 preflight serializes an empty failure set as `[]` rather than `[""]`.
 - Both directional shelves are constructed under `ABSTAIN`; the cached TastyCast direction controls
   arming/firing. Tickets carry an age-indexed remaining-excursion curve sourced from WaveForecast
   when available and a conservative deterministic fallback otherwise.

@@ -171,12 +171,14 @@ fi
 manifest_sha="$(sha256sum -- "${manifest}" 2>/dev/null | cut -d' ' -f1 || true)"
 status='V3_1_CAMPAIGN_READY'
 if ((${#failures[@]})); then status='V3_1_CAMPAIGN_BLOCKED'; fi
+passes_json="$(jq -cn '$ARGS.positional' --args "${passes[@]}")"
+failures_json="$(jq -cn '$ARGS.positional' --args "${failures[@]}")"
 report="$(jq -n \
   --arg status "${status}" \
   --arg checked_at "$(date --iso-8601=seconds)" \
   --arg manifest_sha "${manifest_sha}" \
-  --argjson passes "$(printf '%s\n' "${passes[@]}" | jq -R . | jq -s .)" \
-  --argjson failures "$(printf '%s\n' "${failures[@]}" | jq -R . | jq -s .)" \
+  --argjson passes "${passes_json}" \
+  --argjson failures "${failures_json}" \
   '{schemaVersion:1,status:$status,checkedAt:$checked_at,campaignManifestSha256:$manifest_sha,passes:$passes,failures:$failures,brokerWriteCapability:"NONE"}')"
 
 if [[ -n "${output}" ]]; then

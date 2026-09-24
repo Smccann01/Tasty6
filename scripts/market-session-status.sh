@@ -3,7 +3,13 @@
 set -uo pipefail
 
 readonly REPOSITORY_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-readonly PROJECTION="${REPOSITORY_DIR}/ui/public/replay-view.json"
+readonly RUNTIME_PROJECTION="${XDG_RUNTIME_DIR:-/run/user/${UID}}/tasty6/projections/replay-view.json"
+readonly STATIC_PROJECTION="${REPOSITORY_DIR}/ui/public/replay-view.json"
+PROJECTION="${STATIC_PROJECTION}"
+if [[ -f "${RUNTIME_PROJECTION}" ]]; then
+  PROJECTION="${RUNTIME_PROJECTION}"
+fi
+readonly PROJECTION
 
 printf 'TASTY 6 MARKET SESSION STATUS\n'
 printf 'checked_at        %s\n' "$(date --iso-8601=seconds)"
@@ -14,6 +20,7 @@ printf 'projection        %s\n' "$(systemctl --user is-active tasty6-projection.
 printf 'recorder_count    %s\n' "$(pgrep -fc "^${REPOSITORY_DIR}/target/release/tasty6-recorder( |$)" 2>/dev/null || true)"
 printf 'session_engines   %s\n' "$(pgrep -fc "^${REPOSITORY_DIR}/target/release/tasty6-session-engine( |$)" 2>/dev/null || true)"
 printf 'live_gateways     %s\n' "$(pgrep -fc "^${REPOSITORY_DIR}/target/release/tasty6-live-gateway( |$)" 2>/dev/null || true)"
+printf 'projection_source %s\n' "${PROJECTION}"
 
 if [[ -f "${PROJECTION}" ]]; then
   jq -r '
