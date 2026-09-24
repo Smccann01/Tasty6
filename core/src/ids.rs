@@ -84,6 +84,11 @@ canonical_id!(AttackCandidateId);
 canonical_id!(WaveOutcomeId);
 canonical_id!(TradeWaveOutcomeId);
 canonical_id!(TacticalAssessmentId);
+canonical_id!(MagazineGenerationId);
+canonical_id!(StagedCandidateId);
+canonical_id!(ArmedTicketId);
+canonical_id!(HotTriggerId);
+canonical_id!(FireDecisionId);
 
 #[cfg(test)]
 mod tests {

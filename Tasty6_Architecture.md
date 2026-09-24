@@ -135,7 +135,7 @@ differ, the narrower authority always wins.
 | Prediction dispositions and baseline forecasts | Implemented and replay-exercised | Stream completeness demonstrated on retained runs | Published predictions are explicitly unvalidated |
 | `TastyCast` causal ensemble sidecar | V1 ensemble, V2.0 bounded adaptive conformal intervals, V2.1 causal cross-market features, V3.0 analytical first-passage surfaces, a V3.1 empirical discrete-hazard challenger, V3.2–V3.7 shadow attachments, and V4.0 `ModelForecast`/`ServedForecast` research contracts are implemented and tested | The served ensemble is eight Active members including `GRADIENT_BOOSTED` (`TASTYCAST_CAUSAL_STUMP_BOOST_V1`) and `TEMPORAL` (`TASTYCAST_CAUSAL_HOLT_TEMPORAL_V1`). The analytical control publishes a 30s–30m barrier grid; prior-day challenger evidence is attached and interpolated to real strikes as `SHADOW_ONLY_UNCALIBRATED`. V4 dual-writes lineage-complete control forecasts beside that served artifact. | Challengers and V4 contracts have no pruning, ensemble-weight, SIM-selection, promotion, or broker authority. Foundation is a V4 research family, not a served ensemble member. |
 | V4 Forecast Center (A0–A5) | Implemented: session engine `attach_v4_forecast_center`, UI `ForecastCenter` / Models tab, adapter fail-closed on pruning or LIVE | Unit tests reject `pruningAuthorized=true` and require `RESEARCH_ONLY_NO_PROMOTION_AUTHORITY` | Attached only when matching artifacts exist. Otherwise the UI shows a missing-center state. It cannot prune, rank SIM, or authorize LIVE. |
-| Wave Trader deterministic challenger | Implemented as the `wave` domain crate and `tasty6-wave` JSONL/research applications: SCAN → DETECT → FOCUS → ATTACK → MANAGE → LEARN, bounded focus, causal flow/OI evidence, specialist controls, barrier races, real-contract selection, risk-first management, and post-hoc labels | All 29 Wave domain tests and three OpenAI-host tests pass; representative identical-tape M18 qualification has not been completed | Published authority is `SIM_RESEARCH_ONLY_NO_BROKER_WRITE_AUTHORITY`. Without a matching qualified activation, evidence is display/shadow only and TastyCast remains the operating control. |
+| Wave Trader deterministic challenger | Implemented as the `wave` domain crate and `tasty6-wave` JSONL/research applications: SCAN → DETECT → FOCUS → ATTACK → MANAGE → LEARN, plus a prebuilt-magazine fast-entry slice | Domain and session-engine tests cover freshness, trigger persistence/release, fire gates, immutable lineage, unchanged consider/risk recheck, WaveId attachment, and the 600-second ceiling; representative identical-tape M18 qualification has not been completed | Published authority is SIM/research only. Fast timing requires a separately version-bound activation; an older Wave activation cannot authorize it. |
 | Wave learning, acceleration, and OpenAI research | Horizon/factor residuals, chronological logistic and GBDT controls, strict holdouts, equivalent-output accelerator selection, tactical read-only tools, and post-session analysts are implemented | Qualification software exists, but no eligible multi-session campaign or position-manager promotion is claimed | CPU remains authority; accelerator output must be equivalent and retain CPU fallback. OpenAI is `SHADOW_ONLY_NO_EXECUTION_AUTHORITY` and has no policy, promotion, risk, execution, or broker tools. |
 | Delayed outcomes and forecast metrics | Terminal scores plus realized path volatility, upside/downside excursion, forecast-aligned MFE/MAE, source-cross pattern, interquartile touch/first-touch, terminal direction, every standardized barrier touch, and first-touch time are implemented | Unit-tested with bounded barrier examples and skill-map compilation; representative longitudinal evidence remains incomplete | No qualified multi-regime barrier calibration or learned first-passage promotion claim. |
 | Immutable `ScenarioSet` and option repricing | Implemented, tested, and connected to the live read-only session engine | Fresh real quote/Greek frames have produced lineage-consistent contract projections for admitted movers; SPY remains blocked when Greeks are stale | Selected admitted movers publish authoritative `SCENARIO_EVALUATED_UNCALIBRATED` contracts; stale symbols remain reference-only |
@@ -1217,6 +1217,47 @@ The deterministic path contains:
 9. neutral competition between eligible single-leg and vertical expressions; and
 10. risk-first management with a hard 600-second ceiling.
 
+#### 10.5.1 Prebuilt fast-entry path
+
+The earlier attack sequence assembled an option expression only after ignition. For a five-to-ten
+minute move that ordering is structurally late, so detection and construction now run on two
+independent clocks:
+
+| Clock | Responsibility | Frozen cadence/budget |
+|---|---|---|
+| Warm | refresh the focused roster, TastyCast veto, option surface, exact vertical evaluations, and cloned-`consider()` magazine | continuous publication cadence; never grants freshness beyond each ticket TTL |
+| Hot | update 250 ms price/flow buckets, score price and volume velocity/acceleration, call/put delta flow, and optional IV acceleration; enforce one-second persistence; select a prebuilt ticket; and run current last-look gates | invoked immediately after market/simulation ingestion and before snapshot, mover, prediction, persistence, or UI work |
+
+The warm path retains up to four candidates for each symbol and direction. Every candidate binds the
+source snapshot/evaluation, exact contract IDs and quantities, bid/ask timestamps, Greek timestamps,
+maximum loss, remaining-move requirement, configuration hash, and the complete cached `consider()`
+disposition. `arm_candidate` moves a row to `ARMED` only while quote age is at most 2 seconds,
+Greeks age at most 75 seconds, and the consider snapshot and ticket are at most 3 seconds old.
+Rotten evidence becomes `BLOCKED`; there is no optimistic reuse.
+
+The hot actor has no TastyCast, V4, GBDT, TimesFM, chain crawl, Pareto search, or learning compiler.
+It emits `FIRE_UP`, `FIRE_DOWN`, or `HOLD` from price/volume acceleration, option participation,
+call/put delta flow, and optional IV acceleration, with 250 ms buckets, one-second persistence, a
+500 ms maximum sample gap, and a 500 ms release. A fire requires a
+direction-matched live ticket, fresh cached TastyCast acceptance/data health, current quote,
+sufficient remaining excursion and time, first-20%-of-wave entry, no prior fire for the WaveId, and
+a fresh clone of every `consider()`/portfolio gate. The authoritative SIM state then executes the
+same `consider()` again; any race fails closed.
+
+Fast fills carry the provisional ignition `WaveId` into order and position evidence. Risk exits are
+processed before the hot signal. A persistent trigger release or qualified opposite trigger requests
+an earlier close, while the existing position manager owns the actual option mark and exit. The
+time policy is capped at 600 seconds for all WaveId positions.
+
+This slice uses a separate activation input. `--fast-wave-activation` accepts only a governed
+`WaveActivation` whose detector, selector, and cost-policy versions are exactly
+`FAST_WAVE_HOT_TRIGGER_V1`, `FAST_WAVE_MAGAZINE_V1`, and `FAST_WAVE_FIRE_V1`. With no matching
+artifact, the complete hot path runs as shadow evidence and the existing TastyCast selection remains
+the operating control. `<state-dir>/fast-entry.json` exposes the immutable magazine, recent
+decisions, armed/blocked counts, shadow-eligible/submission counts, median ignition-to-decision, and
+p95 decision-to-submit latency; `fast-entry.t6j` durably records each decision for replay and
+qualification.
+
 Every `WaveEvaluation` is bound to its frame, snapshot, configuration, model versions, action,
 wave, forecast, attack, and authority. A proposed option expression must name real captured
 contracts and match an existing session-engine candidate. The integrated gate is an intersection,
@@ -1788,12 +1829,14 @@ The continuous engine atomically writes
 journal read/tail catch-up
   → event application
   → option-surface and simulation-market update
+  → fast hot-trigger / fire decision before slower derived work
   → snapshot
   → mover update
   → baseline prediction
   → ScenarioSet
   → contract projection
   → vertical generation and batch evaluation
+  → fast magazine build and freshness distribution
   → candidate selection / durable simulation evidence
   → projection serialization and publication
 ```

@@ -8,9 +8,11 @@ pub enum LaneKind {
     JournalPersistence,
     PositionManagement,
     LiveRiskGate,
+    HotTrigger,
     SnapshotGeneration,
     Prediction,
     OptionScenario,
+    MagazineBuild,
     ResearchProjection,
     Ui,
 }
@@ -20,7 +22,11 @@ impl LaneKind {
     pub const fn permits_obsolete_coalescing(self) -> bool {
         matches!(
             self,
-            Self::Prediction | Self::OptionScenario | Self::ResearchProjection | Self::Ui
+            Self::Prediction
+                | Self::OptionScenario
+                | Self::MagazineBuild
+                | Self::ResearchProjection
+                | Self::Ui
         )
     }
 }

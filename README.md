@@ -27,10 +27,14 @@ tastytrade REST + DXLink
  movers + TastyCast forecasts + optional Wave evidence
           │
           ▼
- shared ScenarioSet → option/spread evaluation → consider/risk gates
-          │
-          ▼
- simulated exchange → position manager → research ledger
+ warm path: shared ScenarioSet → option/spread evaluation → pre-cleared magazine
+          │                                      │
+          │                         immutable ARMED tickets (3 s TTL)
+          │                                      ▼
+ market ticks → 250 ms hot features → 1 s persistence → last-look consider/risk → SIM
+                                                        │
+                                                        ▼
+                                              position manager → research ledger
           │
           ▼
  authoritative projections → loopback SSE server → React operator UI
@@ -79,9 +83,19 @@ SCAN → DETECT → FOCUS → ATTACK → MANAGE → LEARN
 
 It combines bounded action scanning, causal flow windows, OI terrain, stateful wave detection,
 short-horizon barrier races, real-contract selection, risk-first management, and post-hoc labels.
-Its candidate must match an existing spread evaluation and still pass the unchanged `consider()` and
-risk gates. Without a content-bound activation artifact earned through identical-tape chronological
-qualification, Wave evidence is display/shadow only. See
+The fast-entry slice keeps up to four exact vertical candidates per symbol and side staged on the
+warm path. Only fresh quotes, Greeks, a cached TastyCast acceptance, and a successful cloned
+`consider()` can produce a three-second `ARMED` ticket. The market-event hot path uses price
+velocity/acceleration, underlying and option volume velocity, call/put delta flow, optional IV
+acceleration, and one-second persistence; it never waits for a forecast, chain crawl, foundation
+model, or structure search. At fire time the original `consider()` and current portfolio risk checks
+run again before SIM submission. Filled fast entries retain their `WaveId`, exit on a persistent
+trigger release or opposite trigger, and retain the hard 600-second ceiling.
+
+This changed entry timing requires its own `--fast-wave-activation` artifact, bound to
+`FAST_WAVE_HOT_TRIGGER_V1`, `FAST_WAVE_MAGAZINE_V1`, and `FAST_WAVE_FIRE_V1`. An older Wave
+activation cannot authorize it. Without that separately qualified artifact, fast decisions are
+journaled as shadow evidence while the existing TastyCast path remains the operating control. See
 [`docs/wave-trader.md`](docs/wave-trader.md).
 
 OpenAI tactical and post-session research workflows are optional, read-only, schema-constrained,

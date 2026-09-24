@@ -1,0 +1,322 @@
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use tasty6_core::{HotTriggerId, SnapshotId};
+
+use crate::{Direction, FAST_WAVE_AUTHORITY};
+
+pub const HOT_TRIGGER_VERSION: &str = "FAST_WAVE_HOT_TRIGGER_V1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HotTriggerPolicy {
+    pub bucket_ms: i64,
+    pub persistence_ms: i64,
+    pub release_ms: i64,
+    pub max_sample_gap_ms: i64,
+    pub fire_score: f64,
+    pub release_score: f64,
+}
+
+impl Default for HotTriggerPolicy {
+    fn default() -> Self {
+        Self {
+            bucket_ms: 250,
+            persistence_ms: 1_000,
+            release_ms: 500,
+            max_sample_gap_ms: 500,
+            fire_score: 1.0,
+            release_score: 0.35,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HotFeatureSample {
+    pub source_snapshot_id: SnapshotId,
+    pub symbol: String,
+    pub observed_at: DateTime<Utc>,
+    pub price_velocity_z: f64,
+    pub price_acceleration_z: f64,
+    pub underlying_volume_velocity_z: f64,
+    pub option_volume_velocity_z: f64,
+    pub delta_flow_imbalance: f64,
+    pub iv_acceleration_z: Option<f64>,
+}
+
+impl HotFeatureSample {
+    #[must_use]
+    pub fn directional_score(&self) -> f64 {
+        let iv = self.iv_acceleration_z.unwrap_or(0.0);
+        0.30 * self.price_velocity_z
+            + 0.30 * self.price_acceleration_z
+            + 0.15 * self.underlying_volume_velocity_z
+            + 0.10 * self.option_volume_velocity_z
+            + 0.12 * self.delta_flow_imbalance
+            + 0.03 * iv
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum HotTriggerAction {
+    FireUp,
+    FireDown,
+    Hold,
+}
+
+impl HotTriggerAction {
+    #[must_use]
+    pub const fn direction(self) -> Direction {
+        match self {
+            Self::FireUp => Direction::Up,
+            Self::FireDown => Direction::Down,
+            Self::Hold => Direction::None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HotTrigger {
+    pub hot_trigger_id: HotTriggerId,
+    pub source_snapshot_id: SnapshotId,
+    pub symbol: String,
+    pub observed_at: DateTime<Utc>,
+    pub ignition_at: DateTime<Utc>,
+    pub action: HotTriggerAction,
+    pub score: f64,
+    pub persistence_ms: i64,
+    pub reason_codes: Vec<String>,
+    pub trigger_version: String,
+    pub authority: String,
+}
+
+#[derive(Clone, Debug)]
+struct SymbolState {
+    direction: Direction,
+    favorable_since: DateTime<Utc>,
+    last_sample_at: DateTime<Utc>,
+    weak_since: Option<DateTime<Utc>>,
+    fired: bool,
+    last_bucket: i64,
+}
+
+pub struct HotTriggerEngine {
+    policy: HotTriggerPolicy,
+    symbols: BTreeMap<String, SymbolState>,
+}
+
+impl HotTriggerEngine {
+    #[must_use]
+    pub fn new(policy: HotTriggerPolicy) -> Self {
+        Self {
+            policy,
+            symbols: BTreeMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn observe(&mut self, sample: &HotFeatureSample) -> HotTrigger {
+        let score = sample.directional_score();
+        let desired = if score >= self.policy.fire_score {
+            Direction::Up
+        } else if score <= -self.policy.fire_score {
+            Direction::Down
+        } else {
+            Direction::None
+        };
+        let bucket = sample
+            .observed_at
+            .timestamp_millis()
+            .div_euclid(self.policy.bucket_ms);
+        let state = self
+            .symbols
+            .entry(sample.symbol.clone())
+            .or_insert(SymbolState {
+                direction: desired,
+                favorable_since: sample.observed_at,
+                last_sample_at: sample.observed_at,
+                weak_since: None,
+                fired: false,
+                last_bucket: bucket - 1,
+            });
+        let duplicate_or_old = bucket <= state.last_bucket;
+        let gap = (sample.observed_at - state.last_sample_at).num_milliseconds();
+        if duplicate_or_old {
+            return make_trigger(
+                sample,
+                HotTriggerAction::Hold,
+                score,
+                0,
+                "DUPLICATE_BUCKET",
+                state.favorable_since,
+            );
+        }
+        if gap > self.policy.max_sample_gap_ms
+            || gap < 0
+            || (desired != Direction::None && desired != state.direction)
+        {
+            state.direction = desired;
+            state.favorable_since = sample.observed_at;
+            state.fired = false;
+            state.weak_since = None;
+        }
+        state.last_sample_at = sample.observed_at;
+        state.last_bucket = bucket;
+
+        if desired == Direction::None {
+            let mut released = false;
+            if score.abs() <= self.policy.release_score {
+                let weak_since = *state.weak_since.get_or_insert(sample.observed_at);
+                if (sample.observed_at - weak_since).num_milliseconds() >= self.policy.release_ms {
+                    state.direction = Direction::None;
+                    state.fired = false;
+                    released = true;
+                }
+            } else {
+                state.weak_since = None;
+            }
+            return make_trigger(
+                sample,
+                HotTriggerAction::Hold,
+                score,
+                0,
+                if released {
+                    "TRIGGER_RELEASED"
+                } else {
+                    "PERSISTENCE_NOT_MET"
+                },
+                state.favorable_since,
+            );
+        }
+
+        state.weak_since = None;
+        let persistence_ms = (sample.observed_at - state.favorable_since).num_milliseconds();
+        if persistence_ms >= self.policy.persistence_ms && !state.fired {
+            state.fired = true;
+            let action = if desired == Direction::Up {
+                HotTriggerAction::FireUp
+            } else {
+                HotTriggerAction::FireDown
+            };
+            return make_trigger(
+                sample,
+                action,
+                score,
+                persistence_ms,
+                "ACCELERATION_PERSISTED",
+                state.favorable_since,
+            );
+        }
+        make_trigger(
+            sample,
+            HotTriggerAction::Hold,
+            score,
+            persistence_ms,
+            "PERSISTENCE_NOT_MET",
+            state.favorable_since,
+        )
+    }
+}
+
+fn make_trigger(
+    sample: &HotFeatureSample,
+    action: HotTriggerAction,
+    score: f64,
+    persistence_ms: i64,
+    reason: &str,
+    ignition_at: DateTime<Utc>,
+) -> HotTrigger {
+    let id = HotTriggerId::derived(&format!(
+        "{}|{}|{}|{action:?}",
+        sample.symbol,
+        sample.source_snapshot_id,
+        sample.observed_at.timestamp_millis()
+    ));
+    HotTrigger {
+        hot_trigger_id: id,
+        source_snapshot_id: sample.source_snapshot_id,
+        symbol: sample.symbol.clone(),
+        observed_at: sample.observed_at,
+        ignition_at,
+        action,
+        score,
+        persistence_ms,
+        reason_codes: vec![reason.to_owned()],
+        trigger_version: HOT_TRIGGER_VERSION.to_owned(),
+        authority: FAST_WAVE_AUTHORITY.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn sample(at: DateTime<Utc>, velocity: f64) -> HotFeatureSample {
+        HotFeatureSample {
+            source_snapshot_id: SnapshotId::derived(&at.to_rfc3339()),
+            symbol: "SPY".to_owned(),
+            observed_at: at,
+            price_velocity_z: velocity,
+            price_acceleration_z: velocity,
+            underlying_volume_velocity_z: velocity,
+            option_volume_velocity_z: velocity,
+            delta_flow_imbalance: velocity,
+            iv_acceleration_z: None,
+        }
+    }
+
+    #[test]
+    fn fires_once_after_one_second_of_persistent_acceleration() {
+        let start = Utc.timestamp_opt(1_750_000_000, 0).unwrap();
+        let mut engine = HotTriggerEngine::new(HotTriggerPolicy::default());
+        for tick in 0..4 {
+            let trigger = engine.observe(&sample(
+                start + chrono::Duration::milliseconds(tick * 250),
+                2.0,
+            ));
+            assert_eq!(trigger.action, HotTriggerAction::Hold);
+        }
+        let trigger = engine.observe(&sample(start + chrono::Duration::milliseconds(1_000), 2.0));
+        assert_eq!(trigger.action, HotTriggerAction::FireUp);
+        assert_eq!(trigger.ignition_at, start);
+        let duplicate = engine.observe(&sample(start + chrono::Duration::milliseconds(1_250), 2.0));
+        assert_eq!(duplicate.action, HotTriggerAction::Hold);
+    }
+
+    #[test]
+    fn a_gap_restarts_persistence() {
+        let start = Utc.timestamp_opt(1_750_000_000, 0).unwrap();
+        let mut engine = HotTriggerEngine::new(HotTriggerPolicy::default());
+        let _ = engine.observe(&sample(start, -2.0));
+        let trigger = engine.observe(&sample(start + chrono::Duration::milliseconds(750), -2.0));
+        assert_eq!(trigger.action, HotTriggerAction::Hold);
+        assert_eq!(trigger.persistence_ms, 0);
+    }
+
+    #[test]
+    fn weak_signal_releases_after_two_bad_buckets() {
+        let start = Utc.timestamp_opt(1_750_000_000, 0).unwrap();
+        let mut engine = HotTriggerEngine::new(HotTriggerPolicy::default());
+        for tick in 0..=4 {
+            let _ = engine.observe(&sample(
+                start + chrono::Duration::milliseconds(tick * 250),
+                2.0,
+            ));
+        }
+        let first_weak =
+            engine.observe(&sample(start + chrono::Duration::milliseconds(1_250), 0.0));
+        assert!(
+            !first_weak
+                .reason_codes
+                .contains(&"TRIGGER_RELEASED".to_owned())
+        );
+        let released = engine.observe(&sample(start + chrono::Duration::milliseconds(1_750), 0.0));
+        assert!(
+            released
+                .reason_codes
+                .contains(&"TRIGGER_RELEASED".to_owned())
+        );
+    }
+}

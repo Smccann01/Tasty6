@@ -30,6 +30,42 @@ chronological multi-session A/B evidence described in the master upgrade program
 - Strict read-only OpenAI tactical tooling and a separate post-session analyst/supervisor workflow.
 - Identical-opportunity multi-session qualification and content-bound governed SIM activation.
 - Session projection attachment and a dedicated Wave workspace in the operator UI.
+- A two-clock fast-entry slice: continuously refreshed vertical magazines on the warm path and a
+  market-event hot path that never performs forecast inference, chain reconstruction, or structure
+  search.
+
+## Fast-entry slice
+
+The operating sequence is deliberately split:
+
+```text
+WARM (1–5 s)                                  HOT (each market event)
+roster + forecast + option surface            250 ms price/flow tape
+  → exact two-leg verticals                     → price/volume/flow/IV acceleration
+  → cloned consider() preflight                 → 1 s persistence
+  → STAGED / ARMED / BLOCKED                     → fresh-ticket lookup
+  → immutable 3 s magazine                       → cached-veto + live consider/risk
+                                                  → governed SIM submit or shadow record
+```
+
+`StagedCandidate`, `ArmedTicket`, `HotTrigger`, and `FireDecision` have immutable IDs and causal
+lineage. Defaults are a 2,000 ms quote TTL, 75,000 ms Greek TTL, 3,000 ms consider/ticket TTL,
+250 ms feature buckets, 1,000 ms persistence, 500 ms release, a 30-second absolute entry-age cap,
+an entry in the first 20% of predicted duration, and at least 60 seconds of predicted remainder.
+Any stale or future timestamp blocks the candidate; the hot loop never waits for a refresh.
+
+The executable magazine uses only the four vertical families already supported by the session
+engine. Single calls and puts remain research expressions until they have a first-class execution
+contract. Each warm preflight runs the unchanged `consider()` against a cloned current SIM state;
+the real state runs `consider()` again on the fire tick. This preserves pause, overlap, slot, loss,
+defined-risk, cooldown, teacher, liquidity, fill-uncertainty, and liquidation-buffer gates.
+
+`<state-dir>/fast-entry.json` publishes the current magazine, blocked rows, recent trigger/fire
+decisions, shadow-eligible count, submissions, median ignition-to-decision latency, and p95
+decision-to-submit latency. The engine status also publishes armed/blocked counts. The journal poll
+default is 50 ms so journal availability does not consume the original 250 ms budget. Every
+completed magazine, fire, hold-at-fire, and Wave exit request is durably appended to the run's
+`fast-entry.t6j` evidence log.
 
 ## Replay command
 
@@ -73,6 +109,13 @@ the Wave candidate key must match an existing spread evaluation and the unchange
 risk checks still run. Without the artifact, Wave evidence is display/shadow only. Position-manager
 promotion remains a separately qualifiable component; the activation does not silently replace the
 fixed management control.
+
+Fast timing is a different component and cannot reuse that authority by accident. A campaign for
+fast entry must freeze the exact hot-trigger, magazine, and fire-policy versions in its
+`WaveActivation`; pass it separately with `--fast-wave-activation <artifact>`. Runtime validation
+rejects any artifact whose detector, selector, or cost-policy version differs. Until such a campaign
+qualifies, the magazine and fire decisions run in shadow while the original selection path remains
+the control.
 
 The OpenAI workflows read `OPENAI_API_KEY` only from the environment and use the Responses API with
 `store: false` and strict schemas:

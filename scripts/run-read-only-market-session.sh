@@ -223,6 +223,14 @@ if [[ -f "${LEARNING_ROOT}/campaign-state-v4.json" ]]; then
   )
 fi
 
+FAST_WAVE_ARGS=()
+if [[ -f "${LEARNING_ROOT}/fast-wave-activation.json" ]]; then
+  FAST_WAVE_ARGS=(
+    --fast-wave-activation
+    "${LEARNING_ROOT}/fast-wave-activation.json"
+  )
+fi
+
 "${BIN_DIR}/tasty6-session-engine" \
   "${NORMALIZED_JOURNAL}" \
   --state-dir "${ENGINE_STATE}" \
@@ -236,6 +244,7 @@ fi
   --operator-inbox "${OPERATOR_INBOX}" \
   "${STRIKE_EVIDENCE_ARGS[@]}" \
   "${V4_RESEARCH_ARGS[@]}" \
+  "${FAST_WAVE_ARGS[@]}" \
   --duration-seconds "$((DURATION_SECONDS + 120))" \
   >"${SESSION_ROOT}/session-engine.log" 2>&1 &
 ENGINE_PID="$!"
