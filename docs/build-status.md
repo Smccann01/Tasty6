@@ -2,6 +2,24 @@
 
 Acceptance gates are recorded here. A later failure or contract change reopens affected gates.
 
+## 2026-09-24 Admission reachability and operator truthfulness repair
+
+- Candidate preflight now retains the concrete `consider()` rejection instead of overwriting it
+  with the aggregate `NO_ELIGIBLE_CANDIDATE` marker. Every blocked magazine row exposes the gate
+  that actually failed.
+- Probability floors use a bounded numeric epsilon, so a binary representation such as
+  `0.5499999999999999` satisfies the configured 55% boundary while non-finite values still fail
+  closed.
+- Shadow qualification and magazine arming now recognize DXLink's observed five-minute provider
+  Greek cadence with a 330-second ceiling. Quote freshness remains independently strict at ten
+  seconds for qualification and two seconds for a fast ticket/fire last-look.
+- The decision rail calls non-executing evidence an `Analyzed expression`. When no structure family
+  is authorized, its default analysis stays on the forecast-aligned side and ranks shadow-pass
+  evidence ahead of rejected alternatives.
+- Fast Wave remains shadow-only until its governed campaign qualifies; no activation or broker
+  capability was added. The full Rust workspace, strict Clippy, 102 UI tests, and production UI
+  build pass.
+
 ## 2026-09-24 DXLink stale recovery and recorder isolation
 
 - A regular-session incident left the recorder process and TCP connection alive after DXLink

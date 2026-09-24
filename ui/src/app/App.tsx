@@ -250,7 +250,7 @@ function ContractApplication({ view, moverSelected, onMoverSelect, forecastStatu
   const selectedStrategyKey = requestedStrategyKey
     && opportunities.some((item) => item.strategyKey === requestedStrategyKey)
     ? requestedStrategyKey
-    : defaultStrategyKey(opportunities, view.structureAdvice?.advisedKind)
+    : defaultStrategyKey(opportunities, view.structureAdvice?.advisedKind, view.modelUpProbability)
   const selectedOpportunity = opportunities.find((item) => item.strategyKey === selectedStrategyKey)
 
   useEffect(() => {
@@ -374,7 +374,7 @@ function ReplayApplication({ view, moverSelected, onMoverSelect, forecastStatus,
   const selectedStrategyKey = requestedStrategyKey
     && opportunities.some((item) => item.strategyKey === requestedStrategyKey)
     ? requestedStrategyKey
-    : defaultStrategyKey(opportunities, view.structureAdvice?.advisedKind)
+    : defaultStrategyKey(opportunities, view.structureAdvice?.advisedKind, view.modelUpProbability)
   const selectedOpportunity = opportunities.find((item) => item.strategyKey === selectedStrategyKey)
   const selectMonitoredPosition = (positionId: string) => {
     const position = view.positions.find((candidate) => candidate.positionId === positionId)
@@ -502,14 +502,41 @@ function positionPriority(position: PositionView): number {
   return 2
 }
 
-function defaultStrategyKey(opportunities: StrategyOpportunityView[], advisedKind?: string): string | null {
+export function defaultStrategyKey(
+  opportunities: StrategyOpportunityView[],
+  advisedKind?: string,
+  probabilityUp?: number | null,
+): string | null {
   if (advisedKind && advisedKind !== 'NONE') {
     const advised = opportunities.find((item) => item.kind === advisedKind)
     if (advised) return advised.strategyKey
   }
-  return opportunities.find((item) => item.rankingLabels.includes('BEST_BALANCED'))?.strategyKey
-    ?? opportunities[0]?.strategyKey
+  const directionAligned = typeof probabilityUp === 'number'
+    ? opportunities.filter((item) => strategyIsBullish(item.kind) === (probabilityUp >= 0.5))
+    : []
+  const pool = directionAligned.length > 0 ? directionAligned : opportunities
+  const ranked = [...pool].sort((left, right) => {
+    const dispositionRank = (item: StrategyOpportunityView) => item.tradeQualification?.disposition === 'SHADOW_PASS'
+      ? 0
+      : item.tradeQualification?.disposition === 'INDETERMINATE'
+        ? 1
+        : 2
+    const fitRank = (item: StrategyOpportunityView) => item.forecastFit === 'MATCH'
+      ? 0
+      : item.forecastFit === 'ALTERNATE'
+        ? 1
+        : 2
+    return dispositionRank(left) - dispositionRank(right)
+      || fitRank(left) - fitRank(right)
+      || right.rankingScore - left.rankingScore
+      || left.strategyKey.localeCompare(right.strategyKey)
+  })
+  return ranked[0]?.strategyKey
     ?? null
+}
+
+function strategyIsBullish(kind: StrategyOpportunityView['kind']): boolean {
+  return kind === 'LONG_CALL' || kind === 'BULL_CALL_DEBIT' || kind === 'BULL_PUT_CREDIT'
 }
 
 function AnalysisHorizonControl({

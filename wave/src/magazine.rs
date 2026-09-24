@@ -117,7 +117,10 @@ impl Default for MagazineFreshnessPolicy {
             quote_ttl_ms: 2_000,
             ticket_ttl_ms: 3_000,
             consider_ttl_ms: 3_000,
-            greeks_ttl_ms: 75_000,
+            // DXLink publishes authoritative option Greeks roughly every five minutes. Tickets
+            // still require a two-second quote and a three-second consider snapshot; this small
+            // cadence buffer avoids treating a healthy sparse-Greek stream as a dead feed.
+            greeks_ttl_ms: 330_000,
         }
     }
 }
@@ -343,6 +346,26 @@ mod tests {
             panic!("stale candidate must remain staged")
         };
         assert!(staged.reasons.contains(&ArmBlockReason::QuoteStale));
+    }
+
+    #[test]
+    fn provider_cadence_greeks_arm_but_older_evidence_stages() {
+        let now = Utc.timestamp_opt(1_750_000_000, 0).unwrap();
+        let mut within_cadence = candidate(now);
+        within_cadence.legs[0].greeks_observed_at = now - chrono::Duration::milliseconds(301_000);
+        assert!(matches!(
+            arm_candidate(within_cadence, now, MagazineFreshnessPolicy::default()),
+            ArmResult::Armed(_)
+        ));
+
+        let mut stale = candidate(now);
+        stale.legs[0].greeks_observed_at = now - chrono::Duration::milliseconds(330_001);
+        let ArmResult::Staged(staged) =
+            arm_candidate(stale, now, MagazineFreshnessPolicy::default())
+        else {
+            panic!("Greeks older than the provider cadence buffer must stage")
+        };
+        assert!(staged.reasons.contains(&ArmBlockReason::GreeksStale));
     }
 
     #[test]

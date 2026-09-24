@@ -60,4 +60,35 @@ describe('DecisionRail structure advice', () => {
     illegal.structureAdvice = advice('LONG_CALL', 'EXPRESSIONS_CLOSED')
     expect(() => parseAuthoritativeView(illegal)).toThrow(/runtime contract/)
   })
+
+  it('labels a displayed opportunity as analysis rather than an executed selection', () => {
+    const view = marketOnlyTestView()
+    render(<DecisionRail view={view} opportunity={{
+      opportunityId: 'opportunity',
+      strategyKey: 'strategy',
+      candidateId: 'candidate',
+      forecastAcceptanceId: 'acceptance',
+      scenarioSetId: 'scenario',
+      authorityLevel: 'SCENARIO_EVALUATED',
+      kind: 'LONG_PUT',
+      expiration: '2026-09-24',
+      legs: [{ contractId: 'put', action: 'BUY', side: 'PUT', strike: 100, quantity: 1 }],
+      modeledProbabilityProfit: 0.60,
+      calibratedProbabilityProfit: null,
+      probabilityTarget: 0.40,
+      probabilityStop: 0.20,
+      expectedPnl: 20,
+      expectedReturnOnRisk: 0.10,
+      expectedShortfall05: -50,
+      maxLoss: 100,
+      maxProfit: null,
+      liquidityScore: 90,
+      fillUncertainty: 2,
+      rankingLabels: ['BEST_BALANCED'],
+      rankingScore: 0.8,
+      rankingPolicyVersion: 'test',
+    }} />)
+    expect(screen.getByText('Analyzed expression')).toBeInTheDocument()
+    expect(screen.queryByText('Selected strategy')).not.toBeInTheDocument()
+  })
 })

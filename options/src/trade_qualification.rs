@@ -7,6 +7,15 @@
 use serde::{Deserialize, Serialize};
 
 pub const TRADE_QUALIFICATION_POLICY_V1: &str = "TASTY6_TRADE_QUALIFICATION_SHADOW_V1";
+const PROBABILITY_COMPARISON_EPSILON: f64 = 1.0e-12;
+// DXLink's authoritative option-Greek events arrive on an approximately five-minute cadence.
+// Quotes remain independently strict; this buffer prevents a healthy provider cadence from
+// creating a four-minute qualification blackout between Greek observations.
+const LIVE_PROVIDER_GREEKS_MAX_AGE_SECONDS: i64 = 330;
+
+fn probability_at_least(value: f64, threshold: f64) -> bool {
+    value.is_finite() && value + PROBABILITY_COMPARISON_EPSILON >= threshold
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -119,7 +128,7 @@ impl TradeQualificationPolicy {
             minimum_liquidity_score: 50.0,
             maximum_fill_uncertainty_to_risk: 0.15,
             maximum_quote_age_seconds: 10,
-            maximum_greeks_age_seconds: 75,
+            maximum_greeks_age_seconds: LIVE_PROVIDER_GREEKS_MAX_AGE_SECONDS,
         }
     }
 }
@@ -159,7 +168,10 @@ pub fn qualify_trade(
 
     let scenario_pass = input.expected_pnl > 0.0
         && input.expected_return_on_risk >= policy.minimum_expected_return_on_risk
-        && input.modeled_probability_profit >= policy.minimum_modeled_probability_profit
+        && probability_at_least(
+            input.modeled_probability_profit,
+            policy.minimum_modeled_probability_profit,
+        )
         && input
             .probability_target
             .zip(input.probability_stop)
@@ -433,6 +445,23 @@ mod tests {
             result
                 .reason_codes
                 .contains(&"EXECUTION_COST_FAILED".to_owned())
+        );
+    }
+
+    #[test]
+    fn displayed_pop_boundary_and_provider_greek_cadence_remain_eligible() {
+        let mut value = input();
+        value.modeled_probability_profit = 0.55 - f64::EPSILON;
+        value.greeks_age_seconds = Some(301);
+        let result = qualify_trade(&value, TradeQualificationPolicy::shadow_v1());
+        assert_eq!(result.disposition, QualificationDisposition::ShadowPass);
+
+        value.greeks_age_seconds = Some(LIVE_PROVIDER_GREEKS_MAX_AGE_SECONDS + 1);
+        let stale = qualify_trade(&value, TradeQualificationPolicy::shadow_v1());
+        assert!(
+            stale
+                .reason_codes
+                .contains(&"EVIDENCE_FRESHNESS_FAILED".to_owned())
         );
     }
 }

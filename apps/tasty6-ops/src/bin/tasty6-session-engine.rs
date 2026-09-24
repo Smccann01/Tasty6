@@ -246,6 +246,11 @@ const RANKING_WEIGHT_LIQUIDITY: f64 = 0.10;
 const SIM_OVERLAY_AUTHORITY: &str = "SESSION_SCOPED_SIM_OVERLAY_V1";
 const SIM_TEACHER_VERSION: &str = "TASTY6_SIM_TEACHER_V1";
 const OPTION_AUTHORITY_POLICY_VERSION: &str = "TASTY6_OPTION_AUTHORITY_STRICT_V1";
+const PROBABILITY_COMPARISON_EPSILON: f64 = 1.0e-12;
+
+fn probability_below(value: f64, threshold: f64) -> bool {
+    !value.is_finite() || value + PROBABILITY_COMPARISON_EPSILON < threshold
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct SimExecutionPolicy {
@@ -1659,8 +1664,10 @@ impl LiveSimulationRuntime {
                 <= self.execution_policy.minimum_expected_pnl_micros
             {
                 Some("NON_POSITIVE_EXPECTED_PNL")
-            } else if selection_pop(evaluation) < min_pop {
-                if teacher_min_pop.is_some_and(|floor| selection_pop(evaluation) < floor) {
+            } else if probability_below(selection_pop(evaluation), min_pop) {
+                if teacher_min_pop
+                    .is_some_and(|floor| probability_below(selection_pop(evaluation), floor))
+                {
                     Some("TEACHER_SELECTION_POP_BELOW")
                 } else {
                     Some("MODELED_POP_BELOW_LIMIT")
@@ -1831,6 +1838,7 @@ impl LiveSimulationRuntime {
         probe.forced_wave_id = None;
         probe.forced_candidate_id = Some(evaluation.candidate.candidate_id.to_string());
         let selected_before = probe.selected_orders;
+        let rejections_before = probe.selection_rejections.clone();
         probe.consider_with_wave(
             &evidence.symbol,
             evidence.probability_up,
@@ -1846,11 +1854,27 @@ impl LiveSimulationRuntime {
         let reasons = if passed {
             vec!["CONSIDER_GREEN".to_owned()]
         } else {
-            vec![
-                probe
-                    .last_rejection
-                    .unwrap_or_else(|| "CONSIDER_FAILED_CLOSED".to_owned()),
-            ]
+            // The aggregate marker is recorded after the candidate-specific rejection. Returning
+            // only `last_rejection` used to erase the useful cause from every magazine ticket.
+            let mut concrete = probe
+                .selection_rejections
+                .iter()
+                .filter(|(reason, count)| {
+                    reason.as_str() != "NO_ELIGIBLE_CANDIDATE"
+                        && **count > rejections_before.get(*reason).copied().unwrap_or_default()
+                })
+                .map(|(reason, _)| reason.clone())
+                .collect::<Vec<_>>();
+            concrete.sort();
+            concrete.dedup();
+            if concrete.is_empty() {
+                concrete.push(
+                    probe
+                        .last_rejection
+                        .unwrap_or_else(|| "CONSIDER_FAILED_CLOSED".to_owned()),
+                );
+            }
+            concrete
         };
         Ok((passed, reasons))
     }
@@ -9905,6 +9929,66 @@ mod tests {
             runtime.selection_rejections.get("MODELED_POP_BELOW_LIMIT"),
             Some(&1)
         );
+    }
+
+    #[test]
+    fn consider_accepts_binary_rounding_at_pop_boundary() {
+        let at = Utc.with_ymd_and_hms(2026, 9, 18, 15, 0, 0).unwrap();
+        let mut runtime = LiveSimulationRuntime::new(SimExecutionPolicy::default()).unwrap();
+        runtime.last_market_at = Some(at);
+        let evaluation = calibrated_evaluation(0.90, 0.55 - f64::EPSILON);
+        arm_consider_quotes(&mut runtime, &evaluation.candidate, at);
+        runtime
+            .consider(
+                "AMD",
+                Some(0.70),
+                &[evaluation],
+                true,
+                &[SpreadKind::BullCallDebit],
+                300,
+                RunDirection::RunUp,
+            )
+            .unwrap();
+        assert_eq!(runtime.orders.len(), 1);
+        assert!(
+            runtime
+                .selection_rejections
+                .get("MODELED_POP_BELOW_LIMIT")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn magazine_preflight_preserves_concrete_candidate_rejection() {
+        let at = Utc.with_ymd_and_hms(2026, 9, 18, 15, 0, 0).unwrap();
+        let mut runtime = LiveSimulationRuntime::new(SimExecutionPolicy::default()).unwrap();
+        runtime.last_market_at = Some(at);
+        let evaluation = spread_evaluation_for_test(
+            spread_candidate_for_entry_gate(),
+            -1.0,
+            0.72,
+            0.40,
+            0.20,
+            0.18,
+        );
+        let evidence = SimulationEvidence {
+            symbol: "AMD".to_owned(),
+            probability_up: Some(1.0),
+            evaluations: vec![evaluation.clone()],
+            fast_evaluations: vec![evaluation.clone()],
+            counterfactuals: Vec::new(),
+            forecast_accepted: true,
+            advised_kinds: vec![SpreadKind::BullCallDebit],
+            horizon_seconds: 300,
+            run_state: RunDirection::None,
+            wave_activation_required: false,
+            wave_candidate_key: None,
+            forecast_observed_at: at,
+            predicted_move_bps: 10.0,
+        };
+        let (passed, reasons) = runtime.preflight_candidate(&evidence, &evaluation).unwrap();
+        assert!(!passed);
+        assert_eq!(reasons, vec!["NON_POSITIVE_EXPECTED_PNL"]);
     }
 
     #[test]

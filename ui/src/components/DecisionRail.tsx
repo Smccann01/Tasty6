@@ -57,7 +57,7 @@ function ForecastDecision({ view }: { view: PredictiveTradeView }) {
 function StrategyDecision({ opportunity }: { opportunity: StrategyOpportunityView }) {
   return (
     <section className="decision-card trade-decision">
-      <header><span>Selected strategy</span><b>{opportunity.kind.replaceAll('_', ' ')}</b></header>
+      <header><span>Analyzed expression</span><b>{opportunity.kind.replaceAll('_', ' ')}</b></header>
       <h3>{opportunity.legs.map((leg) => `${leg.action === 'BUY' ? '+' : '−'}${leg.strike.toFixed(1)}${leg.side[0]}`).join(' / ')}</h3>
       <p>{opportunity.expiration} · {opportunity.authorityLevel.replaceAll('_', ' ')}</p>
       <div className="decision-metric-grid">
