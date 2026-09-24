@@ -1416,7 +1416,6 @@ impl LiveSimulationRuntime {
             return Ok(());
         };
         let bullish = probability_up >= 0.5;
-        let run_skip_quality = run_state.armed();
         let direction_matches = |kind: SpreadKind| match run_state {
             RunDirection::RunUp => kind == SpreadKind::BullCallDebit,
             RunDirection::RunDown => kind == SpreadKind::BearPutDebit,
@@ -1440,7 +1439,7 @@ impl LiveSimulationRuntime {
             {
                 Some("WAVE_CANDIDATE_MISMATCH")
             } else if !direction_matches(evaluation.candidate.kind) {
-                Some(if advised_kinds.is_empty() && !run_skip_quality {
+                Some(if advised_kinds.is_empty() && !run_state.armed() {
                     "FORECAST_DIRECTION_MISMATCH"
                 } else {
                     "FORECAST_FAMILY_MISMATCH"
@@ -1449,38 +1448,29 @@ impl LiveSimulationRuntime {
                 .teacher
                 .avoids_structure(symbol, evaluation.candidate.kind, at)
             {
-                if run_skip_quality {
-                    self.record_selection_rejection("TEACHER_STRUCTURE_AVOID_SKIPPED_ON_RUN");
-                    None
-                } else {
-                    Some("TEACHER_STRUCTURE_AVOIDED")
-                }
-            } else if !run_skip_quality
-                && self
-                    .teacher
-                    .max_trusted_raw_pop(at)
-                    .is_some_and(|cap| evaluation.probability_profit > cap)
+                Some("TEACHER_STRUCTURE_AVOIDED")
+            } else if self
+                .teacher
+                .max_trusted_raw_pop(at)
+                .is_some_and(|cap| evaluation.probability_profit > cap)
             {
                 Some("TEACHER_RAW_POP_CAPPED")
-            } else if !run_skip_quality
-                && self.teacher.min_target_edge(at).is_some_and(|edge| {
-                    evaluation.probability_target - evaluation.probability_stop < edge
-                })
-            {
+            } else if self.teacher.min_target_edge(at).is_some_and(|edge| {
+                evaluation.probability_target - evaluation.probability_stop < edge
+            }) {
                 Some("TEACHER_TARGET_EDGE_BELOW")
-            } else if !run_skip_quality
-                && evaluation.expected_pnl_micros
-                    <= self.execution_policy.minimum_expected_pnl_micros
+            } else if evaluation.expected_pnl_micros
+                <= self.execution_policy.minimum_expected_pnl_micros
             {
                 Some("NON_POSITIVE_EXPECTED_PNL")
-            } else if !run_skip_quality && selection_pop(evaluation) < min_pop {
+            } else if selection_pop(evaluation) < min_pop {
                 if teacher_min_pop.is_some_and(|floor| selection_pop(evaluation) < floor) {
                     Some("TEACHER_SELECTION_POP_BELOW")
                 } else {
                     Some("MODELED_POP_BELOW_LIMIT")
                 }
-            } else if !run_skip_quality
-                && evaluation.expected_return_on_risk < self.execution_policy.minimum_return_on_risk
+            } else if evaluation.expected_return_on_risk
+                < self.execution_policy.minimum_return_on_risk
             {
                 Some("EXPECTED_RETURN_ON_RISK_BELOW_LIMIT")
             } else if evaluation.candidate.max_loss_micros
@@ -1514,8 +1504,7 @@ impl LiveSimulationRuntime {
                 eligible.push(evaluation);
             }
         }
-        if !run_skip_quality
-            && self.teacher.prefer_credit(at)
+        if self.teacher.prefer_credit(at)
             && eligible
                 .iter()
                 .any(|item| credit_structure(item.candidate.kind))
@@ -1548,18 +1537,14 @@ impl LiveSimulationRuntime {
                 .iter()
                 .max_by(|left, right| {
                     let score = |item: &SpreadEvaluation| {
-                        if run_skip_quality {
-                            run_debit_score(&eligible, item)
-                        } else {
-                            teacher_selection_score(
-                                &self.forecast_trade_policy,
-                                &self.teacher,
-                                symbol,
-                                &eligible,
-                                item,
-                                at,
-                            )
-                        }
+                        teacher_selection_score(
+                            &self.forecast_trade_policy,
+                            &self.teacher,
+                            symbol,
+                            &eligible,
+                            item,
+                            at,
+                        )
                     };
                     score(left).total_cmp(&score(right))
                 })
@@ -7964,21 +7949,6 @@ fn spread_cycle_score(
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn run_debit_score(eligible: &[&SpreadEvaluation], item: &SpreadEvaluation) -> f64 {
-    let expected_values = eligible
-        .iter()
-        .map(|evaluation| evaluation.expected_pnl_micros)
-        .collect::<Vec<_>>();
-    let widths = eligible
-        .iter()
-        .map(|evaluation| -(evaluation.candidate.width_micros as f64))
-        .collect::<Vec<_>>();
-    0.50 * (item.candidate.liquidity_score / 100.0).clamp(0.0, 1.0)
-        + 0.30 * normalize_scores(item.expected_pnl_micros, &expected_values)
-        + 0.20 * normalize_scores(-(item.candidate.width_micros as f64), &widths)
-}
-
-#[allow(clippy::cast_precision_loss)]
 fn sim_execution_control_view(policy: &SimExecutionPolicy) -> Value {
     json!({
         "minimumModeledProbabilityProfit": policy.minimum_modeled_probability_profit,
@@ -9524,7 +9494,7 @@ mod tests {
     }
 
     #[test]
-    fn consider_run_up_selects_debit_with_zero_pop_and_negative_ev() {
+    fn consider_run_up_rejects_zero_pop_and_negative_ev() {
         let at = Utc.with_ymd_and_hms(2026, 9, 18, 15, 0, 0).unwrap();
         let mut runtime = LiveSimulationRuntime::new(SimExecutionPolicy::default()).unwrap();
         runtime.last_market_at = Some(at);
@@ -9549,22 +9519,37 @@ mod tests {
                 RunDirection::RunUp,
             )
             .unwrap();
-        assert_eq!(runtime.orders.len(), 1);
+        assert!(runtime.orders.is_empty());
         assert_eq!(
-            runtime.orders.values().next().unwrap().candidate.kind,
-            SpreadKind::BullCallDebit
-        );
-        assert!(
             runtime
                 .selection_rejections
-                .get("MODELED_POP_BELOW_LIMIT")
-                .is_none()
+                .get("NON_POSITIVE_EXPECTED_PNL"),
+            Some(&1)
         );
-        assert!(
-            runtime
-                .selection_rejections
-                .get("NON_POSITIVE_EXPECTED_PNL")
-                .is_none()
+    }
+
+    #[test]
+    fn consider_run_up_uses_calibrated_pop_gate() {
+        let at = Utc.with_ymd_and_hms(2026, 9, 18, 15, 0, 0).unwrap();
+        let mut runtime = LiveSimulationRuntime::new(SimExecutionPolicy::default()).unwrap();
+        runtime.last_market_at = Some(at);
+        let evaluation = calibrated_evaluation(0.90, 0.16);
+        arm_consider_quotes(&mut runtime, &evaluation.candidate, at);
+        runtime
+            .consider(
+                "AMD",
+                Some(0.70),
+                &[evaluation],
+                true,
+                &[SpreadKind::BullCallDebit],
+                300,
+                RunDirection::RunUp,
+            )
+            .unwrap();
+        assert!(runtime.orders.is_empty());
+        assert_eq!(
+            runtime.selection_rejections.get("MODELED_POP_BELOW_LIMIT"),
+            Some(&1)
         );
     }
 
@@ -9580,14 +9565,14 @@ mod tests {
     }
 
     #[test]
-    fn consider_run_up_skips_prefer_credit() {
+    fn consider_run_up_keeps_directional_debit_family() {
         let at = Utc.with_ymd_and_hms(2026, 9, 18, 15, 0, 0).unwrap();
         let mut runtime = LiveSimulationRuntime::new(SimExecutionPolicy::default()).unwrap();
         runtime.last_market_at = Some(at);
         let mut lesson = teacher_lesson("PREFER_CREDIT");
         lesson.prefer_credit = Some(true);
         runtime.teacher.lessons.push(lesson);
-        let debit = calibrated_evaluation(0.0, 0.40);
+        let debit = calibrated_evaluation(0.80, 0.70);
         let mut credit = calibrated_evaluation(0.80, 0.70);
         credit.candidate.kind = SpreadKind::BullPutCredit;
         credit.candidate.price_effect = PriceEffect::Credit;
@@ -9609,16 +9594,14 @@ mod tests {
             runtime.orders.values().next().unwrap().candidate.kind,
             SpreadKind::BullCallDebit
         );
-        assert!(
-            runtime
-                .selection_rejections
-                .get("TEACHER_PREFER_CREDIT")
-                .is_none()
+        assert_eq!(
+            runtime.selection_rejections.get("FORECAST_FAMILY_MISMATCH"),
+            Some(&1)
         );
     }
 
     #[test]
-    fn consider_run_up_skips_structure_avoid_on_run_debit() {
+    fn consider_run_up_honors_structure_avoid_on_run_debit() {
         let at = Utc.with_ymd_and_hms(2026, 9, 18, 15, 0, 0).unwrap();
         let mut runtime = LiveSimulationRuntime::new(SimExecutionPolicy::default()).unwrap();
         runtime.last_market_at = Some(at);
@@ -9626,7 +9609,7 @@ mod tests {
         avoid.symbol = Some("AMD".to_owned());
         avoid.structure = Some("BULL_CALL_DEBIT".to_owned());
         runtime.teacher.lessons.push(avoid);
-        let evaluation = calibrated_evaluation(0.0, 0.40);
+        let evaluation = calibrated_evaluation(0.80, 0.70);
         arm_consider_quotes(&mut runtime, &evaluation.candidate, at);
         runtime
             .consider(
@@ -9639,11 +9622,11 @@ mod tests {
                 RunDirection::RunUp,
             )
             .unwrap();
-        assert_eq!(runtime.orders.len(), 1);
+        assert!(runtime.orders.is_empty());
         assert_eq!(
             runtime
                 .selection_rejections
-                .get("TEACHER_STRUCTURE_AVOID_SKIPPED_ON_RUN"),
+                .get("TEACHER_STRUCTURE_AVOIDED"),
             Some(&1)
         );
     }
