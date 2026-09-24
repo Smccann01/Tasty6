@@ -22,9 +22,16 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
 - Dynamic mover control no longer receives events through a bounded channel awaited by the socket
   reader. It independently tails the already-durable normalized journal, so serial REST quote and
   chain hydration can delay roster preparation but cannot stop DXLink reads or keepalives.
-- The full Rust workspace and strict all-feature Clippy pass. Live regular-session recovery
-  qualification remains open until the rebuilt recorder is deployed and survives both natural
-  roster rotation and an observed or induced reconnect.
+- The full Rust workspace, strict all-feature Clippy, 99 UI tests, and production UI build pass.
+  The exact release was pinned and deployed with broker-write capability `NONE`.
+- Regular-session qualification first stayed healthy beyond the prior freeze age while the raw and
+  canonical journals continued growing through full roster hydration. A controlled half-open test
+  on the full 20-root magazine then recorded `STALE` at 18:12:12Z, `RECONNECTING` at 18:12:13Z,
+  and `RECONNECTED` plus `SUBSCRIBED` at 18:12:18Z without replacing the recorder process.
+  Thirty seconds after recovery, raw evidence had grown another 927,427 bytes, normalized evidence
+  another 8,238,984 bytes, the engine was `LIVE_READ_ONLY_HEALTHY`, source lag was below one
+  second, and SIM had resumed from its fail-closed stale state. The reconnect qualification gate is
+  closed for this release; full-session endurance remains ordinary ongoing operational evidence.
 
 ## 2026-09-24 Admission exploration and after-cost edge calibration
 

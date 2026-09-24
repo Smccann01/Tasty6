@@ -821,7 +821,11 @@ delta` remains in-process but no longer sits on the socket's event-delivery path
 controller independently tails the durable normalized journal. REST quote/chain hydration may
 therefore delay a warm roster update without blocking socket reads, keepalives, or canonical
 journaling. The 2026-09-24 regular-session freeze that motivated this boundary is retained as
-incident evidence; rebuilt live reconnect qualification is required before closing the gate.
+incident evidence. The rebuilt release subsequently stayed healthy beyond the old freeze point and
+survived a controlled half-open test on the full twenty-root roster: stale detection, disconnect,
+backoff, authentication, chunked subscription restoration, and fresh data recovery completed in
+about six seconds without replacing the recorder process. SIM remained stale/paused during the gap
+and resumed only after fresh canonical evidence arrived.
 
 The recorder also accepts `--position-pins-file`, reloads it on every mover frame, and fails closed on missing or malformed configured input. It accepts `symbols[]`, a string array, or open rows from `positions[]`; closed rows do not pin. `run-read-only-market-session.sh` creates and shares this file with the session engine. The continuous SIM position manager now atomically publishes its open symbols into that shared file; live broker positions remain a physically separate, unavailable authority.
 
