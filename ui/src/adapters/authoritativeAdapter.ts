@@ -533,7 +533,11 @@ function structureAdvice(value: unknown, predictionId: string | null): value is 
   const archetypes = new Set(['STRONG_BULLISH', 'MODERATE_BULLISH', 'NEUTRAL', 'MODERATE_BEARISH', 'STRONG_BEARISH', 'UNCERTAIN'])
   const advice = value as unknown as ForecastStructureAdviceView
   const closed = advice.gate === 'EXPRESSIONS_CLOSED'
-  const policyVersions = new Set(['TASTYCAST_STRUCTURE_ADVICE_V1', 'TASTYCAST_STRUCTURE_ADVICE_V2'])
+  const policyVersions = new Set([
+    'TASTYCAST_STRUCTURE_ADVICE_V1',
+    'TASTYCAST_STRUCTURE_ADVICE_V2',
+    'TASTYCAST_STRUCTURE_ADVICE_V3_MAGAZINE_STAGING',
+  ])
   if (advice.schemaVersion !== 1
     || !policyVersions.has(String(advice.policyVersion))
     || advice.authority !== 'SHADOW_STRUCTURE_ADVICE_NO_EXECUTION_AUTHORITY'
