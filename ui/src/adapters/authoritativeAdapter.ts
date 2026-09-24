@@ -286,6 +286,7 @@ function controlPlane(value: unknown): boolean {
     && popCalibration(policy.popCalibration)
     && teacher(value.teacher)
     && compatibilityPopulation(value.compatibilityCounterfactualPopulation)
+    && fastEntry(value.fastEntry)
     && funnelNumbers.every((key) => Number.isInteger(funnel[key]) && Number(funnel[key]) >= 0)
     && record(funnel.rejectionReasons)
     && Object.values(funnel.rejectionReasons).every((item) => Number.isInteger(item) && Number(item) >= 0)
@@ -305,6 +306,29 @@ function controlPlane(value: unknown): boolean {
     && operator.supportedCommands.every(nonEmpty)
     && (operator.authority === 'READ_ONLY' || operator.authority === 'AUDITED_SIM_OPERATIONS')
     && nonEmptyOrNull(operator.endpoint)
+}
+
+function fastEntry(value: unknown): boolean {
+  if (value === undefined) return true
+  if (!record(value)
+    || !nonEmpty(value.runtimeVersion)
+    || !['SHADOW_ONLY', 'QUALIFIED_SIM_ACTIVE'].includes(String(value.activationState))
+    || !nonEmpty(value.authority)
+    || !Array.isArray(value.oiLandscapeSymbols)
+    || !value.oiLandscapeSymbols.every(nonEmpty)
+    || typeof value.warmBuildInFlight !== 'boolean') return false
+  const counts = ['armed', 'staged', 'blocked', 'warmBuildFailures', 'fireDecisions', 'shadowEligible', 'simSubmissions']
+  const optionalMetrics = ['medianRawCrossingToQualifiedMs', 'p95IngestToDecisionMs', 'p99HotEvaluationMicros', 'p95DecisionToSubmitMs']
+  const focus = value.focus
+  return counts.every((key) => Number.isInteger(value[key]) && Number(value[key]) >= 0)
+    && optionalMetrics.every((key) => value[key] === null || (Number.isInteger(value[key]) && Number(value[key]) >= 0))
+    && (value.magazineGeneration === null || nonEmpty(value.magazineGeneration))
+    && (value.magazineBuiltAt === null || validTimestamp(value.magazineBuiltAt))
+    && (focus === null || (record(focus)
+      && Array.isArray(focus.watch) && focus.watch.every(nonEmpty)
+      && Array.isArray(focus.hot) && focus.hot.every(nonEmpty)
+      && Array.isArray(focus.attack) && focus.attack.every(nonEmpty)
+      && nonEmpty(focus.allocator_version)))
 }
 
 function forecastTrade(value: unknown): boolean {

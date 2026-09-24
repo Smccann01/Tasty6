@@ -4,7 +4,7 @@ use tasty6_core::{ArmedTicketId, FireDecisionId, HotTriggerId, WaveId};
 
 use crate::{ArmedTicket, FAST_WAVE_AUTHORITY, HotTrigger, HotTriggerAction};
 
-pub const FIRE_POLICY_VERSION: &str = "FAST_WAVE_FIRE_V1";
+pub const FIRE_POLICY_VERSION: &str = "FAST_WAVE_FIRE_V2";
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FireGatePolicy {
@@ -47,6 +47,7 @@ pub struct DynamicFireState {
     pub predicted_total_seconds: f64,
     pub predicted_remaining_seconds: f64,
     pub remaining_move_bps: f64,
+    pub processing_latency_ms: i64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -142,9 +143,7 @@ pub fn decide_fire(
         decided_at: dynamic.now,
         disposition,
         reason_codes: reasons,
-        decision_latency_ms: (dynamic.now - trigger.ignition_at)
-            .num_milliseconds()
-            .max(0),
+        decision_latency_ms: dynamic.processing_latency_ms.max(0),
         policy_version: FIRE_POLICY_VERSION.to_owned(),
         authority: FAST_WAVE_AUTHORITY.to_owned(),
     }
@@ -153,11 +152,11 @@ pub fn decide_fire(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Direction;
     use crate::{
         ConsiderSnapshot, ContractLegRef, HotTriggerAction, MagazineFreshnessPolicy,
         StagedCandidate, arm_candidate,
     };
+    use crate::{Direction, RemainingExcursionCurve};
     use chrono::TimeZone;
     use tasty6_core::{
         ConfigHash, GateDecisionId, MagazineGenerationId, SnapshotId, SpreadEvaluationId,
@@ -183,6 +182,8 @@ mod tests {
             100_000,
             1.0,
             5.0,
+            RemainingExcursionCurve::linear(20.0, 120.0),
+            true,
             ConsiderSnapshot {
                 gate_decision_id: GateDecisionId::derived("gate"),
                 passed: true,
@@ -228,6 +229,7 @@ mod tests {
             predicted_total_seconds: 120.0,
             predicted_remaining_seconds: 117.0,
             remaining_move_bps: 12.0,
+            processing_latency_ms: 0,
         };
         (trigger, ticket, veto, dynamic)
     }
@@ -244,7 +246,7 @@ mod tests {
             FireGatePolicy::default(),
         );
         assert_eq!(decision.disposition, FireDisposition::FireSim);
-        assert_eq!(decision.decision_latency_ms, 1_000);
+        assert_eq!(decision.decision_latency_ms, 0);
     }
 
     #[test]

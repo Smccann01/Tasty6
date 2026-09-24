@@ -15,9 +15,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tasty6_core::{
-    CURRENT_SCHEMA_VERSION, ConfigHash, DerivedOrigin, EventEnvelope, EventId, GateDecisionId,
-    MagazineGenerationId, MoverObservationId, OrderState, Origin, PredictionDisposition,
-    PredictionId, ScenarioSetId, SessionId, SimulationOrderId, SnapshotId, WaveId, hash_config,
+    ActionSnapshotId, CURRENT_SCHEMA_VERSION, ConfigHash, DerivedOrigin, EventEnvelope, EventId,
+    GateDecisionId, MagazineGenerationId, MoverObservationId, OrderState, Origin,
+    PredictionDisposition, PredictionId, ScenarioSetId, SessionId, SimulationOrderId, SnapshotId,
+    WaveId, hash_config,
 };
 use tasty6_movers::{DailyMoverTracker, DailyTrackingConfig, MoverConfig, MoverEngine};
 use tasty6_ops::projection_transport::{ProjectionSnapshot, SnapshotPublisher};
@@ -65,13 +66,18 @@ use tasty6_tastycast::{
     detect_run,
 };
 use tasty6_wave::{
-    ArmResult, ArmedTicket, AttackDisposition as WaveAttackDisposition, CachedVeto,
-    ConsiderSnapshot, ContractLegRef, Direction as WaveDirection, DynamicFireState,
-    FAST_WAVE_AUTHORITY, FIRE_POLICY_VERSION, FastEntryLatencyMetrics, FireDecision,
-    FireDisposition, FireGatePolicy, HOT_TRIGGER_VERSION, HotFeatureSample, HotTrigger,
-    HotTriggerEngine, HotTriggerPolicy, MAGAZINE_POLICY_VERSION, MagazineFreshnessPolicy,
-    MagazineSnapshot, StagedCandidate, WAVE_AUTHORITY, WaveActivation, WaveEvaluation,
-    arm_candidate, decide_fire, validate_wave_activation,
+    ActionHunterPolicy, ActionScore, ActionSnapshot, ArmResult, ArmedTicket,
+    AttackDisposition as WaveAttackDisposition, CachedVeto, ConsiderSnapshot, ContractLegRef,
+    Direction as WaveDirection, DynamicFireState, FAST_WAVE_AUTHORITY, FIRE_POLICY_VERSION,
+    FastEntryLatencyMetrics, FastWaveActivation, FireDecision, FireDisposition, FireGatePolicy,
+    FlowPersistence, FocusAllocation, FocusPolicy, HOT_TRIGGER_VERSION, HotFeatureSample,
+    HotTrigger, HotTriggerEngine, HotTriggerPolicy, MAGAZINE_POLICY_VERSION,
+    MagazineFreshnessPolicy, MagazineSnapshot, OiLandscape, OiLandscapePolicy, OiStrike,
+    OptionFlowFeatures, RemainingExcursionCurve, StagedCandidate, UnderlyingFeatures,
+    WAVE_AUTHORITY, WaveActivation, WaveEvaluation, WaveForecast, WaveHealth, WaveManagerAction,
+    WaveManagerInput, WaveManagerPolicy, action_snapshot_id, allocate_focus, arm_candidate,
+    build_oi_landscape, decide_fire, manage_wave_position, score_action,
+    validate_fast_wave_activation, validate_wave_activation,
 };
 
 const BUILTIN_MOVER_UNIVERSE: &str = include_str!("../../../../config/mover-universe.txt");
@@ -92,8 +98,9 @@ const COUNTERFACTUAL_POLICY_VERSION: &str = "TASTY6_COMPATIBILITY_COUNTERFACTUAL
 const COUNTERFACTUAL_AUTHORITY: &str = "RESEARCH_ONLY_NO_EXECUTION_AUTHORITY";
 const STRIKE_CAMPAIGN_ID: &str = "TASTYCAST_V3_1_CAMPAIGN_001";
 const COUNTERFACTUAL_SAMPLING_POLICY_VERSION: &str = "TASTY6_COUNTERFACTUAL_STRATIFIED_HASH_V2";
-const FAST_WAVE_RUNTIME_VERSION: &str = "FAST_WAVE_RUNTIME_V1";
+const FAST_WAVE_RUNTIME_VERSION: &str = "FAST_WAVE_RUNTIME_V2_TWO_CLOCK";
 const FAST_WAVE_DECISION_HISTORY_LIMIT: usize = 256;
+const FAST_WAVE_PENDING_AUDIT_LIMIT: usize = 4_096;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum ModelArgument {
@@ -521,6 +528,8 @@ struct LiveTimedFields {
 struct LiveContractHistory {
     quotes: VecDeque<LiveTimedFields>,
     greeks: VecDeque<LiveTimedFields>,
+    #[serde(default)]
+    summaries: VecDeque<LiveTimedFields>,
 }
 
 struct LiveOptionProjection {
@@ -674,22 +683,35 @@ struct FastMagazineEntry {
     horizon_seconds: u32,
     run_state: RunDirection,
     veto: CachedVeto,
-    predicted_move_bps: f64,
 }
 
 struct FastWarmInput {
     generation_id: MagazineGenerationId,
-    evidence: Vec<SimulationEvidence>,
+    projections: Vec<ReplayUiProjection>,
     simulation: LiveSimulationRuntime,
     option_surfaces: LiveOptionSurfaces,
+    compatibility_policy: ForecastCompatibilityPolicy,
+    compatibility_activation: Option<ForecastCompatibilityActivation>,
+    pop_calibration: Option<CalibrationCurve>,
+    forecast_trade_policy: ForecastTradePolicy,
+    wave_activation: Option<WaveActivation>,
     runtime_config_hash: ConfigHash,
     consider_policy_version: String,
     built_at: DateTime<Utc>,
 }
 
+#[derive(Clone)]
+struct FastWarmProjection {
+    projection: ReplayUiProjection,
+    timings: OptionPassTimings,
+}
+
 struct FastWarmOutput {
     magazine: MagazineSnapshot,
     entries: BTreeMap<String, FastMagazineEntry>,
+    evidence: Vec<SimulationEvidence>,
+    projections: BTreeMap<String, FastWarmProjection>,
+    oi_landscapes: BTreeMap<String, OiLandscape>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -711,6 +733,9 @@ struct FastRuntimeDecision {
     runtime_disposition: String,
     runtime_reasons: Vec<String>,
     submitted: bool,
+    raw_crossing_to_qualified_ms: u64,
+    ingest_to_decision_ms: u64,
+    hot_evaluation_micros: u64,
 }
 
 struct FastEntryRuntime {
@@ -729,6 +754,15 @@ struct FastEntryRuntime {
     latency: FastEntryLatencyMetrics,
     warm_job: Option<std::thread::JoinHandle<Result<FastWarmOutput>>>,
     warm_failures: u64,
+    latest_evidence: Vec<SimulationEvidence>,
+    warm_projections: BTreeMap<String, FastWarmProjection>,
+    warm_audit_pending: bool,
+    control_generation_processed: Option<MagazineGenerationId>,
+    pending_decisions: VecDeque<(SessionId, FastRuntimeDecision)>,
+    audit_overflows: u64,
+    action_scores: BTreeMap<String, ActionScore>,
+    focus: Option<FocusAllocation>,
+    oi_landscapes: BTreeMap<String, OiLandscape>,
 }
 
 impl Default for FastEntryRuntime {
@@ -749,6 +783,15 @@ impl Default for FastEntryRuntime {
             latency: FastEntryLatencyMetrics::default(),
             warm_job: None,
             warm_failures: 0,
+            latest_evidence: Vec::new(),
+            warm_projections: BTreeMap::new(),
+            warm_audit_pending: false,
+            control_generation_processed: None,
+            pending_decisions: VecDeque::new(),
+            audit_overflows: 0,
+            action_scores: BTreeMap::new(),
+            focus: None,
+            oi_landscapes: BTreeMap::new(),
         }
     }
 }
@@ -761,8 +804,11 @@ impl FastEntryRuntime {
         if let Some(fire) = &decision.fire {
             self.fire_decisions = self.fire_decisions.saturating_add(1);
             self.last_decision_latency_ms = Some(fire.decision_latency_ms);
-            self.latency
-                .record_decision(u64::try_from(fire.decision_latency_ms).unwrap_or_default());
+            self.latency.record_decision(
+                decision.raw_crossing_to_qualified_ms,
+                decision.ingest_to_decision_ms,
+                decision.hot_evaluation_micros,
+            );
             if fire.disposition == FireDisposition::FireSim && !decision.submitted {
                 self.shadow_eligible = self.shadow_eligible.saturating_add(1);
             }
@@ -1628,6 +1674,75 @@ impl LiveSimulationRuntime {
         Ok((passed, reasons))
     }
 
+    fn dynamic_candidate_gate(
+        &self,
+        symbol: &str,
+        evaluation: &SpreadEvaluation,
+        at: DateTime<Utc>,
+    ) -> (bool, Vec<String>) {
+        let open_positions = self
+            .positions
+            .values()
+            .filter(|state| state.position.status != PositionStatus::Closed)
+            .collect::<Vec<_>>();
+        let current_defined_risk = open_positions
+            .iter()
+            .map(|state| state.position.maximum_loss_micros)
+            .sum::<i64>();
+        let mut reasons = Vec::new();
+        if self.new_entries_paused {
+            reasons.push("NEW_SIM_ENTRIES_PAUSED".to_owned());
+        }
+        if self.pending_symbols.contains(symbol)
+            || open_positions
+                .iter()
+                .any(|state| state.position.symbol == symbol)
+        {
+            reasons.push("SYMBOL_ALREADY_PENDING_OR_OPEN".to_owned());
+        }
+        if open_positions.len() >= self.execution_policy.maximum_open_positions {
+            reasons.push("MAXIMUM_OPEN_POSITIONS_REACHED".to_owned());
+        }
+        if self.selected_orders >= self.execution_policy.maximum_daily_selected_orders {
+            reasons.push("DAILY_ORDER_LIMIT_REACHED".to_owned());
+        }
+        if self.closed_pnls.iter().copied().sum::<i64>()
+            <= -self.execution_policy.maximum_daily_loss_micros
+        {
+            reasons.push("DAILY_LOSS_LIMIT_REACHED".to_owned());
+        }
+        if self.last_selected_at.get(symbol).is_some_and(|prior| {
+            at - *prior < ChronoDuration::seconds(self.execution_policy.symbol_cooldown_seconds)
+        }) {
+            reasons.push("SYMBOL_COOLDOWN_ACTIVE".to_owned());
+        }
+        if current_defined_risk.saturating_add(evaluation.candidate.max_loss_micros)
+            > self.execution_policy.maximum_total_defined_risk_micros
+        {
+            reasons.push("PORTFOLIO_DEFINED_RISK_LIMIT_REACHED".to_owned());
+        }
+        if evaluation.candidate.max_loss_micros
+            > self.execution_policy.maximum_candidate_loss_micros
+        {
+            reasons.push("CANDIDATE_MAXIMUM_LOSS_ABOVE_LIMIT".to_owned());
+        }
+        if evaluation.candidate.liquidity_score < self.execution_policy.minimum_liquidity_score {
+            reasons.push("LIQUIDITY_BELOW_LIMIT".to_owned());
+        }
+        if evaluation
+            .candidate
+            .fill_uncertainty_micros
+            .saturating_mul(10_000)
+            > evaluation
+                .candidate
+                .max_loss_micros
+                .saturating_mul(self.execution_policy.maximum_fill_uncertainty_bps)
+        {
+            reasons.push("FILL_UNCERTAINTY_ABOVE_LIMIT".to_owned());
+        }
+        (reasons.is_empty(), reasons)
+    }
+
     fn increment_funnel(&mut self, stage: &str, amount: u64) {
         let count = self.funnel_counts.entry(stage.to_owned()).or_default();
         *count = count.saturating_add(amount);
@@ -2009,13 +2124,17 @@ impl LiveSimulationRuntime {
         }
     }
 
-    fn apply_fast_wave_management(&mut self, trigger: &HotTrigger) -> Result<Vec<String>> {
+    fn apply_fast_wave_management(
+        &mut self,
+        trigger: &HotTrigger,
+        forecast: Option<&WaveForecast>,
+    ) -> Result<Vec<String>> {
         let released = trigger
             .reason_codes
             .iter()
             .any(|reason| reason == "TRIGGER_RELEASED");
         let signal_direction = trigger.action.direction();
-        let position_ids = self
+        let mut position_ids = self
             .positions
             .iter()
             .filter(|(_, state)| {
@@ -2030,6 +2149,60 @@ impl LiveSimulationRuntime {
             })
             .map(|(position_id, _)| position_id.clone())
             .collect::<Vec<_>>();
+        if let Some(forecast) = forecast {
+            let continuation = forecast.continuation_at(30).unwrap_or_default();
+            let reversal = WaveForecast::probability_at(&forecast.reversal, 30).unwrap_or_default();
+            let exhaustion =
+                WaveForecast::probability_at(&forecast.exhaustion, 30).unwrap_or_default();
+            for (position_id, state) in &self.positions {
+                let Some(wave_id) = state.wave_id else {
+                    continue;
+                };
+                if state.position.status == PositionStatus::Closed
+                    || state.position.symbol != trigger.symbol
+                    || position_ids.contains(position_id)
+                {
+                    continue;
+                }
+                let health = WaveHealth {
+                    wave_id,
+                    observed_at: trigger.observed_at,
+                    wave_strength: (forecast.confidence * 100.0).clamp(0.0, 100.0),
+                    continuation_probability: continuation,
+                    remaining_mfe_bps: forecast.expected_remaining_mfe_bps,
+                    reversal_probability: reversal,
+                    flow_persistence: if trigger.score.abs() >= 1.0 {
+                        FlowPersistence::High
+                    } else if trigger.score.abs() >= 0.35 {
+                        FlowPersistence::Stable
+                    } else {
+                        FlowPersistence::Falling
+                    },
+                    exhaustion_probability: exhaustion,
+                    regime_intact: !matches!(
+                        forecast.state,
+                        tasty6_wave::WaveState::ExhaustionUp
+                            | tasty6_wave::WaveState::ExhaustionDown
+                            | tasty6_wave::WaveState::ReversalUp
+                            | tasty6_wave::WaveState::ReversalDown
+                            | tasty6_wave::WaveState::Terminated
+                    ),
+                    source_forecast_version: forecast.forecast_version.clone(),
+                };
+                let decision = manage_wave_position(
+                    &WaveManagerInput {
+                        opened_at: state.position.opened_at,
+                        now: trigger.observed_at,
+                        health: &health,
+                        risk_conditions: &[],
+                    },
+                    &WaveManagerPolicy::default(),
+                )?;
+                if decision.action == WaveManagerAction::Exit {
+                    position_ids.push(position_id.clone());
+                }
+            }
+        }
         for position_id in &position_ids {
             self.forced_position_ids.insert(position_id.clone());
         }
@@ -2667,7 +2840,10 @@ impl LiveOptionSurfaces {
             }
             return;
         }
-        if !matches!(event.event_type.as_str(), "MARKET_QUOTE" | "MARKET_GREEKS") {
+        if !matches!(
+            event.event_type.as_str(),
+            "MARKET_QUOTE" | "MARKET_GREEKS" | "MARKET_SUMMARY"
+        ) {
             return;
         }
         let Some(symbol) = event.payload.get("symbol").and_then(Value::as_str) else {
@@ -2688,10 +2864,11 @@ impl LiveOptionSurfaces {
             fields: event.payload.get("fields").cloned().unwrap_or(Value::Null),
         };
         let history = self.histories.entry(symbol.to_owned()).or_default();
-        let target = if event.event_type == "MARKET_QUOTE" {
-            &mut history.quotes
-        } else {
-            &mut history.greeks
+        let target = match event.event_type.as_str() {
+            "MARKET_QUOTE" => &mut history.quotes,
+            "MARKET_GREEKS" => &mut history.greeks,
+            "MARKET_SUMMARY" => &mut history.summaries,
+            _ => return,
         };
         target.push_back(sample);
         trim_live_option_history(target, event.decision_timestamp);
@@ -2867,41 +3044,33 @@ impl LiveOptionSurfaces {
                 truncated: false,
             }
         };
-        let fast_generated = if forecast_accepted {
-            generate_spreads(
-                prediction_id,
-                snapshot_id,
-                &quotes,
-                &SpreadGenerationConfig {
-                    enabled_kinds: vec![
-                        SpreadKind::BullCallDebit,
-                        SpreadKind::BullPutCredit,
-                        SpreadKind::BearPutDebit,
-                        SpreadKind::BearCallCredit,
-                    ],
-                    maximum_width_micros: 10_000_000,
-                    maximum_loss_micros: 1_000_000_000,
-                    maximum_leg_quote_width_micros: 2_000_000,
-                    minimum_liquidity_score: 20.0,
-                    entry_fee_micros_per_leg: LIVE_OPTION_ENTRY_FEE_MICROS,
-                    exit_fee_micros_per_leg: LIVE_OPTION_EXIT_FEE_MICROS,
-                    maximum_candidates: 128,
-                    generator_version: "live_vertical_generator_v1".to_owned(),
-                    cost_policy_version: "live_read_only_quote_costs_v1".to_owned(),
-                },
-            )
-            .unwrap_or_else(|_| CandidateGenerationResult {
-                candidates: Vec::new(),
-                rejections: Vec::new(),
-                truncated: false,
-            })
-        } else {
-            CandidateGenerationResult {
-                candidates: Vec::new(),
-                rejections: Vec::new(),
-                truncated: false,
-            }
-        };
+        let fast_generated = generate_spreads(
+            prediction_id,
+            snapshot_id,
+            &quotes,
+            &SpreadGenerationConfig {
+                enabled_kinds: vec![
+                    SpreadKind::BullCallDebit,
+                    SpreadKind::BullPutCredit,
+                    SpreadKind::BearPutDebit,
+                    SpreadKind::BearCallCredit,
+                ],
+                maximum_width_micros: 10_000_000,
+                maximum_loss_micros: 1_000_000_000,
+                maximum_leg_quote_width_micros: 2_000_000,
+                minimum_liquidity_score: 20.0,
+                entry_fee_micros_per_leg: LIVE_OPTION_ENTRY_FEE_MICROS,
+                exit_fee_micros_per_leg: LIVE_OPTION_EXIT_FEE_MICROS,
+                maximum_candidates: 128,
+                generator_version: "live_vertical_generator_v1".to_owned(),
+                cost_policy_version: "live_read_only_quote_costs_v1".to_owned(),
+            },
+        )
+        .unwrap_or_else(|_| CandidateGenerationResult {
+            candidates: Vec::new(),
+            rejections: Vec::new(),
+            truncated: false,
+        });
         let spread_generation = generation_started.elapsed();
         let forecast_compatibility = forecast_compatibility_summary(
             projection,
@@ -2966,17 +3135,13 @@ impl LiveOptionSurfaces {
         } else {
             Vec::new()
         };
-        let fast_spread_evaluations = if forecast_accepted {
-            evaluate_spreads(
-                &fast_candidates_to_evaluate,
-                &scenario_set,
-                &exit_policy,
-                pop_calibration,
-            )
-            .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let fast_spread_evaluations = evaluate_spreads(
+            &fast_candidates_to_evaluate,
+            &scenario_set,
+            &exit_policy,
+            pop_calibration,
+        )
+        .unwrap_or_default();
         let separately_evaluated_counterfactuals =
             if forecast_accepted && compatibility_policy.mode == CompatibilityGateMode::Hard {
                 let candidates = generated
@@ -3252,7 +3417,7 @@ struct SessionEngine {
     tastycast_state_dir: Option<PathBuf>,
     wave_state_dir: Option<PathBuf>,
     wave_activation: Option<WaveActivation>,
-    fast_wave_activation: Option<WaveActivation>,
+    fast_wave_activation: Option<FastWaveActivation>,
     fast_entry: FastEntryRuntime,
     research_trade_ledger_file: Option<PathBuf>,
     pop_calibration_path: Option<PathBuf>,
@@ -3801,20 +3966,19 @@ impl SessionEngine {
                 .map_err(|_| anyhow::anyhow!("fast magazine worker panicked"))?;
             match completed {
                 Ok(output) => {
-                    if let Some(session_id) = self.last_session_id {
-                        let envelope = self.derived_event(
-                            session_id,
-                            "FAST_WAVE_MAGAZINE",
-                            output.magazine.published_at,
-                            self.runtime_config_hash.clone(),
-                            &output.magazine,
-                        )?;
-                        self.fast_entry_journal
-                            .append(&JournalRecord::from_event(&envelope)?)?;
-                        self.fast_entry_events = self.fast_entry_events.saturating_add(1);
-                    }
                     self.fast_entry.entries = output.entries;
                     self.fast_entry.magazine = Some(output.magazine);
+                    self.fast_entry.latest_evidence = output.evidence;
+                    for item in &self.fast_entry.latest_evidence {
+                        self.simulation.forecast_gates.insert(
+                            item.symbol.clone(),
+                            (item.forecast_accepted, item.advised_kinds.clone()),
+                        );
+                    }
+                    self.fast_entry.warm_projections = output.projections;
+                    self.fast_entry.oi_landscapes = output.oi_landscapes;
+                    self.fast_entry.warm_audit_pending = true;
+                    self.dirty = true;
                 }
                 Err(error) => {
                     self.fast_entry.warm_failures = self.fast_entry.warm_failures.saturating_add(1);
@@ -3826,28 +3990,76 @@ impl SessionEngine {
         Ok(())
     }
 
-    fn record_fast_decision(
-        &mut self,
-        session_id: SessionId,
-        decision: FastRuntimeDecision,
-    ) -> Result<()> {
-        let envelope = self.derived_event(
-            session_id,
-            "FAST_WAVE_DECISION",
-            decision.trigger.observed_at,
-            self.runtime_config_hash.clone(),
-            &decision,
-        )?;
-        self.fast_entry_journal
-            .append(&JournalRecord::from_event(&envelope)?)?;
-        self.fast_entry_events = self.fast_entry_events.saturating_add(1);
-        self.fast_entry.record(decision);
+    fn record_fast_decision(&mut self, session_id: SessionId, decision: FastRuntimeDecision) {
+        self.fast_entry.record(decision.clone());
+        if self.fast_entry.pending_decisions.len() >= FAST_WAVE_PENDING_AUDIT_LIMIT {
+            self.fast_entry.audit_overflows = self.fast_entry.audit_overflows.saturating_add(1);
+            self.simulation.new_entries_paused = true;
+            self.performance.increment("fast_audit_queue_overflow", 1);
+            return;
+        }
+        self.fast_entry
+            .pending_decisions
+            .push_back((session_id, decision));
+    }
+
+    fn flush_fast_warm_evidence(&mut self) -> Result<()> {
+        if self.fast_entry.warm_audit_pending {
+            if let (Some(session_id), Some(magazine)) =
+                (self.last_session_id, self.fast_entry.magazine.clone())
+            {
+                let envelope = self.derived_event(
+                    session_id,
+                    "FAST_WAVE_MAGAZINE",
+                    magazine.published_at,
+                    self.runtime_config_hash.clone(),
+                    &magazine,
+                )?;
+                self.fast_entry_journal
+                    .append(&JournalRecord::from_event(&envelope)?)?;
+                self.fast_entry_events = self.fast_entry_events.saturating_add(1);
+            }
+            let warmed = self
+                .fast_entry
+                .warm_projections
+                .values()
+                .cloned()
+                .collect::<Vec<_>>();
+            for warmed in warmed {
+                self.performance
+                    .record("option_surface_prepare", warmed.timings.surface_prepare);
+                self.performance
+                    .record("scenario_set_build", warmed.timings.scenario_set);
+                self.performance
+                    .record("contract_projection", warmed.timings.contract_projection);
+                self.performance
+                    .record("spread_generation", warmed.timings.spread_generation);
+                self.performance
+                    .record("spread_evaluation", warmed.timings.spread_evaluation);
+                self.performance
+                    .record("strategy_projection", warmed.timings.strategy_projection);
+                self.persist_compatibility_projection(&warmed.projection, warmed.timings)?;
+            }
+            self.fast_entry.warm_audit_pending = false;
+        }
+        while let Some((session_id, decision)) = self.fast_entry.pending_decisions.pop_front() {
+            let envelope = self.derived_event(
+                session_id,
+                "FAST_WAVE_DECISION",
+                decision.trigger.observed_at,
+                self.runtime_config_hash.clone(),
+                &decision,
+            )?;
+            self.fast_entry_journal
+                .append(&JournalRecord::from_event(&envelope)?)?;
+            self.fast_entry_events = self.fast_entry_events.saturating_add(1);
+        }
         Ok(())
     }
 
     fn rebuild_fast_magazine(
         &mut self,
-        evidence: &[SimulationEvidence],
+        projections: Vec<ReplayUiProjection>,
         now: DateTime<Utc>,
     ) -> Result<()> {
         self.poll_fast_magazine()?;
@@ -3865,19 +4077,65 @@ impl SessionEngine {
         ));
         let input = FastWarmInput {
             generation_id,
-            evidence: evidence.to_vec(),
+            projections,
             simulation: self.simulation.clone(),
             option_surfaces: self.option_surfaces.clone(),
+            compatibility_policy: self.compatibility_policy,
+            compatibility_activation: self.compatibility_activation.clone(),
+            pop_calibration: self.pop_calibration.clone(),
+            forecast_trade_policy: self.simulation.forecast_trade_policy.clone(),
+            wave_activation: self.wave_activation.clone(),
             runtime_config_hash: self.runtime_config_hash.clone(),
             consider_policy_version: self.policy_bundle.sim_execution.policy_version.clone(),
             built_at: now,
         };
-        self.fast_entry.warm_job = Some(std::thread::spawn(move || build_fast_magazine(&input)));
+        self.fast_entry.warm_job = Some(std::thread::spawn(move || build_fast_magazine(input)));
+        Ok(())
+    }
+
+    fn update_action_focus(&mut self, sample: &HotFeatureSample) -> Result<()> {
+        let snapshot = action_snapshot_from_hot(
+            sample,
+            &self.runtime_config_hash,
+            self.fast_entry.oi_landscapes.get(&sample.symbol).cloned(),
+        );
+        let score = score_action(&snapshot, &ActionHunterPolicy::default())?;
+        self.fast_entry
+            .action_scores
+            .insert(sample.symbol.clone(), score);
+        let cutoff = sample.observed_at - ChronoDuration::seconds(65);
+        self.fast_entry
+            .action_scores
+            .retain(|_, score| score.observed_at >= cutoff);
+        let pins = self.simulation.open_symbols();
+        let allocation = allocate_focus(
+            &self
+                .fast_entry
+                .action_scores
+                .values()
+                .cloned()
+                .collect::<Vec<_>>(),
+            &pins,
+            &FocusPolicy::default(),
+        );
+        if !allocation.watch.is_empty() {
+            self.focused_symbols = allocation.watch.iter().cloned().collect();
+            self.focused_symbols.extend(pins);
+            self.focused_symbols.insert(self.primary_symbol.clone());
+            if self.builders.contains_key("SPY") {
+                self.focused_symbols.insert("SPY".to_owned());
+            }
+            if self.builders.contains_key("QQQ") {
+                self.focused_symbols.insert("QQQ".to_owned());
+            }
+        }
+        self.fast_entry.focus = Some(allocation);
         Ok(())
     }
 
     #[allow(clippy::cast_precision_loss)]
     fn run_fast_hot_path(&mut self, event: &EventEnvelope) -> Result<()> {
+        let hot_path_started = Instant::now();
         self.poll_fast_magazine()?;
         if self.recovering_from_source_history {
             return Ok(());
@@ -3892,6 +4150,31 @@ impl SessionEngine {
         };
         self.capture_fast_flow_event(&symbol, event);
         if !matches!(event.event_type.as_str(), "MARKET_QUOTE" | "MARKET_TRADE") {
+            return Ok(());
+        }
+        if !self.builders.contains_key(&symbol) {
+            return Ok(());
+        }
+        let Some(price) = market_price(event) else {
+            return Ok(());
+        };
+        let sample = hot_feature_sample(
+            &symbol,
+            event.decision_timestamp,
+            price,
+            SnapshotId::derived(&format!("fast-hot/{}", event.event_id)),
+            &mut self.fast_entry.prices,
+            self.fast_entry.flows.get(&symbol),
+        );
+        let Some(sample) = sample else { return Ok(()) };
+        self.update_action_focus(&sample)?;
+        let open_symbol = self.simulation.open_symbols().contains(&symbol);
+        let attack_eligible = self
+            .fast_entry
+            .focus
+            .as_ref()
+            .is_some_and(|focus| focus.attack.iter().any(|candidate| candidate == &symbol));
+        if !attack_eligible && !open_symbol {
             return Ok(());
         }
         if !self.fast_entry.magazine.as_ref().is_some_and(|magazine| {
@@ -3910,30 +4193,29 @@ impl SessionEngine {
         }) {
             return Ok(());
         }
-        let Some(price) = market_price(event) else {
-            return Ok(());
-        };
-        let sample = hot_feature_sample(
-            &symbol,
-            event.decision_timestamp,
-            price,
-            SnapshotId::derived(&format!("fast-hot/{}", event.event_id)),
-            &mut self.fast_entry.prices,
-            self.fast_entry.flows.get(&symbol),
-        );
-        let Some(sample) = sample else { return Ok(()) };
         let trigger_started = Instant::now();
         let trigger = self.fast_entry.trigger.observe(&sample);
         self.performance
             .record("fast_hot_trigger", trigger_started.elapsed());
-        let managed_positions = self.simulation.apply_fast_wave_management(&trigger)?;
+        let wave_evaluation = self
+            .fast_entry
+            .warm_projections
+            .get(&symbol)
+            .and_then(|warmed| warmed.projection.wave_trader.as_ref())
+            .and_then(|value| serde_json::from_value::<WaveEvaluation>(value.clone()).ok());
+        let wave_forecast = wave_evaluation
+            .as_ref()
+            .and_then(|evaluation| evaluation.forecast.clone());
+        let managed_positions = self
+            .simulation
+            .apply_fast_wave_management(&trigger, wave_forecast.as_ref())?;
         let direction = trigger.action.direction();
         if direction == WaveDirection::None {
             if !managed_positions.is_empty() {
                 self.record_fast_decision(
                     event.session_id,
                     FastRuntimeDecision {
-                        trigger,
+                        trigger: trigger.clone(),
                         fire: None,
                         runtime_disposition: "WAVE_EXIT_REQUESTED".to_owned(),
                         runtime_reasons: vec![format!(
@@ -3941,8 +4223,18 @@ impl SessionEngine {
                             managed_positions.len()
                         )],
                         submitted: false,
+                        raw_crossing_to_qualified_ms: u64::try_from(trigger.persistence_ms)
+                            .unwrap_or_default(),
+                        ingest_to_decision_ms: u64::try_from(
+                            hot_path_started.elapsed().as_millis(),
+                        )
+                        .unwrap_or(u64::MAX),
+                        hot_evaluation_micros: u64::try_from(
+                            hot_path_started.elapsed().as_micros(),
+                        )
+                        .unwrap_or(u64::MAX),
                     },
-                )?;
+                );
             }
             return Ok(());
         }
@@ -3961,46 +4253,57 @@ impl SessionEngine {
             self.record_fast_decision(
                 event.session_id,
                 FastRuntimeDecision {
-                    trigger,
+                    trigger: trigger.clone(),
                     fire: None,
                     runtime_disposition: "HOLD".to_owned(),
                     runtime_reasons: vec!["NO_FRESH_ARMED_TICKET".to_owned()],
                     submitted: false,
+                    raw_crossing_to_qualified_ms: u64::try_from(trigger.persistence_ms)
+                        .unwrap_or_default(),
+                    ingest_to_decision_ms: u64::try_from(hot_path_started.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
+                    hot_evaluation_micros: u64::try_from(hot_path_started.elapsed().as_micros())
+                        .unwrap_or(u64::MAX),
                 },
-            )?;
+            );
             return Ok(());
         };
-        let evidence = SimulationEvidence {
-            symbol: symbol.clone(),
-            probability_up: entry.probability_up,
-            evaluations: vec![entry.evaluation.clone()],
-            fast_evaluations: vec![entry.evaluation.clone()],
-            counterfactuals: Vec::new(),
-            forecast_accepted: entry.veto.accepted,
-            advised_kinds: entry.advised_kinds.clone(),
-            horizon_seconds: entry.horizon_seconds,
-            run_state: entry.run_state,
-            wave_activation_required: false,
-            wave_candidate_key: None,
-            forecast_observed_at: entry.veto.observed_at,
-            predicted_move_bps: entry.predicted_move_bps,
-        };
-        let (consider_passed, consider_reasons) = self
-            .simulation
-            .preflight_candidate(&evidence, &entry.evaluation)?;
-        let wave_started_at = trigger.ignition_at;
-        let wave_id = tasty6_core::WaveId::derived(&format!(
-            "fast-wave/{symbol}/{}//{direction:?}",
-            wave_started_at.timestamp_millis()
-        ));
+        let (consider_passed, consider_reasons) = self.simulation.dynamic_candidate_gate(
+            &symbol,
+            &entry.evaluation,
+            event.decision_timestamp,
+        );
+        let matching_wave = wave_evaluation
+            .as_ref()
+            .filter(|evaluation| evaluation.wave.direction == direction);
+        let wave_started_at = matching_wave
+            .and_then(|evaluation| evaluation.wave.wave_started_at)
+            .filter(|started_at| *started_at <= event.decision_timestamp)
+            .unwrap_or(trigger.ignition_at);
+        let wave_id = matching_wave
+            .and_then(|evaluation| evaluation.wave.wave_id)
+            .unwrap_or_else(|| {
+                tasty6_core::WaveId::derived(&format!(
+                    "fast-wave/{symbol}/{}/{direction:?}",
+                    wave_started_at.timestamp_millis()
+                ))
+            });
         let wave_key = wave_id.to_string();
         let wave_age_seconds = (event.decision_timestamp - wave_started_at)
             .num_milliseconds()
             .max(0) as f64
             / 1_000.0;
         let predicted_total_seconds = f64::from(entry.horizon_seconds.max(1));
-        let predicted_remaining_seconds = (predicted_total_seconds - wave_age_seconds).max(0.0);
-        let decay = (predicted_remaining_seconds / predicted_total_seconds).clamp(0.0, 1.0);
+        let remaining = entry
+            .ticket
+            .candidate
+            .remaining_excursion
+            .estimate(wave_age_seconds)
+            .unwrap_or(tasty6_wave::RemainingExcursionPoint {
+                age_seconds: wave_age_seconds,
+                conservative_move_bps: 0.0,
+                expected_remaining_seconds: 0.0,
+            });
         let quote_observed_at = entry
             .ticket
             .candidate
@@ -4023,8 +4326,10 @@ impl SessionEngine {
                 wave_id,
                 wave_started_at,
                 predicted_total_seconds,
-                predicted_remaining_seconds,
-                remaining_move_bps: entry.predicted_move_bps * decay,
+                predicted_remaining_seconds: remaining.expected_remaining_seconds,
+                remaining_move_bps: remaining.conservative_move_bps,
+                processing_latency_ms: i64::try_from(hot_path_started.elapsed().as_millis())
+                    .unwrap_or(i64::MAX),
             },
             FireGatePolicy::default(),
         );
@@ -4076,7 +4381,7 @@ impl SessionEngine {
         self.record_fast_decision(
             event.session_id,
             FastRuntimeDecision {
-                trigger,
+                trigger: trigger.clone(),
                 fire: Some(decision),
                 runtime_disposition: if submitted {
                     "SIM_SUBMITTED".to_owned()
@@ -4085,27 +4390,20 @@ impl SessionEngine {
                 },
                 runtime_reasons,
                 submitted,
+                raw_crossing_to_qualified_ms: u64::try_from(trigger.persistence_ms)
+                    .unwrap_or_default(),
+                ingest_to_decision_ms: u64::try_from(hot_path_started.elapsed().as_millis())
+                    .unwrap_or(u64::MAX),
+                hot_evaluation_micros: u64::try_from(hot_path_started.elapsed().as_micros())
+                    .unwrap_or(u64::MAX),
             },
-        )?;
+        );
         self.dirty = true;
         Ok(())
     }
 
     fn capture_fast_flow_event(&mut self, symbol: &str, event: &EventEnvelope) {
-        let direct_underlying = self.fast_entry.magazine.as_ref().is_some_and(|magazine| {
-            magazine
-                .tickets
-                .iter()
-                .any(|ticket| ticket.candidate.symbol == symbol)
-                || magazine
-                    .staged
-                    .iter()
-                    .any(|candidate| candidate.candidate.symbol == symbol)
-                || magazine
-                    .blocked
-                    .iter()
-                    .any(|candidate| candidate.candidate.symbol == symbol)
-        });
+        let direct_underlying = self.builders.contains_key(symbol);
         let option_underlying = self
             .option_surfaces
             .contract_underlying
@@ -4253,12 +4551,22 @@ impl SessionEngine {
                 &observations,
                 &pins,
             );
-            self.focused_symbols = tracking
+            let mover_focus = tracking
                 .roster
                 .iter()
                 .map(|item| item.symbol.to_ascii_uppercase())
-                .collect();
+                .collect::<BTreeSet<_>>();
+            self.focused_symbols = match self.fast_entry.focus.as_ref() {
+                Some(focus) if !focus.watch.is_empty() => focus.watch.iter().cloned().collect(),
+                _ => mover_focus,
+            };
             self.focused_symbols.insert(self.primary_symbol.clone());
+            if self.builders.contains_key("SPY") {
+                self.focused_symbols.insert("SPY".to_owned());
+            }
+            if self.builders.contains_key("QQQ") {
+                self.focused_symbols.insert("QQQ".to_owned());
+            }
             self.focused_symbols.extend(pins);
             let tracking_event = self.derived_event(
                 event.session_id,
@@ -4646,6 +4954,8 @@ impl SessionEngine {
         snapshot_publisher: Option<&SnapshotPublisher>,
     ) -> Result<()> {
         let publish_started = Instant::now();
+        self.poll_fast_magazine()?;
+        self.flush_fast_warm_evidence()?;
         let now = Utc::now();
         let freshness_ms = self.last_snapshot_at.map_or(u64::MAX, |at| {
             u64::try_from((now - at).num_milliseconds().max(0)).unwrap_or(u64::MAX)
@@ -4723,7 +5033,8 @@ impl SessionEngine {
             )?;
         }
         let mut published = BTreeMap::new();
-        let mut simulation_evidence = Vec::new();
+        let simulation_evidence = self.fast_entry.latest_evidence.clone();
+        let mut warm_projection_inputs = Vec::new();
         let mut accepted_forecast_pins = BTreeSet::new();
         for symbol in &publish_symbols {
             let Some(builder) = self.builders.get_mut(symbol) else {
@@ -4786,67 +5097,28 @@ impl SessionEngine {
                 self.running,
                 symbol_connected,
             );
-            if let Some((evaluations, fast_evaluations, counterfactuals, timings)) =
-                attach_live_option_contracts(
-                    &mut projection,
-                    &self.option_surfaces,
-                    self.compatibility_policy,
-                    self.compatibility_activation.as_ref(),
-                    self.pop_calibration.as_ref(),
-                    &self.simulation.forecast_trade_policy,
-                )
-            {
-                self.performance
-                    .record("option_surface_prepare", timings.surface_prepare);
-                self.performance
-                    .record("scenario_set_build", timings.scenario_set);
-                self.performance
-                    .record("contract_projection", timings.contract_projection);
-                self.performance
-                    .record("spread_generation", timings.spread_generation);
-                self.performance
-                    .record("spread_evaluation", timings.spread_evaluation);
-                self.performance
-                    .record("strategy_projection", timings.strategy_projection);
-                self.persist_compatibility_projection(&projection, timings)?;
-                let qualified_wave =
-                    qualified_wave_candidate(&projection, self.wave_activation.as_ref())?;
-                simulation_evidence.push(SimulationEvidence {
-                    symbol: symbol.clone(),
-                    probability_up: qualified_wave
-                        .as_ref()
-                        .map_or(projection.model_up_probability, |(_, probability_up)| {
-                            Some(*probability_up)
-                        }),
-                    evaluations,
-                    fast_evaluations,
-                    counterfactuals,
-                    forecast_accepted: forecast_is_accepted(&projection),
-                    advised_kinds: structure_advice_spread_kinds(&projection),
-                    horizon_seconds: forecast_horizon_seconds(&projection),
-                    run_state: projection_run_direction(&projection),
-                    wave_activation_required: self.wave_activation.is_some(),
-                    wave_candidate_key: qualified_wave.map(|(candidate, _)| candidate),
-                    forecast_observed_at: projection.decision_timestamp,
-                    predicted_move_bps: forecast_predicted_move_bps(&projection),
-                });
-                self.simulation.forecast_gates.insert(
-                    symbol.clone(),
-                    (
-                        forecast_is_accepted(&projection),
-                        structure_advice_spread_kinds(&projection),
-                    ),
-                );
+            warm_projection_inputs.push(projection.clone());
+            if let Some(warmed) = self.fast_entry.warm_projections.get(symbol) {
+                apply_warm_option_projection(&mut projection, warmed);
             }
             published.insert(symbol.clone(), projection);
         }
         if connected {
             let magazine_started = Instant::now();
-            self.rebuild_fast_magazine(&simulation_evidence, now)?;
+            self.rebuild_fast_magazine(warm_projection_inputs, now)?;
             self.performance
                 .record("fast_magazine_build", magazine_started.elapsed());
         }
-        if simulation_active && self.fast_wave_activation.is_none() {
+        let current_generation = self
+            .fast_entry
+            .magazine
+            .as_ref()
+            .map(|magazine| magazine.generation_id);
+        if simulation_active
+            && self.fast_wave_activation.is_none()
+            && current_generation.is_some()
+            && self.fast_entry.control_generation_processed != current_generation
+        {
             let selection_started = Instant::now();
             for evidence in &simulation_evidence {
                 self.simulation.consider_with_wave(
@@ -4867,6 +5139,7 @@ impl SessionEngine {
             }
             self.performance
                 .record("candidate_selection", selection_started.elapsed());
+            self.fast_entry.control_generation_processed = current_generation;
         }
         if let Some(session_id) = self.last_session_id {
             self.persist_simulation_evidence(session_id)?;
@@ -4951,7 +5224,7 @@ impl SessionEngine {
         self.projection_writer.write_json(
             &projection_root.join("active-views.json"),
             &json!({
-                "schemaVersion": 1,
+                "schemaVersion": 2,
                 "runId": self.run_id,
                 "sourceSessionId": self.last_session_id,
                 "generatedAt": now,
@@ -5000,15 +5273,23 @@ impl SessionEngine {
                 "authority": FAST_WAVE_AUTHORITY,
                 "activationState": if self.fast_wave_activation.is_some() { "QUALIFIED_SIM_ACTIVE" } else { "SHADOW_ONLY" },
                 "magazine": self.fast_entry.magazine,
+                "actionFocus": self.fast_entry.focus,
+                "actionScores": self.fast_entry.action_scores,
+                "oiLandscapes": self.fast_entry.oi_landscapes,
                 "recentDecisions": self.fast_entry.decisions,
                 "fireDecisions": self.fast_entry.fire_decisions,
                 "shadowEligible": self.fast_entry.shadow_eligible,
                 "simSubmissions": self.fast_entry.sim_submissions,
                 "lastDecisionLatencyMs": self.fast_entry.last_decision_latency_ms,
-                "medianIgnitionToDecisionMs": self.fast_entry.latency.median_ignition_to_decision_ms(),
+                "medianRawCrossingToQualifiedMs": self.fast_entry.latency.median_raw_crossing_to_qualified_ms(),
+                "p95IngestToDecisionMs": self.fast_entry.latency.p95_ingest_to_decision_ms(),
+                "p99HotEvaluationMicros": self.fast_entry.latency.p99_hot_evaluation_micros(),
                 "p95DecisionToSubmitMs": self.fast_entry.latency.p95_decision_to_submit_ms(),
                 "warmBuildInFlight": self.fast_entry.warm_job.is_some(),
                 "warmBuildFailures": self.fast_entry.warm_failures,
+                "warmAuditPending": self.fast_entry.warm_audit_pending,
+                "pendingDecisionJournals": self.fast_entry.pending_decisions.len(),
+                "auditOverflows": self.fast_entry.audit_overflows,
                 "generatedAt": now,
             }),
         )?;
@@ -5051,6 +5332,9 @@ impl SessionEngine {
                 "fast_sim_submissions": self.fast_entry.sim_submissions,
                 "fast_warm_build_in_flight": self.fast_entry.warm_job.is_some(),
                 "fast_warm_build_failures": self.fast_entry.warm_failures,
+                "fast_oi_landscape_symbols": self.fast_entry.oi_landscapes.len(),
+                "fast_pending_decision_journals": self.fast_entry.pending_decisions.len(),
+                "fast_audit_overflows": self.fast_entry.audit_overflows,
                 "recovery_mover_events_suppressed": self.recovery_mover_events_suppressed,
                 "recovery_prediction_events_suppressed": self.recovery_prediction_events_suppressed,
                 "recovery_source_events_skipped": self.recovery_source_events_skipped,
@@ -5279,6 +5563,30 @@ impl SessionEngine {
             },
             "managementShadow": management_shadow,
             "pendingOrders": pending_orders,
+            "fastEntry": {
+                "runtimeVersion": FAST_WAVE_RUNTIME_VERSION,
+                "activationState": if self.fast_wave_activation.is_some() { "QUALIFIED_SIM_ACTIVE" } else { "SHADOW_ONLY" },
+                "focus": self.fast_entry.focus,
+                "actionScores": self.fast_entry.action_scores,
+                "oiLandscapeSymbols": self.fast_entry.oi_landscapes.keys().collect::<Vec<_>>(),
+                "magazineGeneration": self.fast_entry.magazine.as_ref().map(|magazine| magazine.generation_id),
+                "magazineBuiltAt": self.fast_entry.magazine.as_ref().map(|magazine| magazine.built_at),
+                "armed": self.fast_entry.magazine.as_ref().map_or(0, |magazine| magazine.tickets.iter().filter(|ticket| ticket.armed_at <= now && now <= ticket.armed_until).count()),
+                "staged": self.fast_entry.magazine.as_ref().map_or(0, |magazine| magazine.staged.len()),
+                "blocked": self.fast_entry.magazine.as_ref().map_or(0, |magazine| magazine.blocked.len()),
+                "warmBuildInFlight": self.fast_entry.warm_job.is_some(),
+                "warmBuildFailures": self.fast_entry.warm_failures,
+                "pendingDecisionJournals": self.fast_entry.pending_decisions.len(),
+                "auditOverflows": self.fast_entry.audit_overflows,
+                "medianRawCrossingToQualifiedMs": self.fast_entry.latency.median_raw_crossing_to_qualified_ms(),
+                "p95IngestToDecisionMs": self.fast_entry.latency.p95_ingest_to_decision_ms(),
+                "p99HotEvaluationMicros": self.fast_entry.latency.p99_hot_evaluation_micros(),
+                "p95DecisionToSubmitMs": self.fast_entry.latency.p95_decision_to_submit_ms(),
+                "fireDecisions": self.fast_entry.fire_decisions,
+                "shadowEligible": self.fast_entry.shadow_eligible,
+                "simSubmissions": self.fast_entry.sim_submissions,
+                "authority": FAST_WAVE_AUTHORITY,
+            },
             "operator": {
                 "authority": if self.operator_inbox.is_some() { "AUDITED_SIM_OPERATIONS" } else { "READ_ONLY" },
                 "endpoint": self.operator_inbox.as_ref().map(|_| "/operator-api/commands"),
@@ -6151,6 +6459,27 @@ fn attach_live_option_contracts(
     ))
 }
 
+fn apply_warm_option_projection(projection: &mut ReplayUiProjection, warmed: &FastWarmProjection) {
+    projection
+        .contracts
+        .clone_from(&warmed.projection.contracts);
+    projection.spreads.clone_from(&warmed.projection.spreads);
+    projection
+        .strategy_opportunities
+        .clone_from(&warmed.projection.strategy_opportunities);
+    projection
+        .forecast_compatibility
+        .clone_from(&warmed.projection.forecast_compatibility);
+    projection
+        .availability
+        .options
+        .clone_from(&warmed.projection.availability.options);
+    projection
+        .availability
+        .spreads
+        .clone_from(&warmed.projection.availability.spreads);
+}
+
 #[allow(clippy::cast_precision_loss)]
 fn forecast_compatibility_summary(
     projection: &ReplayUiProjection,
@@ -6558,15 +6887,132 @@ const fn spread_wave_direction(value: SpreadKind) -> WaveDirection {
     }
 }
 
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn live_oi_landscape(
+    surfaces: &LiveOptionSurfaces,
+    underlying: &str,
+    spot_micros: i64,
+    observed_at: DateTime<Utc>,
+) -> Option<OiLandscape> {
+    let contracts = surfaces.selected_by_underlying.get(underlying)?;
+    let mut grouped = BTreeMap::<(String, i64), OiStrike>::new();
+    for (symbol, contract) in contracts {
+        let Some(history) = surfaces.histories.get(symbol) else {
+            continue;
+        };
+        let Some(summary) = history
+            .summaries
+            .iter()
+            .rev()
+            .find(|sample| sample.received_at <= observed_at)
+        else {
+            continue;
+        };
+        let Some(open_interest) = number(&summary.fields, "openInterest") else {
+            continue;
+        };
+        if !open_interest.is_finite() || !(0.0..=1_000_000_000_000.0).contains(&open_interest) {
+            continue;
+        }
+        let Ok(strike_micros) = dollars_to_micros(contract.strike) else {
+            continue;
+        };
+        let row = grouped
+            .entry((contract.expiration.clone(), strike_micros))
+            .or_insert_with(|| OiStrike {
+                expiration: contract.expiration.clone(),
+                strike_micros,
+                call_open_interest: 0,
+                put_open_interest: 0,
+                call_absolute_gamma: 0.0,
+                put_absolute_gamma: 0.0,
+            });
+        let gamma = history
+            .greeks
+            .iter()
+            .rev()
+            .find(|sample| sample.received_at <= observed_at)
+            .and_then(|sample| number(&sample.fields, "gamma"))
+            .filter(|value| value.is_finite())
+            .map_or(0.0, f64::abs);
+        let open_interest = open_interest.floor() as u64;
+        match contract.right {
+            OptionRight::Call => {
+                row.call_open_interest = open_interest;
+                row.call_absolute_gamma = gamma;
+            }
+            OptionRight::Put => {
+                row.put_open_interest = open_interest;
+                row.put_absolute_gamma = gamma;
+            }
+        }
+    }
+    let rows = grouped.into_values().collect::<Vec<_>>();
+    (!rows.is_empty())
+        .then(|| build_oi_landscape(spot_micros, &rows, &OiLandscapePolicy::default()).ok())
+        .flatten()
+}
+
 #[allow(clippy::cast_precision_loss)]
-fn build_fast_magazine(input: &FastWarmInput) -> Result<FastWarmOutput> {
+fn build_fast_magazine(input: FastWarmInput) -> Result<FastWarmOutput> {
     let policy = MagazineFreshnessPolicy::default();
+    let mut evidence = Vec::new();
+    let mut projections = BTreeMap::new();
+    let mut oi_landscapes = BTreeMap::new();
+    for mut projection in input.projections {
+        let Some((evaluations, fast_evaluations, counterfactuals, timings)) =
+            attach_live_option_contracts(
+                &mut projection,
+                &input.option_surfaces,
+                input.compatibility_policy,
+                input.compatibility_activation.as_ref(),
+                input.pop_calibration.as_ref(),
+                &input.forecast_trade_policy,
+            )
+        else {
+            continue;
+        };
+        let qualified_wave = qualified_wave_candidate(&projection, input.wave_activation.as_ref())?;
+        let symbol = projection.symbol.clone();
+        if let Some(spot_micros) = input.simulation.underlying_prices.get(&symbol).copied()
+            && let Some(landscape) =
+                live_oi_landscape(&input.option_surfaces, &symbol, spot_micros, input.built_at)
+        {
+            oi_landscapes.insert(symbol.clone(), landscape);
+        }
+        evidence.push(SimulationEvidence {
+            symbol: symbol.clone(),
+            probability_up: qualified_wave
+                .as_ref()
+                .map_or(projection.model_up_probability, |(_, probability_up)| {
+                    Some(*probability_up)
+                }),
+            evaluations,
+            fast_evaluations,
+            counterfactuals,
+            forecast_accepted: forecast_is_accepted(&projection),
+            advised_kinds: structure_advice_spread_kinds(&projection),
+            horizon_seconds: forecast_horizon_seconds(&projection),
+            run_state: projection_run_direction(&projection),
+            wave_activation_required: input.wave_activation.is_some(),
+            wave_candidate_key: qualified_wave.map(|(candidate, _)| candidate),
+            forecast_observed_at: projection.decision_timestamp,
+            predicted_move_bps: forecast_predicted_move_bps(&projection),
+        });
+        projections.insert(
+            symbol,
+            FastWarmProjection {
+                projection,
+                timings,
+            },
+        );
+    }
     let mut tickets = Vec::new();
     let mut staged_candidates = Vec::new();
     let mut blocked = Vec::new();
     let mut entries = BTreeMap::new();
     let mut family_counts = BTreeMap::<(String, WaveDirection), usize>::new();
-    for item in &input.evidence {
+    for item in &evidence {
         let mut ranked = item.fast_evaluations.iter().collect::<Vec<_>>();
         ranked.sort_by(|left, right| {
             right
@@ -6582,8 +7028,18 @@ fn build_fast_magazine(input: &FastWarmInput) -> Result<FastWarmOutput> {
                 continue;
             }
             *count += 1;
-            let (consider_passed, consider_reasons) =
-                input.simulation.preflight_candidate(item, evaluation)?;
+            let mut static_preflight = item.clone();
+            static_preflight.forecast_accepted = true;
+            static_preflight.probability_up = Some(if direction == WaveDirection::Up {
+                1.0
+            } else {
+                0.0
+            });
+            static_preflight.advised_kinds = vec![evaluation.candidate.kind];
+            static_preflight.run_state = RunDirection::None;
+            let (consider_passed, consider_reasons) = input
+                .simulation
+                .preflight_candidate(&static_preflight, evaluation)?;
             let legs = fast_contract_legs(
                 &evaluation.candidate,
                 &input.simulation.quotes,
@@ -6602,6 +7058,35 @@ fn build_fast_magazine(input: &FastWarmInput) -> Result<FastWarmOutput> {
             } else {
                 f64::INFINITY
             };
+            let remaining_excursion = projections
+                .get(&item.symbol)
+                .and_then(|warmed| warmed.projection.wave_trader.as_ref())
+                .and_then(|value| serde_json::from_value::<WaveEvaluation>(value.clone()).ok())
+                .and_then(|evaluation| evaluation.forecast)
+                .filter(|forecast| forecast.direction == direction)
+                .map_or_else(
+                    || {
+                        RemainingExcursionCurve::linear(
+                            (item.predicted_move_bps * direction.sign()).max(0.0),
+                            f64::from(item.horizon_seconds.max(1)),
+                        )
+                    },
+                    |forecast| RemainingExcursionCurve::from_wave_forecast(&forecast),
+                );
+            let accepted_direction = match item.run_state {
+                RunDirection::RunUp => WaveDirection::Up,
+                RunDirection::RunDown => WaveDirection::Down,
+                RunDirection::None => {
+                    item.probability_up
+                        .map_or(WaveDirection::None, |probability| {
+                            if probability >= 0.5 {
+                                WaveDirection::Up
+                            } else {
+                                WaveDirection::Down
+                            }
+                        })
+                }
+            };
             let staged = StagedCandidate::new(
                 input.generation_id,
                 evaluation.evaluation_id,
@@ -6613,6 +7098,8 @@ fn build_fast_magazine(input: &FastWarmInput) -> Result<FastWarmOutput> {
                 evaluation.candidate.max_loss_micros,
                 evaluation.expected_return_on_risk,
                 remaining_move_required_bps,
+                remaining_excursion,
+                item.forecast_accepted && direction == accepted_direction,
                 ConsiderSnapshot {
                     gate_decision_id: GateDecisionId::derived(&format!(
                         "fast-consider/{}/{}",
@@ -6647,8 +7134,6 @@ fn build_fast_magazine(input: &FastWarmInput) -> Result<FastWarmOutput> {
                                     vec!["CACHED_TASTYCAST_ABSTAIN".to_owned()]
                                 },
                             },
-                            predicted_move_bps: (item.predicted_move_bps * direction.sign())
-                                .max(0.0),
                         },
                     );
                     tickets.push(ticket);
@@ -6670,6 +7155,9 @@ fn build_fast_magazine(input: &FastWarmInput) -> Result<FastWarmOutput> {
             authority: FAST_WAVE_AUTHORITY.to_owned(),
         },
         entries,
+        evidence,
+        projections,
+        oi_landscapes,
     })
 }
 
@@ -6704,6 +7192,60 @@ fn fast_contract_legs(
         })
         .collect::<Vec<_>>();
     if legs.len() == 2 { legs } else { Vec::new() }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn action_snapshot_from_hot(
+    sample: &HotFeatureSample,
+    config_hash: &ConfigHash,
+    oi_landscape: Option<OiLandscape>,
+) -> ActionSnapshot {
+    let mut snapshot = ActionSnapshot {
+        action_snapshot_id: ActionSnapshotId::derived("pending"),
+        source_snapshot_id: sample.source_snapshot_id,
+        symbol: sample.symbol.clone(),
+        observed_at: sample.observed_at,
+        underlying: UnderlyingFeatures {
+            price_velocity_z: sample.price_velocity_z,
+            price_acceleration_z: sample.price_acceleration_z,
+            short_return_bps: sample.price_velocity_z * 10.0,
+            realized_volatility_z: sample.price_velocity_z.abs(),
+            realized_volatility_acceleration_z: sample.price_acceleration_z.abs(),
+            trade_count_velocity_z: sample.underlying_volume_velocity_z,
+            trade_count_acceleration_z: sample.underlying_volume_velocity_z,
+            share_volume_velocity_z: sample.underlying_volume_velocity_z,
+            share_volume_acceleration_z: sample.underlying_volume_velocity_z,
+            relative_volume_z: sample.underlying_volume_velocity_z,
+            spread_change_z: 0.0,
+            distance_from_vwap_bps: 0.0,
+            distance_from_opening_range_bps: 0.0,
+            market_relative_return_bps: sample.price_velocity_z * 10.0,
+            sector_relative_return_bps: 0.0,
+            peer_relative_return_bps: 0.0,
+        },
+        options: OptionFlowFeatures {
+            volume_to_open_interest: 0.0,
+            trade_count_velocity_z: sample.option_volume_velocity_z,
+            volume_velocity_z: sample.option_volume_velocity_z,
+            volume_acceleration_z: sample.option_volume_velocity_z,
+            premium_flow_velocity_z: sample.delta_flow_imbalance,
+            trade_aggression: sample.delta_flow_imbalance.clamp(-1.0, 1.0),
+            call_put_imbalance: sample.delta_flow_imbalance.clamp(-1.0, 1.0),
+            delta_weighted_flow_z: sample.delta_flow_imbalance,
+            gamma_weighted_concentration_z: 0.0,
+            iv_change_z: sample.iv_acceleration_z.unwrap_or_default(),
+            iv_acceleration_z: sample.iv_acceleration_z.unwrap_or_default(),
+            skew_movement_z: 0.0,
+            bid_ask_width_bps: 0.0,
+            quote_depth_score: 100.0,
+            quote_stability_score: 100.0,
+        },
+        oi_landscape,
+        feature_version: "ACTION_HUNTER_HOT_FEATURES_V1".to_owned(),
+        config_hash: config_hash.clone(),
+    };
+    snapshot.action_snapshot_id = action_snapshot_id(&snapshot);
+    snapshot
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -8403,18 +8945,29 @@ fn load_wave_activation(path: Option<&Path>) -> Result<Option<WaveActivation>> {
     Ok(Some(activation))
 }
 
-fn load_fast_wave_activation(path: Option<&Path>) -> Result<Option<WaveActivation>> {
-    let activation = load_wave_activation(path)?;
-    if let Some(activation) = &activation
-        && (activation.wave_detector_version != HOT_TRIGGER_VERSION
-            || activation.option_selector_version != MAGAZINE_POLICY_VERSION
-            || activation.cost_policy_version != FIRE_POLICY_VERSION)
+fn load_fast_wave_activation(path: Option<&Path>) -> Result<Option<FastWaveActivation>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let metadata = fs::metadata(path)
+        .with_context(|| format!("fast Wave activation {} is unavailable", path.display()))?;
+    if !metadata.is_file() || metadata.len() > 1024 * 1024 {
+        bail!("fast Wave activation must be a bounded regular file")
+    }
+    let activation: FastWaveActivation = serde_json::from_slice(&fs::read(path)?)?;
+    validate_fast_wave_activation(&activation)?;
+    if activation.activated_at > Utc::now() + ChronoDuration::seconds(1) {
+        bail!("fast Wave activation is future-dated")
+    }
+    if activation.hot_trigger_version != HOT_TRIGGER_VERSION
+        || activation.magazine_policy_version != MAGAZINE_POLICY_VERSION
+        || activation.fire_policy_version != FIRE_POLICY_VERSION
     {
         bail!(
             "fast Wave activation is not bound to the hot-trigger, magazine, and fire-policy versions"
         )
     }
-    Ok(activation)
+    Ok(Some(activation))
 }
 
 fn qualified_wave_candidate(
@@ -8589,6 +9142,87 @@ mod tests {
         assert!(sample.option_volume_velocity_z > 0.0);
         assert!(sample.delta_flow_imbalance > 0.0);
         assert!(sample.iv_acceleration_z.is_some());
+    }
+
+    #[test]
+    fn hot_features_drive_action_hunter_attack_focus() {
+        let observed_at = Utc::now();
+        let sample = HotFeatureSample {
+            source_snapshot_id: SnapshotId::derived("action-hot-source"),
+            symbol: "AMD".to_owned(),
+            observed_at,
+            price_velocity_z: 4.0,
+            price_acceleration_z: 4.0,
+            underlying_volume_velocity_z: 4.0,
+            option_volume_velocity_z: 4.0,
+            delta_flow_imbalance: 1.0,
+            iv_acceleration_z: Some(4.0),
+        };
+        let snapshot = action_snapshot_from_hot(&sample, &ConfigHash("config".to_owned()), None);
+        let score = score_action(&snapshot, &ActionHunterPolicy::default()).unwrap();
+        assert_eq!(score.state, tasty6_wave::ActionState::Surging);
+        let focus = allocate_focus(&[score], &BTreeSet::new(), &FocusPolicy::default());
+        assert_eq!(focus.watch, vec!["AMD"]);
+        assert_eq!(focus.hot, vec!["AMD"]);
+        assert_eq!(focus.attack, vec!["AMD"]);
+    }
+
+    #[test]
+    fn live_option_summaries_feed_warm_oi_terrain() {
+        let observed_at = Utc::now();
+        let mut surfaces = LiveOptionSurfaces::default();
+        for (symbol, right, open_interest, gamma) in [
+            (".SPY260925C500", OptionRight::Call, 800.0, 0.02),
+            (".SPY260925P500", OptionRight::Put, 600.0, 0.03),
+        ] {
+            surfaces
+                .selected_by_underlying
+                .entry("SPY".to_owned())
+                .or_default()
+                .insert(
+                    symbol.to_owned(),
+                    LiveSelectedContract {
+                        underlying_symbol: "SPY".to_owned(),
+                        expiration: "2026-09-25".to_owned(),
+                        days_to_expiration: 1,
+                        right,
+                        strike: 500.0,
+                    },
+                );
+            surfaces
+                .contract_underlying
+                .insert(symbol.to_owned(), "SPY".to_owned());
+            let mut summary = test_event(
+                "MARKET_SUMMARY",
+                json!({"symbol": symbol, "fields": {"openInterest": open_interest}}),
+            );
+            summary.decision_timestamp = observed_at;
+            surfaces.apply(&summary);
+            let mut greeks = test_event(
+                "MARKET_GREEKS",
+                json!({"symbol": symbol, "fields": {"gamma": gamma}}),
+            );
+            greeks.decision_timestamp = observed_at;
+            surfaces.apply(&greeks);
+        }
+
+        let landscape = live_oi_landscape(
+            &surfaces,
+            "SPY",
+            dollars_to_micros(500.0).unwrap(),
+            observed_at,
+        )
+        .expect("complete option summaries should produce OI terrain");
+        assert_eq!(landscape.call_oi_above_spot, 800);
+        assert_eq!(landscape.put_oi_below_spot, 600);
+        assert_eq!(
+            landscape
+                .nearest_call_cluster
+                .as_ref()
+                .map(|cluster| cluster.open_interest),
+            Some(800)
+        );
+        assert!(landscape.gamma_weighted_oi_near_spot > 0.0);
     }
 
     #[test]
@@ -10353,7 +10987,10 @@ mod tests {
         assert!(abstained.strategy_opportunities.is_empty());
         assert!(abstained.spreads.spreads.is_empty());
         assert!(abstained.simulation_spread_evaluations.is_empty());
-        assert!(abstained.fast_spread_evaluations.is_empty());
+        assert!(
+            !abstained.fast_spread_evaluations.is_empty(),
+            "ABSTAIN closes arming and firing, not two-sided warm construction"
+        );
         assert_eq!(abstained.contracts.contracts.len(), 4);
     }
 

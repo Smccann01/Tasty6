@@ -803,6 +803,33 @@ export interface CounterfactualPolicyView {
   eligibleNow: number
 }
 
+export interface FastEntryControlView {
+  runtimeVersion: string
+  activationState: 'SHADOW_ONLY' | 'QUALIFIED_SIM_ACTIVE'
+  focus: {
+    watch: string[]
+    hot: string[]
+    attack: string[]
+    allocator_version: string
+  } | null
+  oiLandscapeSymbols: string[]
+  magazineGeneration: string | null
+  magazineBuiltAt: string | null
+  armed: number
+  staged: number
+  blocked: number
+  warmBuildInFlight: boolean
+  warmBuildFailures: number
+  medianRawCrossingToQualifiedMs: number | null
+  p95IngestToDecisionMs: number | null
+  p99HotEvaluationMicros: number | null
+  p95DecisionToSubmitMs: number | null
+  fireDecisions: number
+  shadowEligible: number
+  simSubmissions: number
+  authority: string
+}
+
 export interface ControlPlaneView {
   schemaVersion: number
   runId: string
@@ -832,6 +859,7 @@ export interface ControlPlaneView {
     state: 'SUBMITTED' | 'ACKNOWLEDGED' | 'PARTIALLY_FILLED'
   }>
   compatibilityCounterfactualPopulation?: CompatibilityCounterfactualPopulationView
+  fastEntry?: FastEntryControlView
   operator: {
     authority: 'READ_ONLY' | 'AUDITED_SIM_OPERATIONS'
     endpoint: string | null

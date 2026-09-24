@@ -2,6 +2,44 @@
 
 Acceptance gates are recorded here. A later failure or contract change reopens affected gates.
 
+## 2026-09-24 Wave Attack two-clock operating upgrade
+
+- Moved live option surface preparation, ScenarioSet construction, four-family spread generation,
+  evaluation, static `consider()` preclear, and magazine construction to a coalescing background
+  worker. The market-event lane consumes only the latest immutable completed generation.
+- Action Hunter now drives the live bounded 20-watch / 5-hot / 3-attack focus from causal 250 ms
+  acceleration features. SPY, QQQ, and open-position symbols remain pinned. Daily movers remain a
+  discovery fallback, not fast-entry authority.
+- Live option `MARKET_SUMMARY.openInterest` and current Greeks now build bounded OI terrain on the
+  warm worker. The terrain is attached to Action snapshots and exposed to operators; it remains
+  structural context, never a directional fire-tick trigger.
+- Both directional shelves are constructed under `ABSTAIN`; the cached TastyCast direction controls
+  arming/firing. Tickets carry an age-indexed remaining-excursion curve sourced from WaveForecast
+  when available and a conservative deterministic fallback otherwise.
+- Removed cloned-runtime preflight and durable journal writes from the hot lane. It now performs a
+  bounded dynamic risk last-look, then binds the exact candidate through authoritative unchanged
+  `consider()` only for a qualified SIM submission. Audit writes drain on the warm publication path.
+- Fast positions prefer a direction-matched canonical sidecar `WaveId` and `wave_started_at`, so a
+  locally fresh trigger cannot reset an already-old wave's late-entry clock. The existing risk
+  manager remains dominant; cached Wave health now adds continuation, remaining-reward, exhaustion,
+  and reversal exits before the 600-second ceiling.
+- Added `FastEntryQualificationReport`, `FastWaveActivation`, and `tasty6-fast-qualify`. Generic
+  Wave activation no longer authorizes changed entry timing. V2 requires
+  `FAST_WAVE_HOT_TRIGGER_V1`, `FAST_WAVE_MAGAZINE_V2`, and `FAST_WAVE_FIRE_V2` and remains SIM-only.
+- Separated deliberate confirmation from p95 ingest-to-decision, p99 hot-evaluation, and p95
+  decision-to-submit metrics. Magazine health, Action focus, worker health, and latency are visible
+  in `fast-entry.json`, engine status, and the browser cockpit.
+- The deferred decision-audit queue is bounded at 4,096 records. Overflow pauses new entries and
+  records the dropped-evidence condition in operator state instead of allowing unbounded memory
+  growth or silent loss while the warm writer is unavailable.
+- Gate status: **IMPLEMENTED / SHADOW BY DEFAULT / EMPIRICALLY UNQUALIFIED**. Software completion
+  does not claim trading edge; representative identical-tape outcomes must pass the dedicated fast
+  qualification policy before an activation can be issued.
+- Verification: all 40 Wave tests and all 45 session-engine tests pass; full-workspace strict
+  Clippy, the optimized Rust workspace build, UI typecheck/test/lint/production build, shell syntax,
+  formatting, and diff whitespace checks pass. UI lint retains only its two pre-existing Fast
+  Refresh warnings.
+
 ## 2026-09-23 Wave Trader deterministic operating slice
 
 - Added an isolated `tasty6-wave` domain crate and JSONL replay executable implementing the

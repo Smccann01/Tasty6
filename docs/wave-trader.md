@@ -39,12 +39,13 @@ chronological multi-session A/B evidence described in the master upgrade program
 The operating sequence is deliberately split:
 
 ```text
-WARM (1–5 s)                                  HOT (each market event)
-roster + forecast + option surface            250 ms price/flow tape
-  → exact two-leg verticals                     → price/volume/flow/IV acceleration
-  → cloned consider() preflight                 → 1 s persistence
+WARM WORKER (coalescing 1–5 s)                HOT (each market event)
+Action Hunter focus + cached forecast         250 ms price/flow tape
+  → OI terrain + ScenarioSet + four families    → update 20/5/3 acceleration focus
+  → static consider() preclear                  → 1 s persistence
   → STAGED / ARMED / BLOCKED                     → fresh-ticket lookup
-  → immutable 3 s magazine                       → cached-veto + live consider/risk
+  → age-indexed remaining-excursion curve        → cached-veto + bounded dynamic risk
+  → immutable 3 s magazine                       → authoritative consider() bind
                                                   → governed SIM submit or shadow record
 ```
 
@@ -53,19 +54,24 @@ lineage. Defaults are a 2,000 ms quote TTL, 75,000 ms Greek TTL, 3,000 ms consid
 250 ms feature buckets, 1,000 ms persistence, 500 ms release, a 30-second absolute entry-age cap,
 an entry in the first 20% of predicted duration, and at least 60 seconds of predicted remainder.
 Any stale or future timestamp blocks the candidate; the hot loop never waits for a refresh.
+When a direction-matched canonical Wave evaluation exists, its `wave_started_at` drives the
+late-entry clock; a later local trigger cannot make an old wave young again.
 
 The executable magazine uses only the four vertical families already supported by the session
 engine. Single calls and puts remain research expressions until they have a first-class execution
-contract. Each warm preflight runs the unchanged `consider()` against a cloned current SIM state;
-the real state runs `consider()` again on the fire tick. This preserves pause, overlap, slot, loss,
-defined-risk, cooldown, teacher, liquidity, fill-uncertainty, and liquidation-buffer gates.
+contract. Both directional shelves are built even while the cached veto is closed; `ABSTAIN` leaves
+them staged/blocked and can never arm or fire them. Each warm preclear runs the unchanged
+`consider()` against a cloned current SIM state with direction-local evidence. The fire tick runs a
+small dynamic risk check, then the real state binds the exact candidate through unchanged
+`consider()`. This preserves pause, overlap, slot, loss, defined-risk, cooldown, teacher, liquidity,
+fill-uncertainty, and liquidation-buffer gates without cloning the runtime on the hot path.
 
-`<state-dir>/fast-entry.json` publishes the current magazine, blocked rows, recent trigger/fire
-decisions, shadow-eligible count, submissions, median ignition-to-decision latency, and p95
-decision-to-submit latency. The engine status also publishes armed/blocked counts. The journal poll
-default is 50 ms so journal availability does not consume the original 250 ms budget. Every
-completed magazine, fire, hold-at-fire, and Wave exit request is durably appended to the run's
-`fast-entry.t6j` evidence log.
+`<state-dir>/fast-entry.json` publishes the current magazine, Action Hunter focus, blocked rows,
+recent trigger/fire decisions, worker health, shadow/submission counts, deliberate confirmation time,
+p95 ingest-to-decision, p99 hot evaluation, and p95 decision-to-submit. The same operating summary
+is in the browser cockpit. The journal poll default is 50 ms. Fast audit records are queued on the
+hot path and drained by the warm publication cycle; every completed magazine, fire, hold-at-fire,
+and Wave exit request is durably appended to the run's `fast-entry.t6j` evidence log.
 
 ## Replay command
 
@@ -110,12 +116,22 @@ risk checks still run. Without the artifact, Wave evidence is display/shadow onl
 promotion remains a separately qualifiable component; the activation does not silently replace the
 fixed management control.
 
-Fast timing is a different component and cannot reuse that authority by accident. A campaign for
-fast entry must freeze the exact hot-trigger, magazine, and fire-policy versions in its
-`WaveActivation`; pass it separately with `--fast-wave-activation <artifact>`. Runtime validation
-rejects any artifact whose detector, selector, or cost-policy version differs. Until such a campaign
-qualifies, the magazine and fire decisions run in shadow while the original selection path remains
-the control.
+Fast timing is a different component and cannot reuse that authority by accident. Produce its
+dedicated report and optional activation with:
+
+```bash
+cargo run -p tasty6-wave-app --bin tasty6-fast-qualify -- \
+  fast-campaign.json fast-entry-outcomes.jsonl fast-entry-qualification.json \
+  --activation-output fast-wave-activation.json
+```
+
+The `FastEntryQualificationReport` gates p95 ingest-to-decision, p99 hot evaluation, p95
+qualified-to-submit, first-20%-of-wave fill rate, capture improvement versus control, false fires,
+MAE, expectancy, and tail loss. Its content-bound `FastWaveActivation` must freeze
+`FAST_WAVE_HOT_TRIGGER_V1`, `FAST_WAVE_MAGAZINE_V2`, and `FAST_WAVE_FIRE_V2`; pass it separately with
+`--fast-wave-activation <artifact>`. Generic `WaveActivation` JSON no longer deserializes as this
+authority. Until the fast campaign qualifies, the magazine and fire decisions run in shadow while
+the original selection path remains the control.
 
 The OpenAI workflows read `OPENAI_API_KEY` only from the environment and use the Responses API with
 `store: false` and strict schemas:

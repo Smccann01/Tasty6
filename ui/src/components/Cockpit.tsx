@@ -212,6 +212,27 @@ function CockpitInstruments({
           />
         </dl>
       </section>
+      {control.fastEntry ? (
+        <section>
+          <h3>Wave Attack · prebuilt magazine</h3>
+          <dl>
+            <Row label="Authority" value={control.fastEntry.activationState.replaceAll('_', ' ')} />
+            <Row label="Watch / hot / attack" value={`${control.fastEntry.focus?.watch.length ?? 0} / ${control.fastEntry.focus?.hot.length ?? 0} / ${control.fastEntry.focus?.attack.length ?? 0}`} />
+            <Row label="OI terrain" value={control.fastEntry.oiLandscapeSymbols.length > 0 ? `${control.fastEntry.oiLandscapeSymbols.length} symbols live` : 'awaiting option summaries'} />
+            <Row label="Armed / staged / blocked" value={`${control.fastEntry.armed} / ${control.fastEntry.staged} / ${control.fastEntry.blocked}`} />
+            <Row label="Warm builder" value={control.fastEntry.warmBuildInFlight ? 'REFRESHING' : control.fastEntry.warmBuildFailures > 0 ? `${control.fastEntry.warmBuildFailures} FAILURES` : 'READY'} />
+            <Row label="Raw → qualified" value={control.fastEntry.medianRawCrossingToQualifiedMs == null ? 'awaiting evidence' : `${control.fastEntry.medianRawCrossingToQualifiedMs} ms median`} />
+            <Row label="Ingest → decision" value={control.fastEntry.p95IngestToDecisionMs == null ? 'awaiting evidence' : `${control.fastEntry.p95IngestToDecisionMs} ms p95`} />
+            <Row label="Hot evaluation" value={control.fastEntry.p99HotEvaluationMicros == null ? 'awaiting evidence' : `${control.fastEntry.p99HotEvaluationMicros.toLocaleString()} µs p99`} />
+            <Row label="Decision → submit" value={control.fastEntry.p95DecisionToSubmitMs == null ? 'awaiting evidence' : `${control.fastEntry.p95DecisionToSubmitMs} ms p95`} />
+          </dl>
+          <p>
+            {(control.fastEntry.focus?.attack ?? []).length > 0
+              ? `Attack lane: ${control.fastEntry.focus?.attack.join(', ')}`
+              : 'No symbol has earned the attack lane.'}
+          </p>
+        </section>
+      ) : null}
       <section>
         <h3>Eligible now · research comparison</h3>
         <table>

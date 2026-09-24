@@ -83,17 +83,20 @@ SCAN → DETECT → FOCUS → ATTACK → MANAGE → LEARN
 
 It combines bounded action scanning, causal flow windows, OI terrain, stateful wave detection,
 short-horizon barrier races, real-contract selection, risk-first management, and post-hoc labels.
-The fast-entry slice keeps up to four exact vertical candidates per symbol and side staged on the
-warm path. Only fresh quotes, Greeks, a cached TastyCast acceptance, and a successful cloned
-`consider()` can produce a three-second `ARMED` ticket. The market-event hot path uses price
+The fast-entry slice keeps up to four exact vertical candidates per symbol and side staged on an
+independent warm worker. The worker owns ScenarioSet construction, four-family spread generation,
+evaluation, and static `consider()` preclear; `ABSTAIN` blocks arming but no longer prevents both
+sides from being constructed. Only fresh quotes, Greeks, a cached TastyCast acceptance, and a
+successful preclear can produce a three-second `ARMED` ticket. The market-event hot path uses price
 velocity/acceleration, underlying and option volume velocity, call/put delta flow, optional IV
 acceleration, and one-second persistence; it never waits for a forecast, chain crawl, foundation
-model, or structure search. At fire time the original `consider()` and current portfolio risk checks
-run again before SIM submission. Filled fast entries retain their `WaveId`, exit on a persistent
-trigger release or opposite trigger, and retain the hard 600-second ceiling.
+model, structure search, or audit write. At fire time a bounded dynamic portfolio check runs before
+the authoritative `consider()` binds the exact candidate for SIM submission. Filled fast entries
+prefer the canonical sidecar `WaveId` when available, consume cached Wave health for continuation,
+remaining-reward, exhaustion, and reversal exits, and retain the hard 600-second ceiling.
 
-This changed entry timing requires its own `--fast-wave-activation` artifact, bound to
-`FAST_WAVE_HOT_TRIGGER_V1`, `FAST_WAVE_MAGAZINE_V1`, and `FAST_WAVE_FIRE_V1`. An older Wave
+This changed entry timing requires its own `FastWaveActivation` artifact, bound to
+`FAST_WAVE_HOT_TRIGGER_V1`, `FAST_WAVE_MAGAZINE_V2`, and `FAST_WAVE_FIRE_V2`. An older Wave
 activation cannot authorize it. Without that separately qualified artifact, fast decisions are
 journaled as shadow evidence while the existing TastyCast path remains the operating control. See
 [`docs/wave-trader.md`](docs/wave-trader.md).

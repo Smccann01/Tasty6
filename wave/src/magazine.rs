@@ -5,9 +5,9 @@ use tasty6_core::{
     SpreadEvaluationId, StagedCandidateId,
 };
 
-use crate::{Direction, FAST_WAVE_AUTHORITY};
+use crate::{Direction, FAST_WAVE_AUTHORITY, RemainingExcursionCurve};
 
-pub const MAGAZINE_POLICY_VERSION: &str = "FAST_WAVE_MAGAZINE_V1";
+pub const MAGAZINE_POLICY_VERSION: &str = "FAST_WAVE_MAGAZINE_V2";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -52,6 +52,8 @@ pub struct StagedCandidate {
     pub max_loss_micros: i64,
     pub expected_net_edge: f64,
     pub remaining_move_required_bps: f64,
+    pub remaining_excursion: RemainingExcursionCurve,
+    pub cached_veto_accepted: bool,
     pub consider: ConsiderSnapshot,
     pub staged_at: DateTime<Utc>,
     pub policy_version: String,
@@ -72,6 +74,8 @@ impl StagedCandidate {
         max_loss_micros: i64,
         expected_net_edge: f64,
         remaining_move_required_bps: f64,
+        remaining_excursion: RemainingExcursionCurve,
+        cached_veto_accepted: bool,
         consider: ConsiderSnapshot,
         staged_at: DateTime<Utc>,
     ) -> Self {
@@ -89,6 +93,8 @@ impl StagedCandidate {
             max_loss_micros,
             expected_net_edge,
             remaining_move_required_bps,
+            remaining_excursion,
+            cached_veto_accepted,
             consider,
             staged_at,
             policy_version: MAGAZINE_POLICY_VERSION.to_owned(),
@@ -121,6 +127,8 @@ pub enum ArmBlockReason {
     DirectionMissing,
     EmptyLegs,
     ConsiderRejected,
+    CachedVetoClosed,
+    RemainingExcursionInvalid,
     FutureTimestamp,
     QuoteStale,
     GreeksStale,
@@ -175,6 +183,12 @@ pub fn arm_candidate(
     }
     if !candidate.consider.passed {
         reasons.push(ArmBlockReason::ConsiderRejected);
+    }
+    if !candidate.cached_veto_accepted {
+        reasons.push(ArmBlockReason::CachedVetoClosed);
+    }
+    if !candidate.remaining_excursion.is_valid() {
+        reasons.push(ArmBlockReason::RemainingExcursionInvalid);
     }
     if candidate.consider.evaluated_at > now
         || candidate
@@ -294,6 +308,8 @@ mod tests {
             100_000,
             1.5,
             8.0,
+            RemainingExcursionCurve::linear(25.0, 120.0),
+            true,
             ConsiderSnapshot {
                 gate_decision_id: GateDecisionId::derived("gate"),
                 passed: true,
@@ -327,5 +343,18 @@ mod tests {
             panic!("stale candidate must remain staged")
         };
         assert!(staged.reasons.contains(&ArmBlockReason::QuoteStale));
+    }
+
+    #[test]
+    fn closed_cached_veto_keeps_a_complete_candidate_blocked() {
+        let now = Utc.timestamp_opt(1_750_000_000, 0).unwrap();
+        let mut blocked = candidate(now);
+        blocked.cached_veto_accepted = false;
+        let ArmResult::Blocked(blocked) =
+            arm_candidate(blocked, now, MagazineFreshnessPolicy::default())
+        else {
+            panic!("closed veto must never arm")
+        };
+        assert_eq!(blocked.reasons, vec![ArmBlockReason::CachedVetoClosed]);
     }
 }

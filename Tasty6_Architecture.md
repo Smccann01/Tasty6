@@ -1225,15 +1225,20 @@ independent clocks:
 
 | Clock | Responsibility | Frozen cadence/budget |
 |---|---|---|
-| Warm | refresh the focused roster, TastyCast veto, option surface, exact vertical evaluations, and cloned-`consider()` magazine | continuous publication cadence; never grants freshness beyond each ticket TTL |
-| Hot | update 250 ms price/flow buckets, score price and volume velocity/acceleration, call/put delta flow, and optional IV acceleration; enforce one-second persistence; select a prebuilt ticket; and run current last-look gates | invoked immediately after market/simulation ingestion and before snapshot, mover, prediction, persistence, or UI work |
+| Warm | consume prepared causal projections; build option/OI terrain, ScenarioSet, all four vertical families, exact evaluations, static `consider()` preclear, and immutable magazine on a background worker | coalescing publication cadence; never grants freshness beyond each ticket TTL |
+| Hot | update 250 ms price/flow buckets, update Action Hunter's 20/5/3 focus, enforce one-second persistence, select a prebuilt ticket, and run bounded quote/risk/remaining-move gates | invoked immediately after market/simulation ingestion and before snapshot, mover, prediction, persistence, UI, or fast-entry journal writes |
 
 The warm path retains up to four candidates for each symbol and direction. Every candidate binds the
 source snapshot/evaluation, exact contract IDs and quantities, bid/ask timestamps, Greek timestamps,
-maximum loss, remaining-move requirement, configuration hash, and the complete cached `consider()`
+maximum loss, remaining-move requirement, age-indexed remaining-excursion curve, configuration hash,
+and the complete cached static `consider()`
 disposition. `arm_candidate` moves a row to `ARMED` only while quote age is at most 2 seconds,
 Greeks age at most 75 seconds, and the consider snapshot and ticket are at most 3 seconds old.
 Rotten evidence becomes `BLOCKED`; there is no optimistic reuse.
+
+Fast construction is deliberately two-sided even while TastyCast is `ABSTAIN`. The veto controls
+`ARMED` and `FIRE`, not whether exact contracts and costs exist. This makes a veto transition a
+cheap state change rather than a post-ignition chain and structure rebuild.
 
 The hot actor has no TastyCast, V4, GBDT, TimesFM, chain crawl, Pareto search, or learning compiler.
 It emits `FIRE_UP`, `FIRE_DOWN`, or `HOLD` from price/volume acceleration, option participation,
@@ -1241,22 +1246,29 @@ call/put delta flow, and optional IV acceleration, with 250 ms buckets, one-seco
 500 ms maximum sample gap, and a 500 ms release. A fire requires a
 direction-matched live ticket, fresh cached TastyCast acceptance/data health, current quote,
 sufficient remaining excursion and time, first-20%-of-wave entry, no prior fire for the WaveId, and
-a fresh clone of every `consider()`/portfolio gate. The authoritative SIM state then executes the
-same `consider()` again; any race fails closed.
+a bounded dynamic portfolio last-look. The authoritative SIM state then executes the unchanged
+`consider()` against the exact candidate; any race fails closed. Fast-entry audit writes are queued
+and drained by the publication cycle instead of blocking the market-event path.
 
-Fast fills carry the provisional ignition `WaveId` into order and position evidence. Risk exits are
-processed before the hot signal. A persistent trigger release or qualified opposite trigger requests
-an earlier close, while the existing position manager owns the actual option mark and exit. The
-time policy is capped at 600 seconds for all WaveId positions.
+Fast fills use the attached canonical Wave `WaveId` and `wave_started_at` when a direction-matched
+Wave evaluation is already available, otherwise a deterministic local ignition identity. The
+canonical start controls the late-entry gate, so a newly observed local trigger cannot reset an old
+wave's age. Risk exits are processed before the hot signal. Cached WaveForecast health additionally
+drives continuation collapse, remaining-reward collapse, exhaustion, and reversal exits; trigger
+release/opposition remains a faster local exit input. The existing position manager owns the actual
+option mark and exit, and the time policy is capped at 600 seconds for all WaveId positions.
 
 This slice uses a separate activation input. `--fast-wave-activation` accepts only a governed
-`WaveActivation` whose detector, selector, and cost-policy versions are exactly
-`FAST_WAVE_HOT_TRIGGER_V1`, `FAST_WAVE_MAGAZINE_V1`, and `FAST_WAVE_FIRE_V1`. With no matching
+`FastWaveActivation` whose trigger, magazine, and fire-policy versions are exactly
+`FAST_WAVE_HOT_TRIGGER_V1`, `FAST_WAVE_MAGAZINE_V2`, and `FAST_WAVE_FIRE_V2`. It can be issued only
+from a `FastEntryQualificationReport` that separately gates processing latency, early-wave fills,
+capture improvement, false fires, MAE, expectancy, and tail loss. With no matching
 artifact, the complete hot path runs as shadow evidence and the existing TastyCast selection remains
 the operating control. `<state-dir>/fast-entry.json` exposes the immutable magazine, recent
-decisions, armed/blocked counts, shadow-eligible/submission counts, median ignition-to-decision, and
-p95 decision-to-submit latency; `fast-entry.t6j` durably records each decision for replay and
-qualification.
+decisions, Action Hunter focus, armed/staged/blocked counts, worker health, shadow/submission counts,
+median raw-crossing-to-qualified time, p95 ingest-to-decision, p99 hot evaluation, and p95
+decision-to-submit latency. The same summary is published in the UI control plane;
+`fast-entry.t6j` durably records each decision for replay and qualification.
 
 Every `WaveEvaluation` is bound to its frame, snapshot, configuration, model versions, action,
 wave, forecast, attack, and authority. A proposed option expression must name real captured
