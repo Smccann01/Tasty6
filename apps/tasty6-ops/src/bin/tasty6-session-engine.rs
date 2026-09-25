@@ -10536,7 +10536,10 @@ fn load_research_trade_archive(path: &Path) -> Result<BTreeMap<String, ResearchT
     }
     let archive: ResearchTradeArchive = serde_json::from_slice(&fs::read(path)?)
         .with_context(|| format!("could not decode research trade archive {}", path.display()))?;
-    if archive.schema_version != RESEARCH_TRADE_ARCHIVE_SCHEMA_VERSION {
+    if !matches!(
+        archive.schema_version,
+        1 | RESEARCH_TRADE_ARCHIVE_SCHEMA_VERSION
+    ) {
         bail!(
             "research trade archive {} has unsupported schema {}",
             path.display(),
@@ -13314,7 +13317,7 @@ mod tests {
             .write_json(
                 &path,
                 &ResearchTradeArchive {
-                    schema_version: RESEARCH_TRADE_ARCHIVE_SCHEMA_VERSION,
+                    schema_version: 1,
                     trades: vec![closed],
                 },
             )
@@ -13323,6 +13326,17 @@ mod tests {
         let loaded = load_research_trade_archive(&path).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded["closed"].pnl_micros, Some(40_000_000));
+
+        writer
+            .write_json(
+                &path,
+                &ResearchTradeArchive {
+                    schema_version: 99,
+                    trades: vec![research_trade_for_test("unsupported", 16, Some(40_000_000))],
+                },
+            )
+            .unwrap();
+        assert!(load_research_trade_archive(&path).is_err());
 
         writer
             .write_json(
