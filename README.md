@@ -45,6 +45,12 @@ attention, warm-magazine, Wave trigger, fire, execution, and position lanes; exa
 freshness; the primary blocker and next condition; and immutable IDs from snapshot through position.
 The trace is a read model only and cannot authorize or modify a trade.
 
+At session close, Tasty 6 compiles every completed SIM trade into a bounded trade episode and runs
+seven deterministic shadow learners: ignition, entry timing, structure, execution, management,
+gate value, and data reliability. Each learner publishes coverage, missing evidence, conservative
+after-cost segment estimates, and evidence-day counts. These reports cannot change live policy;
+they become promotion candidates only after a separate chronological qualification campaign.
+
 The continuous session engine follows one growing normalized journal and joins each decision to its
 exact market snapshot, forecast, scenario set, option quotes, policy versions, and resulting SIM
 lifecycle. Those identities remain attached through replay, research, and the UI so a displayed

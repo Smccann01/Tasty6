@@ -29,6 +29,7 @@ mod radar;
 mod remaining;
 mod research_agents;
 mod tactical;
+mod trade_learning;
 mod types;
 
 pub use action::*;
@@ -55,6 +56,7 @@ pub use radar::*;
 pub use remaining::*;
 pub use research_agents::*;
 pub use tactical::*;
+pub use trade_learning::*;
 pub use types::*;
 
 /// The initial Wave Trader can emit SIM and research decisions only.

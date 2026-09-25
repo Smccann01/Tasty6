@@ -55,7 +55,8 @@ The end-of-session order is immutable:
 stop writers
 → verify raw and normalized journals
 → publish storage report
-→ compile forecast/outcome/trade learning
+→ compile forecast/outcome/trade episodes and seven shadow learners
+→ hash the multi-learner artifact into the verified bundle
 → write matching LEARNING_BUNDLE_VERIFIED marker
 → compact exact transient allowlist
 → enforce root/session/golden bounds

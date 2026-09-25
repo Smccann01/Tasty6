@@ -24,6 +24,7 @@ readonly STRIKE_CAMPAIGN_MANIFEST="${REPOSITORY_DIR}/config/strike-campaign-v3.1
 readonly RUNTIME_ROOT="${XDG_RUNTIME_DIR:-/run/user/${UID}}/tasty6"
 readonly PROJECTION_ROOT="${RUNTIME_ROOT}/projections"
 readonly PROJECTION_SOCKET="${RUNTIME_ROOT}/projection.sock"
+readonly SESSION_STARTED_SECONDS="${SECONDS}"
 
 if [[ ! "${DURATION_SECONDS}" =~ ^[0-9]+$ ]] || ((DURATION_SECONDS < 60 || DURATION_SECONDS > 86400)); then
   printf 'duration must be between 60 and 86400 seconds\n' >&2
@@ -256,7 +257,30 @@ ENGINE_PID="$!"
   >"${SESSION_ROOT}/trade-qualification.log" 2>&1 &
 TRADE_QUALIFICATION_PID="$!"
 
-wait "${RECORDER_PID}"
+recorder_forced_stop=false
+readonly RECORDER_SHUTDOWN_DEADLINE="$((SESSION_STARTED_SECONDS + DURATION_SECONDS + 180))"
+while kill -0 "${RECORDER_PID}" 2>/dev/null; do
+  if ((SECONDS >= RECORDER_SHUTDOWN_DEADLINE)); then
+    printf 'recorder exceeded its bounded shutdown window; requesting a graceful stop\n' >&2
+    recorder_forced_stop=true
+    kill -INT "${RECORDER_PID}" 2>/dev/null || true
+    for _ in $(seq 1 30); do
+      if ! kill -0 "${RECORDER_PID}" 2>/dev/null; then
+        break
+      fi
+      sleep 1
+    done
+    if kill -0 "${RECORDER_PID}" 2>/dev/null; then
+      kill -TERM "${RECORDER_PID}" 2>/dev/null || true
+    fi
+    break
+  fi
+  sleep 2
+done
+if ! wait "${RECORDER_PID}" && [[ "${recorder_forced_stop}" != true ]]; then
+  printf 'recorder exited unsuccessfully before the scheduled session close\n' >&2
+  exit 1
+fi
 sleep 2
 if kill -0 "${ENGINE_PID}" 2>/dev/null; then
   kill -INT "${ENGINE_PID}"

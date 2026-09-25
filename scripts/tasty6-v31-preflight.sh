@@ -158,6 +158,23 @@ else
   fail 'after-cost edge calibration violates schema or research-only authority'
 fi
 
+trade_learners="${learning_root}/trade-multi-learner-shadow.json"
+if [[ ! -f "${trade_learners}" ]]; then
+  pass 'trade multi-learner artifact is explicitly warming'
+elif jq -e --arg today "$(date +%F)" '
+  .schemaVersion == 1
+  and .learnerVersion == "TASTY6_TRADE_MULTI_LEARNER_V1"
+  and .authority == "SHADOW_ONLY_NO_EXECUTION_AUTHORITY"
+  and .trainedThrough < $today
+  and (.learners | length) == 7
+  and ([.learners[].authority] | all(. == "SHADOW_ONLY_NO_EXECUTION_AUTHORITY"))
+  and ([.learners[].segments[]?.status] | all(. == "INSUFFICIENT_EVIDENCE" or . == "RESEARCH_READY"))
+' "${trade_learners}" >/dev/null 2>&1; then
+  pass 'seven trade learners are prior-day-only and shadow-authorized'
+else
+  fail 'trade multi-learner artifact violates chronology, schema, or authority'
+fi
+
 if [[ -n "${operating_pins}" && -n "${research_pins}" \
   && "$(realpath -m -- "${operating_pins}")" != "$(realpath -m -- "${research_pins}")" ]]; then
   pass 'operating and research pin channels are separate'
