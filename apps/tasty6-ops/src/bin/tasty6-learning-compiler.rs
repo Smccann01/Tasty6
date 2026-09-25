@@ -342,12 +342,7 @@ fn main() -> Result<()> {
     atomic_json(&report_path, &report)?;
     prune_daily_reports(&arguments.learning_root.join("daily"))?;
 
-    let database_bytes = fs::metadata(&database)?.len();
-    if database_bytes > MAX_LEARNING_DATABASE_BYTES {
-        bail!(
-            "bounded learning database is {database_bytes} bytes, above the {MAX_LEARNING_DATABASE_BYTES}-byte ceiling"
-        )
-    }
+    enforce_database_size(&connection, &database, MAX_LEARNING_DATABASE_BYTES)?;
 
     let marker = LearningBundleMarker {
         schema_version: LEARNING_SCHEMA_VERSION,
@@ -4699,6 +4694,18 @@ fn validate_input(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn enforce_database_size(connection: &Connection, database: &Path, ceiling: u64) -> Result<u64> {
+    let mut bytes = fs::metadata(database)?.len();
+    if bytes > ceiling {
+        connection.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+        bytes = fs::metadata(database)?.len();
+    }
+    if bytes > ceiling {
+        bail!("bounded learning database is {bytes} bytes, above the {ceiling}-byte ceiling")
+    }
+    Ok(bytes)
+}
+
 fn prune_daily_reports(directory: &Path) -> Result<()> {
     let mut reports = fs::read_dir(directory)?
         .filter_map(Result::ok)
@@ -4808,6 +4815,25 @@ mod tests {
         episode.trading_date = older;
         assert_eq!(trade_training_cutoff(&[episode], newer), older);
         assert_eq!(trade_training_cutoff(&[], newer), newer);
+    }
+
+    #[test]
+    fn physical_database_ceiling_reclaims_deleted_pages_before_failing() {
+        let directory = tempdir().unwrap();
+        let database = directory.path().join("bounded.sqlite");
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE payload(value BLOB NOT NULL);
+                 INSERT INTO payload(value) VALUES(zeroblob(1048576));
+                 DELETE FROM payload;",
+            )
+            .unwrap();
+        let before = fs::metadata(&database).unwrap().len();
+        assert!(before > 100_000);
+        let after = enforce_database_size(&connection, &database, 100_000).unwrap();
+        assert!(after < before);
+        assert!(after <= 100_000);
     }
 
     #[test]
