@@ -1483,7 +1483,7 @@ fn load_trade_learning_episodes(connection: &Connection) -> Result<Vec<TradeLear
                     episode_class: "EXECUTED_TRADE".to_owned(),
                     trading_date: date,
                     symbol,
-                    structure,
+                    structure: normalize_structure_label(&structure),
                     opened_at,
                     closed_at,
                     result,
@@ -1595,7 +1595,7 @@ fn load_gate_learning_episodes(connection: &Connection) -> Result<Vec<TradeLearn
                     episode_class: "REJECTED_COUNTERFACTUAL".to_owned(),
                     trading_date: NaiveDate::parse_from_str(&trading_date, "%Y-%m-%d")?,
                     symbol,
-                    structure,
+                    structure: normalize_structure_label(&structure),
                     opened_at,
                     closed_at,
                     result,
@@ -1652,6 +1652,24 @@ fn payload_value<'a>(payload: &'a Value, paths: &[&[&str]]) -> Option<&'a Value>
         path.iter()
             .try_fold(payload, |value, field| value.get(*field))
     })
+}
+
+fn normalize_structure_label(value: &str) -> String {
+    let compact = value
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .flat_map(char::to_uppercase)
+        .collect::<String>();
+    match compact.as_str() {
+        "BULLCALLDEBIT" => "BULL_CALL_DEBIT",
+        "BEARPUTDEBIT" => "BEAR_PUT_DEBIT",
+        "BEARCALLCREDIT" => "BEAR_CALL_CREDIT",
+        "BULLPUTCREDIT" => "BULL_PUT_CREDIT",
+        "LONGCALL" => "LONG_CALL",
+        "LONGPUT" => "LONG_PUT",
+        _ => value,
+    }
+    .to_owned()
 }
 
 fn payload_string(payload: &Value, paths: &[&[&str]]) -> Option<String> {
@@ -4766,6 +4784,22 @@ mod tests {
         assert_eq!(payload_probability(&payload, &[&["high"]]), Some(1.0));
         assert_eq!(payload_probability(&payload, &[&["low"]]), Some(0.0));
         assert_eq!(payload_probability(&payload, &[&["invalid"]]), Some(55.0));
+    }
+
+    #[test]
+    fn legacy_and_current_structure_labels_share_one_taxonomy() {
+        assert_eq!(
+            normalize_structure_label("BULLCALLDEBIT"),
+            "BULL_CALL_DEBIT"
+        );
+        assert_eq!(
+            normalize_structure_label("bull_call_debit"),
+            "BULL_CALL_DEBIT"
+        );
+        assert_eq!(
+            normalize_structure_label("BEAR-PUT-DEBIT"),
+            "BEAR_PUT_DEBIT"
+        );
     }
 
     #[test]

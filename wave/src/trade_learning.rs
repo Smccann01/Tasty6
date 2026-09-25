@@ -393,20 +393,18 @@ fn learner_segment(kind: TradeLearnerKind, episode: &TradeLearningEpisode) -> Op
             episode.exit_trigger.as_deref()?,
             bucket_capture(episode.capture_ratio?)
         )),
-        TradeLearnerKind::GateValue => Some(format!(
-            "{}__{}__CF_{}",
-            episode.gate_name.as_deref()?,
-            if episode.gate_allowed? {
-                "ALLOWED"
-            } else {
-                "BLOCKED"
-            },
-            if episode.counterfactual_pnl_micros? > 0 {
-                "WIN"
-            } else {
-                "NO_WIN"
-            }
-        )),
+        TradeLearnerKind::GateValue => {
+            let _counterfactual_pnl = episode.counterfactual_pnl_micros?;
+            Some(format!(
+                "{}__{}",
+                episode.gate_name.as_deref()?,
+                if episode.gate_allowed? {
+                    "ALLOWED"
+                } else {
+                    "BLOCKED"
+                }
+            ))
+        }
         TradeLearnerKind::Reliability => Some(format!(
             "MARK_{}__SOURCE_{}",
             bucket_ms(episode.exit_mark_age_ms?),
@@ -644,6 +642,33 @@ mod tests {
         assert_eq!(ignition.eligible_episodes, 0);
         assert_eq!(ignition.missing_evidence_episodes, 1);
         assert!(ignition.segments.is_empty());
+    }
+
+    #[test]
+    fn gate_segments_do_not_leak_the_counterfactual_outcome() {
+        let mut winner = episode("winner");
+        winner.episode_class = "REJECTED_COUNTERFACTUAL".to_owned();
+        let mut loser = episode("loser");
+        loser.episode_class = "REJECTED_COUNTERFACTUAL".to_owned();
+        loser.result = "LOSS".to_owned();
+        loser.pnl_micros = -10_000_000;
+        loser.counterfactual_pnl_micros = Some(-10_000_000);
+        let artifact = compile_trade_learners(
+            &[winner, loser],
+            NaiveDate::from_ymd_opt(2026, 9, 24).unwrap(),
+            1,
+            1,
+        )
+        .unwrap();
+        let gate = artifact
+            .learners
+            .iter()
+            .find(|learner| learner.learner == TradeLearnerKind::GateValue)
+            .unwrap();
+        assert_eq!(gate.segments.len(), 1);
+        assert_eq!(gate.segments[0].segment, "POP_FLOOR__ALLOWED");
+        assert_eq!(gate.segments[0].wins, 1);
+        assert_eq!(gate.segments[0].losses, 1);
     }
 
     #[test]
