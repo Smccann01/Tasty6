@@ -76,11 +76,12 @@ use tasty6_wave::{
     FlowPersistence, FocusAllocation, FocusPolicy, HOT_TRIGGER_VERSION, HotFeatureSample,
     HotTrigger, HotTriggerEngine, HotTriggerPolicy, MAGAZINE_POLICY_VERSION,
     MagazineFreshnessPolicy, MagazineSnapshot, OiLandscape, OiLandscapePolicy, OiStrike,
-    OptionFlowFeatures, RemainingExcursionCurve, StagedCandidate, UnderlyingFeatures,
-    WAVE_AUTHORITY, WaveActivation, WaveEvaluation, WaveForecast, WaveHealth, WaveManagerAction,
-    WaveManagerInput, WaveManagerPolicy, action_snapshot_id, allocate_focus, arm_candidate,
-    build_oi_landscape, decide_fire, manage_wave_position, score_action,
-    validate_fast_wave_activation, validate_wave_activation,
+    OptionFlowFeatures, RemainingExcursionCurve, StagedCandidate, TradeLearnerActivation,
+    UnderlyingFeatures, WAVE_AUTHORITY, WaveActivation, WaveEvaluation, WaveForecast, WaveHealth,
+    WaveManagerAction, WaveManagerInput, WaveManagerPolicy, action_snapshot_id,
+    activation_blocks_structure, allocate_focus, arm_candidate, build_oi_landscape, decide_fire,
+    manage_wave_position, score_action, validate_fast_wave_activation,
+    validate_trade_learner_activation, validate_wave_activation,
 };
 
 const BUILTIN_MOVER_UNIVERSE: &str = include_str!("../../../../config/mover-universe.txt");
@@ -362,6 +363,10 @@ struct Arguments {
     /// not authorize this changed entry timing.
     #[arg(long)]
     fast_wave_activation: Option<PathBuf>,
+    /// Optional human-reviewed learner policy. Its authority is limited to blocking qualified
+    /// harmful structures in SIM and it must not contain same-day evidence.
+    #[arg(long)]
+    trade_learner_activation: Option<PathBuf>,
     /// Optional shared, bounded archive of completed SIM trades used for cross-session research.
     #[arg(long)]
     research_trade_ledger_file: Option<PathBuf>,
@@ -1695,6 +1700,8 @@ struct LiveSimulationRuntime {
     #[serde(default)]
     teacher: SimTeacherState,
     #[serde(default)]
+    trade_learner_activation: Option<TradeLearnerActivation>,
+    #[serde(default)]
     proposal_book: BTreeMap<String, SimProposalSnapshot>,
     #[serde(default, skip_serializing)]
     forced_candidate_id: Option<String>,
@@ -1739,6 +1746,7 @@ impl LiveSimulationRuntime {
             forecast_gates: BTreeMap::new(),
             execution_overlay: None,
             teacher: SimTeacherState::default(),
+            trade_learner_activation: None,
             proposal_book: BTreeMap::new(),
             forced_candidate_id: None,
             forced_wave_id: None,
@@ -1973,6 +1981,11 @@ impl LiveSimulationRuntime {
                 .avoids_structure(symbol, evaluation.candidate.kind, at)
             {
                 Some("TEACHER_STRUCTURE_AVOIDED")
+            } else if activation_blocks_structure(
+                self.trade_learner_activation.as_ref(),
+                spread_kind_label(evaluation.candidate.kind),
+            ) {
+                Some("QUALIFIED_LEARNER_STRUCTURE_BLOCKED")
             } else if self
                 .teacher
                 .max_trusted_raw_pop(at)
@@ -2254,6 +2267,12 @@ impl LiveSimulationRuntime {
             > self.execution_policy.maximum_candidate_loss_micros
         {
             reasons.push("CANDIDATE_MAXIMUM_LOSS_ABOVE_LIMIT".to_owned());
+        }
+        if activation_blocks_structure(
+            self.trade_learner_activation.as_ref(),
+            spread_kind_label(evaluation.candidate.kind),
+        ) {
+            reasons.push("QUALIFIED_LEARNER_STRUCTURE_BLOCKED".to_owned());
         }
         if evaluation.candidate.liquidity_score < self.execution_policy.minimum_liquidity_score {
             reasons.push("LIQUIDITY_BELOW_LIMIT".to_owned());
@@ -4250,6 +4269,8 @@ impl SessionEngine {
         let wave_activation = load_wave_activation(arguments.wave_activation.as_deref())?;
         let fast_wave_activation =
             load_fast_wave_activation(arguments.fast_wave_activation.as_deref())?;
+        let trade_learner_activation =
+            load_trade_learner_activation(arguments.trade_learner_activation.as_deref())?;
         let compatibility_policy = compatibility_activation
             .as_ref()
             .map(ForecastCompatibilityPolicy::from_activation)
@@ -4281,6 +4302,7 @@ impl SessionEngine {
             "forecast_compatibility_activation": compatibility_activation,
             "wave_activation": wave_activation,
             "fast_wave_activation": fast_wave_activation,
+            "trade_learner_activation": trade_learner_activation,
             "fast_wave_runtime_version": FAST_WAVE_RUNTIME_VERSION,
         }))?;
         let mut focused_symbols = BTreeSet::new();
@@ -4326,6 +4348,7 @@ impl SessionEngine {
                     .map(|parent| parent.join("sim-teacher-lessons.json"))
             });
         let mut simulation = LiveSimulationRuntime::new(policy_bundle.sim_execution.clone())?;
+        simulation.trade_learner_activation = trade_learner_activation;
         seed_daily_sim_caps(&mut simulation, &archived_research_trades);
         if let Some(path) = teacher_lessons_path.as_deref() {
             simulation.teacher = load_teacher_state(path);
@@ -7241,6 +7264,15 @@ impl SessionEngine {
                 "compiledForecastTrade": forecast_trade_control_view(&ForecastTradePolicy::default()),
                 "overlay": overlay_control_view(self.simulation.execution_overlay.as_ref()),
                 "popCalibration": pop_calibration_control_view(self.pop_calibration.as_ref()),
+                "tradeLearner": self.simulation.trade_learner_activation.as_ref().map(|activation| json!({
+                    "activationId": activation.activation_id,
+                    "activationVersion": activation.activation_version,
+                    "effectiveTradingDate": activation.effective_trading_date,
+                    "trainedThrough": activation.trained_through,
+                    "authority": activation.authority,
+                    "ruleCount": activation.rules.len(),
+                    "rules": activation.rules,
+                })),
             },
             "teacher": teacher_control_view(&self.simulation.teacher, now),
             "funnel": {
@@ -10861,6 +10893,26 @@ fn load_fast_wave_activation(path: Option<&Path>) -> Result<Option<FastWaveActiv
     Ok(Some(activation))
 }
 
+fn load_trade_learner_activation(path: Option<&Path>) -> Result<Option<TradeLearnerActivation>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let metadata = fs::metadata(path)
+        .with_context(|| format!("trade-learner activation {} is unavailable", path.display()))?;
+    if !metadata.is_file() || metadata.len() > 1024 * 1024 {
+        bail!("trade-learner activation must be a bounded regular file")
+    }
+    let activation: TradeLearnerActivation = serde_json::from_slice(&fs::read(path)?)?;
+    validate_trade_learner_activation(&activation)?;
+    if activation.activated_at > Utc::now() + ChronoDuration::seconds(1) {
+        bail!("trade-learner activation is future-dated")
+    }
+    if activation.effective_trading_date > Utc::now().date_naive() {
+        return Ok(None);
+    }
+    Ok(Some(activation))
+}
+
 fn qualified_wave_candidate(
     projection: &ReplayUiProjection,
     activation: Option<&WaveActivation>,
@@ -11747,6 +11799,66 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reviewed_learner_policy_blocks_structure_in_warm_and_fire_gates() {
+        let at = Utc.with_ymd_and_hms(2026, 9, 28, 15, 0, 0).unwrap();
+        let mut runtime = LiveSimulationRuntime::new(SimExecutionPolicy::default()).unwrap();
+        runtime.last_market_at = Some(at);
+        let candidate = spread_candidate_for_entry_gate();
+        arm_consider_quotes(&mut runtime, &candidate, at);
+        let evaluation =
+            spread_evaluation_for_test(candidate, 80_000_000.0, 0.80, 0.40, 0.20, 0.18);
+        let rules = vec![tasty6_wave::TradeLearnerPolicyRule {
+            recommendation_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            learner: tasty6_wave::TradeLearnerKind::Structure,
+            segment: "BULL_CALL_DEBIT".to_owned(),
+            action: tasty6_wave::LearnerRecommendationAction::BlockProfile,
+        }];
+        let source = "a".repeat(64);
+        let trained = chrono::NaiveDate::from_ymd_opt(2026, 9, 25).unwrap();
+        let effective = chrono::NaiveDate::from_ymd_opt(2026, 9, 28).unwrap();
+        let activation = TradeLearnerActivation {
+            schema_version: tasty6_wave::TRADE_LEARNER_ACTIVATION_SCHEMA_VERSION,
+            activation_version: tasty6_wave::TRADE_LEARNER_ACTIVATION_VERSION.to_owned(),
+            activation_id: tasty6_wave::activation_id(&source, trained, effective, at, &rules),
+            source_artifact_sha256: source,
+            trained_through: trained,
+            effective_trading_date: effective,
+            activated_at: at,
+            reviewer: "operator".to_owned(),
+            reason: "walk-forward evidence proved repeat harm".to_owned(),
+            rules,
+            execution_scope: "SIM_SELECTION_BLOCK_ONLY".to_owned(),
+            authority: tasty6_wave::TRADE_LEARNER_ACTIVATION_AUTHORITY.to_owned(),
+        };
+        runtime.trade_learner_activation = Some(activation);
+        runtime
+            .consider(
+                "AMD",
+                Some(0.62),
+                std::slice::from_ref(&evaluation),
+                true,
+                &[],
+                300,
+                RunDirection::None,
+            )
+            .unwrap();
+        assert_eq!(
+            runtime
+                .selection_rejections
+                .get("QUALIFIED_LEARNER_STRUCTURE_BLOCKED"),
+            Some(&1)
+        );
+        assert!(runtime.orders.is_empty());
+        let (allowed, reasons) = runtime.dynamic_candidate_gate("AMD", &evaluation, at);
+        assert!(!allowed);
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason == "QUALIFIED_LEARNER_STRUCTURE_BLOCKED")
+        );
+    }
+
     fn calibrated_evaluation(probability_profit: f64, calibrated: f64) -> SpreadEvaluation {
         let mut evaluation = spread_evaluation_for_test(
             spread_candidate_for_entry_gate(),
@@ -12599,6 +12711,7 @@ mod tests {
             wave_state_dir: None,
             wave_activation: None,
             fast_wave_activation: None,
+            trade_learner_activation: None,
             research_trade_ledger_file: None,
             strike_model_evidence_file: None,
             skill_matrix_file: None,
@@ -12677,6 +12790,7 @@ mod tests {
             wave_state_dir: None,
             wave_activation: None,
             fast_wave_activation: None,
+            trade_learner_activation: None,
             research_trade_ledger_file: None,
             strike_model_evidence_file: None,
             skill_matrix_file: None,

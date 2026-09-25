@@ -159,20 +159,57 @@ else
 fi
 
 trade_learners="${learning_root}/trade-multi-learner-shadow.json"
+trade_learner_marker="${learning_root}/trade-multi-learner-shadow.marker.json"
 if [[ ! -f "${trade_learners}" ]]; then
   pass 'trade multi-learner artifact is explicitly warming'
 elif jq -e --arg today "$(date +%F)" '
-  .schemaVersion == 1
-  and .learnerVersion == "TASTY6_TRADE_MULTI_LEARNER_V1"
+  .schemaVersion == 2
+  and .learnerVersion == "TASTY6_TRADE_MULTI_LEARNER_V2_WALK_FORWARD"
   and .authority == "SHADOW_ONLY_NO_EXECUTION_AUTHORITY"
   and .trainedThrough <= $today
   and (.learners | length) == 7
   and ([.learners[].authority] | all(. == "SHADOW_ONLY_NO_EXECUTION_AUTHORITY"))
-  and ([.learners[].segments[]?.status] | all(. == "INSUFFICIENT_EVIDENCE" or . == "RESEARCH_READY"))
+  and ([.learners[].segments[]?.status] | all(. == "INSUFFICIENT_EVIDENCE" or . == "EVIDENCE_SUFFICIENT_FOR_REVIEW"))
+  and .qualificationPolicy.policyVersion == "TASTY6_TRADE_LEARNER_WALK_FORWARD_V1"
+  and ([.recommendations[]?.authority] | all(. == "SHADOW_ONLY_NO_EXECUTION_AUTHORITY"))
 ' "${trade_learners}" >/dev/null 2>&1; then
-  pass 'seven trade learners are bounded and shadow-authorized'
+  if [[ -f "${trade_learner_marker}" ]] \
+    && jq -e \
+      --arg digest "$(sha256sum -- "${trade_learners}" | cut -d' ' -f1)" \
+      --arg version "$(jq -r '.learnerVersion' "${trade_learners}")" '
+        .schemaVersion == 1
+        and .markerVersion == "TASTY6_TRADE_LEARNER_ARTIFACT_MARKER_V1"
+        and .artifactSha256 == $digest
+        and .learnerVersion == $version
+        and .authority == "SHADOW_ONLY_NO_EXECUTION_AUTHORITY"
+      ' "${trade_learner_marker}" >/dev/null 2>&1; then
+    pass 'seven trade learners are bounded, hash-bound, and shadow-authorized'
+  else
+    fail 'trade multi-learner artifact has no matching integrity marker'
+  fi
 else
   fail 'trade multi-learner artifact violates chronology, schema, or authority'
+fi
+
+trade_learner_activation="${learning_root}/trade-learner-activation.json"
+if [[ ! -f "${trade_learner_activation}" ]]; then
+  pass 'trade learners remain shadow-only; no reviewed activation is installed'
+elif jq -e '
+  .schemaVersion == 1
+  and .activationVersion == "TASTY6_TRADE_LEARNER_ACTIVATION_V1"
+  and .authority == "SIM_ONLY_SAFETY_TIGHTENING"
+  and .executionScope == "SIM_SELECTION_BLOCK_ONLY"
+  and .effectiveTradingDate > .trainedThrough
+  and ([.rules[]?] | all(
+    .learner == "STRUCTURE"
+    and .action == "BLOCK_PROFILE"
+    and (.recommendationId | length) == 32
+    and (.segment | length) > 0
+  ))
+' "${trade_learner_activation}" >/dev/null 2>&1; then
+  pass 'reviewed trade-learner activation is bounded to SIM structure blocks'
+else
+  fail 'trade-learner activation exceeds its bounded authority'
 fi
 
 if [[ -n "${operating_pins}" && -n "${research_pins}" \

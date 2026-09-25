@@ -56,11 +56,19 @@ stop writers
 → verify raw and normalized journals
 → publish storage report
 → compile forecast/outcome/trade episodes and seven shadow learners
+→ generate stable negative-segment proposals
+→ run expanding-window, day-blocked walk-forward qualification
 → hash the multi-learner artifact into the verified bundle
 → write matching LEARNING_BUNDLE_VERIFIED marker
 → compact exact transient allowlist
 → enforce root/session/golden bounds
 ```
+
+Evidence sufficiency means “review may begin,” not “deploy.” Only a proposal marked
+`QUALIFIED_FOR_REVIEW` may enter `tasty6-learner-policy promote`; promotion requires a named human,
+an audit reason, and a later effective trading date. The V1 activation surface is deliberately
+limited to SIM-only structure blocks. Rollback publishes a superseding policy rather than erasing
+history.
 
 Compaction refuses unverified, symlinked, escaped, unsupported, or golden paths. Replay does not
 train the live forecaster; only deliberately promoted golden sessions retain full replay material.

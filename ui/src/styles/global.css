@@ -497,6 +497,15 @@ main { max-width: 1920px; margin: 0 auto; padding: 10px 14px 16px; }
 .cockpit th:first-child, .cockpit td:first-child { text-align: left; }
 .cockpit p { margin: 0; color: var(--muted); font-size: 9px; }
 .cockpit-instruments > .decision-trace-panel { grid-column: 1 / -1; }
+.cockpit-instruments > .learner-console { grid-column: 1 / -1; display: grid; gap: 9px; }
+.learner-console > p { max-width: 90ch; }
+.learner-recommendations { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 7px; }
+.learner-recommendations h4 { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: 8px; letter-spacing: .08em; text-transform: uppercase; }
+.learner-recommendations article { display: grid; gap: 3px; padding: 8px; border: 1px solid var(--line-soft); border-radius: 7px; background: color-mix(in srgb, var(--orange) 3%, var(--surface)); }
+.learner-recommendations article strong, .learner-recommendations article b { color: var(--text); font-size: 8px; }
+.learner-recommendations article span, .learner-recommendations article small { color: var(--muted); font-size: 7px; }
+.learner-recommendations article b { color: var(--orange); }
+.learner-active-policy { padding: 7px; border-left: 2px solid var(--green); color: var(--green) !important; background: color-mix(in srgb, var(--green) 4%, transparent); }
 .decision-trace-table-wrap { overflow-x: auto; }
 .decision-trace-table tbody tr { cursor: pointer; }
 .decision-trace-table tbody tr:hover, .decision-trace-table tbody tr.selected { background: color-mix(in srgb, var(--orange) 7%, transparent); }

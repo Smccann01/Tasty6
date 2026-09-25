@@ -331,7 +331,9 @@ mod tests {
 
     #[test]
     fn default_probe_is_cpu_authority() {
-        let info = probe_accelerator();
+        // Keep the authority contract deterministic even on hosts where the optional `gpu`
+        // feature and a Vulkan device are both available. GPU detection is covered separately.
+        let info = probe_accelerator_maybe_skipped(true);
         assert_eq!(info.backend, ComputeBackend::Cpu);
         assert_eq!(info.role, AcceleratorRole::Authority);
         assert_eq!(info.status, AcceleratorStatus::CpuOnly);

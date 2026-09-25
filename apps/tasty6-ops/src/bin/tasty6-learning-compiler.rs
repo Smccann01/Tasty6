@@ -31,7 +31,8 @@ use tasty6_tastycast::{
     JointPriceIvModelArtifact, ReturnQuantiles,
 };
 use tasty6_wave::{
-    TRADE_MULTI_LEARNER_AUTHORITY, TRADE_MULTI_LEARNER_VERSION, TradeLearningEpisode,
+    TRADE_LEARNER_ARTIFACT_MARKER_VERSION, TRADE_MULTI_LEARNER_AUTHORITY,
+    TRADE_MULTI_LEARNER_VERSION, TradeLearnerArtifactMarker, TradeLearningEpisode,
     compile_trade_learners,
 };
 
@@ -1560,6 +1561,20 @@ fn publish_trade_multi_learner_artifact(
     )?;
     let path = learning_root.join("trade-multi-learner-shadow.json");
     atomic_json(&path, &artifact)?;
+    let marker = TradeLearnerArtifactMarker {
+        schema_version: 1,
+        marker_version: TRADE_LEARNER_ARTIFACT_MARKER_VERSION.to_owned(),
+        artifact_sha256: sha256_file(&path)?,
+        learner_version: artifact.learner_version.clone(),
+        authority: artifact.authority.clone(),
+        generated_at: artifact.generated_at,
+        trained_through: artifact.trained_through,
+        episode_count: artifact.episode_count,
+    };
+    atomic_json(
+        &learning_root.join("trade-multi-learner-shadow.marker.json"),
+        &marker,
+    )?;
     Ok((u64::try_from(episodes.len())?, path))
 }
 
@@ -4803,7 +4818,7 @@ mod tests {
 
     #[test]
     fn trade_episode_probability_ingestion_clamps_binary_boundaries_only() {
-        let payload = json!({"high": 1.0000000000000002, "low": -0.0, "invalid": 55.0});
+        let payload = json!({"high": 1.000_000_000_000_000_2, "low": -0.0, "invalid": 55.0});
         assert_eq!(payload_probability(&payload, &[&["high"]]), Some(1.0));
         assert_eq!(payload_probability(&payload, &[&["low"]]), Some(0.0));
         assert_eq!(payload_probability(&payload, &[&["invalid"]]), Some(55.0));

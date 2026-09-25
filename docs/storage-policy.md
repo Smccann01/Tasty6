@@ -61,9 +61,22 @@ rejected-trade counterfactuals; it never treats an executed trade as proof of a 
 
 The compiler atomically publishes `data/learning/trade-multi-learner-shadow.json`. Every learner
 reports evidence coverage and conservative, prior-shrunk after-cost segment results. Missing
-historical fields remain gaps. The artifact is permanently
-`SHADOW_ONLY_NO_EXECUTION_AUTHORITY`; it cannot rewrite an operating threshold or policy without a
-separate frozen, chronological promotion campaign.
+historical fields remain gaps. Evidence sufficiency is named
+`EVIDENCE_SUFFICIENT_FOR_REVIEW`, not “ready,” because it grants no authority. Negative segments
+produce stable recommendations and an expanding-window, day-blocked walk-forward comparison. The
+artifact is permanently `SHADOW_ONLY_NO_EXECUTION_AUTHORITY`; it cannot rewrite an operating
+threshold or policy.
+
+`tasty6-learner-policy promote` requires a recommendation with positive, non-concentrated
+out-of-sample improvement and an explicit reviewer/reason. Its separately identity-bound
+`trade-learner-activation.json` becomes effective on a later weekday and can only add a
+SIM-selection structure block. It cannot lower admission floors, extend freshness, increase risk,
+change exits, or authorize a broker write. `rollback` creates a superseding activation and both
+operations append to `trade-learner-policy-audit.jsonl`. The scheduled runner reads the activation
+only at session start; the cockpit reads learner evidence through a bounded read-only endpoint.
+That endpoint and morning preflight require `trade-multi-learner-shadow.marker.json` to match the
+artifact SHA-256, learner version, authority, cutoff, and episode count. Rebuilding the derived
+learner report therefore does not silently invalidate or rewrite an older verified session bundle.
 The compiler's `--rebuild-trade-learners-only` maintenance mode regenerates this derived artifact
 from the bounded database after taxonomy/compiler upgrades; it does not need or reopen deleted raw
 market journals.

@@ -1,8 +1,53 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { ControlPlaneForecastTradeView, ControlPlaneSimExecutionView, ControlPlaneView, DecisionTraceFactView, DecisionTraceStage, DecisionTraceView, PositionView } from '../domain/view'
 
 const percent = (value: number) => `${(value * 100).toFixed(0)}%`
 const money = (value: number) => `$${value.toLocaleString(undefined, { maximumFractionDigits: 0 })}`
+
+interface LearnerReportView {
+  learner: string
+  eligibleEpisodes: number
+  missingEvidenceEpisodes: number
+  coverage: number
+  segments: Array<{ status: string }>
+}
+
+interface LearnerRecommendationView {
+  recommendationId: string
+  learner: string
+  segment: string
+  action: string
+  activationEligible: boolean
+  evidenceSamples: number
+  evidenceDays: number
+  qualification: {
+    disposition: string
+    outOfSampleSamples: number
+    outOfSampleDays: number
+    meanImprovementMicros: number | null
+    reasonCodes: string[]
+  }
+}
+
+interface LearnerEvidenceView {
+  authority: string
+  artifactSha256: string
+  artifact: {
+    trainedThrough: string
+    generatedAt: string
+    episodeCount: number
+    authority: string
+    learners: LearnerReportView[]
+    recommendations: LearnerRecommendationView[]
+  }
+  activation: null | {
+    activationId: string
+    effectiveTradingDate: string
+    authority: string
+    reviewer: string
+    rules: Array<{ learner: string; segment: string; action: string }>
+  }
+}
 
 export function Cockpit({
   control,
@@ -133,6 +178,7 @@ function CockpitInstruments({
           <Row label="Qualification" value={control.policy.qualificationVersion} />
         </dl>
       </section>
+      <LearnerConsole />
       <section>
         <h3>SIM risk policy</h3>
         <dl>
@@ -392,6 +438,112 @@ function CockpitInstruments({
         )}
       </section>
     </div>
+  )
+}
+
+function LearnerConsole() {
+  const [requested, setRequested] = useState(false)
+  const [evidence, setEvidence] = useState<LearnerEvidenceView | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!requested) return undefined
+    const controller = new AbortController()
+    void fetch('/projection-api/learners', { signal: controller.signal, cache: 'no-store' })
+      .then(async (response) => {
+        if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`)
+        return response.json() as Promise<LearnerEvidenceView>
+      })
+      .then((value) => {
+        if (!value.artifact || !Array.isArray(value.artifact.learners) || !Array.isArray(value.artifact.recommendations)) {
+          throw new Error('Learner evidence contract is invalid')
+        }
+        setEvidence(value)
+      })
+      .catch((reason: unknown) => {
+        if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : 'Learner evidence unavailable')
+      })
+    return () => controller.abort()
+  }, [requested])
+
+  if (!requested) {
+    return (
+      <section className="learner-console">
+        <h3>Trade learners · governed shadow</h3>
+        <p>Inspect completed-trade evidence, walk-forward qualifications, and any human-reviewed SIM-only policy.</p>
+        <button type="button" onClick={() => setRequested(true)}>Load learner evidence</button>
+      </section>
+    )
+  }
+
+  if (error) {
+    return (
+      <section className="learner-console unavailable">
+        <h3>Trade learners · shadow</h3>
+        <p>{error}</p>
+      </section>
+    )
+  }
+  if (!evidence) {
+    return (
+      <section className="learner-console">
+        <h3>Trade learners · shadow</h3>
+        <p>Loading bounded learner evidence…</p>
+      </section>
+    )
+  }
+  const readySegments = evidence.artifact.learners.reduce(
+    (total, learner) => total + learner.segments.filter((segment) => segment.status === 'EVIDENCE_SUFFICIENT_FOR_REVIEW').length,
+    0,
+  )
+  const qualified = evidence.artifact.recommendations.filter(
+    (item) => item.qualification.disposition === 'QUALIFIED_FOR_REVIEW',
+  ).length
+  return (
+    <section className="learner-console">
+      <h3>Trade learners · governed shadow</h3>
+      <p>Completed trades and rejected counterfactuals generate proposals. Only chronological walk-forward winners can reach human review; nothing self-promotes.</p>
+      <dl>
+        <Row label="Trained through" value={evidence.artifact.trainedThrough} />
+        <Row label="Episodes" value={evidence.artifact.episodeCount.toLocaleString()} />
+        <Row label="Evidence / qualified" value={`${readySegments} segments / ${qualified} proposals`} />
+        <Row label="Active policy" value={evidence.activation ? `${evidence.activation.rules.length} SIM block rule(s)` : 'NONE · SHADOW ONLY'} />
+        <Row label="Artifact" value={evidence.artifactSha256.slice(0, 12)} />
+      </dl>
+      <table>
+        <thead><tr><th>Learner</th><th>Coverage</th><th>Eligible</th><th>Missing</th></tr></thead>
+        <tbody>
+          {evidence.artifact.learners.map((learner) => (
+            <tr key={learner.learner}>
+              <td>{learner.learner.replaceAll('_', ' ')}</td>
+              <td>{percent(learner.coverage)}</td>
+              <td>{learner.eligibleEpisodes}</td>
+              <td>{learner.missingEvidenceEpisodes}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {evidence.artifact.recommendations.length === 0 ? (
+        <p>No negative segment has enough evidence to propose a change.</p>
+      ) : (
+        <div className="learner-recommendations">
+          <h4>Review queue</h4>
+          {evidence.artifact.recommendations.map((item) => (
+            <article key={item.recommendationId}>
+              <strong>{item.learner.replaceAll('_', ' ')} · {item.action.replaceAll('_', ' ')}</strong>
+              <span>{item.segment.replaceAll('_', ' ')}</span>
+              <small>{item.evidenceSamples} samples / {item.evidenceDays} days · {item.qualification.outOfSampleSamples} OOS / {item.qualification.outOfSampleDays} days</small>
+              <b>{item.qualification.disposition.replaceAll('_', ' ')}</b>
+            </article>
+          ))}
+        </div>
+      )}
+      {evidence.activation && (
+        <p className="learner-active-policy">
+          Active {evidence.activation.authority.replaceAll('_', ' ')} policy · effective {evidence.activation.effectiveTradingDate} · reviewed by {evidence.activation.reviewer}
+        </p>
+      )}
+    </section>
   )
 }
 

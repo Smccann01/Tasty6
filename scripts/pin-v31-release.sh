@@ -11,6 +11,7 @@ readonly BINARIES=(
   tasty6-session-engine
   tasty6-trade-qualification-sidecar
   tasty6-learning-compiler
+  tasty6-learner-policy
   tasty6-compatibility-qualify
   tasty6-projection-server
 )

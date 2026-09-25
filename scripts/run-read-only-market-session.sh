@@ -232,6 +232,14 @@ if [[ -f "${LEARNING_ROOT}/fast-wave-activation.json" ]]; then
   )
 fi
 
+TRADE_LEARNER_ARGS=()
+if [[ -f "${LEARNING_ROOT}/trade-learner-activation.json" ]]; then
+  TRADE_LEARNER_ARGS=(
+    --trade-learner-activation
+    "${LEARNING_ROOT}/trade-learner-activation.json"
+  )
+fi
+
 "${BIN_DIR}/tasty6-session-engine" \
   "${NORMALIZED_JOURNAL}" \
   --state-dir "${ENGINE_STATE}" \
@@ -246,6 +254,7 @@ fi
   "${STRIKE_EVIDENCE_ARGS[@]}" \
   "${V4_RESEARCH_ARGS[@]}" \
   "${FAST_WAVE_ARGS[@]}" \
+  "${TRADE_LEARNER_ARGS[@]}" \
   --duration-seconds "$((DURATION_SECONDS + 120))" \
   >"${SESSION_ROOT}/session-engine.log" 2>&1 &
 ENGINE_PID="$!"

@@ -48,8 +48,12 @@ The trace is a read model only and cannot authorize or modify a trade.
 At session close, Tasty 6 compiles every completed SIM trade into a bounded trade episode and runs
 seven deterministic shadow learners: ignition, entry timing, structure, execution, management,
 gate value, and data reliability. Each learner publishes coverage, missing evidence, conservative
-after-cost segment estimates, and evidence-day counts. These reports cannot change live policy;
-they become promotion candidates only after a separate chronological qualification campaign.
+after-cost segment estimates, evidence-day counts, and stable review proposals. Proposals are
+tested with an expanding-window, day-blocked walk-forward challenger; completed trades alone never
+self-promote. A separate `tasty6-learner-policy` review command can activate only qualified
+structure blocks, effective on a later trading date, in SIM. It cannot loosen a gate, alter risk,
+authorize broker writes, or use same-day evidence. Every promotion and rollback is append-audited.
+The cockpit's learner console shows coverage, missing fields, review status, and active rules.
 
 The continuous session engine follows one growing normalized journal and joins each decision to its
 exact market snapshot, forecast, scenario set, option quotes, policy versions, and resulting SIM

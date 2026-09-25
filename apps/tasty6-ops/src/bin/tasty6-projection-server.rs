@@ -25,6 +25,11 @@ use std::{
 };
 use tasty6_ops::projection_transport::{ProjectionSnapshot, read_snapshot_frame};
 use tasty6_platform::{PerformanceMode, PerformanceMonitor, PerformanceSessionReport};
+use tasty6_wave::{
+    TRADE_LEARNER_ARTIFACT_MARKER_VERSION, TRADE_MULTI_LEARNER_AUTHORITY,
+    TRADE_MULTI_LEARNER_SCHEMA_VERSION, TradeLearnerActivation, TradeLearnerArtifactMarker,
+    TradeMultiLearnerArtifact, validate_trade_learner_activation,
+};
 use tokio::net::{TcpListener, UnixListener};
 
 #[derive(Debug, Parser)]
@@ -45,6 +50,9 @@ struct Arguments {
     /// Optional SIM-only command inbox shared with `tasty6-session-engine`.
     #[arg(long)]
     operator_inbox: Option<PathBuf>,
+    /// Optional bounded learner-artifact directory exposed read-only to the cockpit.
+    #[arg(long)]
+    learning_root: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -53,6 +61,7 @@ struct AppState {
     interval: Duration,
     performance: Arc<Mutex<PerformanceMonitor>>,
     operator_inbox: Option<Arc<PathBuf>>,
+    learning_root: Option<Arc<PathBuf>>,
     snapshot_cache: Arc<RwLock<Option<Arc<ProjectionSnapshot>>>>,
     snapshot_socket_enabled: bool,
 }
@@ -144,6 +153,13 @@ async fn main() -> Result<()> {
     let snapshot_cache = Arc::new(RwLock::new(None));
     let performance_monitor = Arc::new(Mutex::new(PerformanceMonitor::default()));
     let snapshot_socket_enabled = arguments.snapshot_socket.is_some();
+    let learning_root = arguments
+        .learning_root
+        .as_deref()
+        .map(Path::canonicalize)
+        .transpose()
+        .context("learning root is unavailable")?
+        .map(Arc::new);
     if let Some(path) = arguments.snapshot_socket.as_deref() {
         let listener = bind_snapshot_listener(path).await?;
         tokio::spawn(run_snapshot_listener(
@@ -157,6 +173,7 @@ async fn main() -> Result<()> {
         interval: Duration::from_millis(arguments.interval_ms),
         performance: performance_monitor,
         operator_inbox,
+        learning_root,
         snapshot_cache,
         snapshot_socket_enabled,
     };
@@ -165,6 +182,7 @@ async fn main() -> Result<()> {
         .route("/projection-api/view", get(view))
         .route("/projection-api/stream", get(projection_stream))
         .route("/projection-api/performance", get(performance))
+        .route("/projection-api/learners", get(learners))
         .route("/operator-api/commands", post(operator_command))
         .with_state(state.clone());
     let listener = TcpListener::bind(&arguments.bind)
@@ -423,6 +441,115 @@ async fn performance(State(state): State<AppState>) -> Json<PerformanceSessionRe
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     Json(monitor.report(None, "projection-server", PerformanceMode::Normal))
+}
+
+async fn learners(State(state): State<AppState>) -> Response {
+    let Some(root) = state.learning_root.as_deref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "learner evidence is disabled",
+        )
+            .into_response();
+    };
+    let artifact_path = root.join("trade-multi-learner-shadow.json");
+    let Ok(metadata) = tokio::fs::metadata(&artifact_path).await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "learner evidence is unavailable",
+        )
+            .into_response();
+    };
+    if !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "learner evidence is invalid",
+        )
+            .into_response();
+    }
+    let Ok(bytes) = tokio::fs::read(&artifact_path).await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "learner evidence is unavailable",
+        )
+            .into_response();
+    };
+    let artifact_sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let marker_path = root.join("trade-multi-learner-shadow.marker.json");
+    let marker = tokio::fs::read(&marker_path)
+        .await
+        .ok()
+        .filter(|value| value.len() <= 64 * 1024)
+        .and_then(|value| serde_json::from_slice::<TradeLearnerArtifactMarker>(&value).ok());
+    let Some(marker) = marker else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "learner marker is invalid",
+        )
+            .into_response();
+    };
+    let Ok(artifact) = serde_json::from_slice::<TradeMultiLearnerArtifact>(&bytes) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "learner evidence is invalid",
+        )
+            .into_response();
+    };
+    if artifact.schema_version != TRADE_MULTI_LEARNER_SCHEMA_VERSION
+        || artifact.authority != TRADE_MULTI_LEARNER_AUTHORITY
+        || marker.schema_version != 1
+        || marker.marker_version != TRADE_LEARNER_ARTIFACT_MARKER_VERSION
+        || marker.artifact_sha256 != artifact_sha256
+        || marker.learner_version != artifact.learner_version
+        || marker.authority != artifact.authority
+        || marker.generated_at != artifact.generated_at
+        || marker.trained_through != artifact.trained_through
+        || marker.episode_count != artifact.episode_count
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "learner authority failed closed",
+        )
+            .into_response();
+    }
+    let activation_path = root.join("trade-learner-activation.json");
+    let Ok(activation) = load_projected_learner_activation(&activation_path).await else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "learner activation failed closed",
+        )
+            .into_response();
+    };
+    (
+        StatusCode::OK,
+        [
+            ("content-type", "application/json"),
+            ("cache-control", "no-store"),
+        ],
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 1,
+            "authority": "READ_ONLY_LEARNER_EVIDENCE",
+            "artifactSha256": artifact_sha256,
+            "artifact": artifact,
+            "activation": activation,
+        }))
+        .expect("learner view must serialize"),
+    )
+        .into_response()
+}
+
+async fn load_projected_learner_activation(
+    path: &Path,
+) -> Result<Option<TradeLearnerActivation>, ()> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let bytes = tokio::fs::read(path).await.map_err(|_| ())?;
+    if bytes.len() > 1024 * 1024 {
+        return Err(());
+    }
+    let activation = serde_json::from_slice::<TradeLearnerActivation>(&bytes).map_err(|_| ())?;
+    validate_trade_learner_activation(&activation).map_err(|_| ())?;
+    Ok(Some(activation))
 }
 
 async fn view(State(state): State<AppState>, Query(query): Query<ProjectionQuery>) -> Response {
