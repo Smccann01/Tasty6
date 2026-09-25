@@ -54,7 +54,16 @@ UTC cutoff and contain no TastyCast forecast journal. Its applied plan is retain
 Zstandard-compressed causal payloads in `data/learning/learning.sqlite`. It keeps direction,
 terminal-return and distribution scores, coverage, MFE, MAE, realized path volatility, regime,
 quality, agreement, and lineage. Completed SIM trades are stored separately with structure,
-candidate/prediction lineage, realized P&L, and return on defined risk.
+candidate/prediction lineage, realized P&L, and return on defined risk. New trade episodes also
+retain the compact decision facts needed by seven specialized learners: ignition, entry timing,
+structure, execution, management, gate value, and reliability. The gate learner uses matured
+rejected-trade counterfactuals; it never treats an executed trade as proof of a rejected outcome.
+
+The compiler atomically publishes `data/learning/trade-multi-learner-shadow.json`. Every learner
+reports evidence coverage and conservative, prior-shrunk after-cost segment results. Missing
+historical fields remain gaps. The artifact is permanently
+`SHADOW_ONLY_NO_EXECUTION_AUTHORITY`; it cannot rewrite an operating threshold or policy without a
+separate frozen, chronological promotion campaign.
 
 The compiler uses deterministic bounded sampling for the research population and a separate recent
 window for calibration. It atomically rebuilds

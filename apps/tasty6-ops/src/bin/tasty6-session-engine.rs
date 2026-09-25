@@ -90,7 +90,7 @@ const MAX_PROCESSING_SLICE: Duration = Duration::from_millis(100);
 const WARM_CHECKPOINT_MAGIC: &[u8; 8] = b"T6WARM01";
 const WARM_CHECKPOINT_SCHEMA_VERSION: u16 = 1;
 const MAX_WARM_CHECKPOINT_BYTES: usize = 256 * 1024 * 1024;
-const RESEARCH_TRADE_ARCHIVE_SCHEMA_VERSION: u16 = 1;
+const RESEARCH_TRADE_ARCHIVE_SCHEMA_VERSION: u16 = 2;
 const RESEARCH_TRADE_ARCHIVE_LIMIT: usize = 50_000;
 const MAX_RESEARCH_TRADE_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_STRIKE_EVIDENCE_REPORT_BYTES: u64 = 8 * 1024 * 1024;
@@ -1406,6 +1406,17 @@ struct RuntimeOrderEvidence {
     teacher_seek_bonus: f64,
     #[serde(default)]
     wave_id: Option<WaveId>,
+    #[serde(default)]
+    trade_learning_context: Option<RuntimeTradeLearningContext>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct RuntimeTradeLearningContext {
+    trigger_score: f64,
+    trigger_persistence_ms: i64,
+    wave_age_ms: i64,
+    remaining_move_bps: f64,
+    decision_latency_ms: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1467,6 +1478,38 @@ struct ResearchTradeProjection {
     candidate_id: String,
     policy_version: String,
     legs: Vec<ResearchTradeLeg>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wave_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger_persistence_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wave_age_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remaining_move_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision_latency_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_pnl_micros: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_return_on_risk: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    liquidity_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fill_uncertainty_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    option_mfe_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    option_mae_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    maximum_available_option_pnl_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    capture_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_mark_age_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_lag_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1658,6 +1701,8 @@ struct LiveSimulationRuntime {
     #[serde(default, skip_serializing)]
     forced_wave_id: Option<WaveId>,
     #[serde(default, skip_serializing)]
+    forced_trade_learning_context: Option<RuntimeTradeLearningContext>,
+    #[serde(default, skip_serializing)]
     last_rejection: Option<String>,
     #[serde(default)]
     selection_rejections: BTreeMap<String, u64>,
@@ -1697,6 +1742,7 @@ impl LiveSimulationRuntime {
             proposal_book: BTreeMap::new(),
             forced_candidate_id: None,
             forced_wave_id: None,
+            forced_trade_learning_context: None,
             last_rejection: None,
             selection_rejections: BTreeMap::new(),
             closed_pnls: Vec::new(),
@@ -2092,6 +2138,7 @@ impl LiveSimulationRuntime {
                 horizon_seconds,
                 teacher_seek_bonus: seek_bonus,
                 wave_id: self.forced_wave_id,
+                trade_learning_context: self.forced_trade_learning_context.clone(),
             },
         );
         self.pending_symbols.insert(symbol.to_owned());
@@ -3169,6 +3216,7 @@ impl LiveSimulationRuntime {
             .collect()
     }
 
+    #[allow(clippy::cast_precision_loss, clippy::similar_names)]
     fn research_trades(&self) -> Result<Vec<ResearchTradeProjection>> {
         let mut trades = self
             .positions
@@ -3201,6 +3249,19 @@ impl LiveSimulationRuntime {
                         .num_seconds()
                         .max(0)
                 });
+                let option_pnls = state
+                    .history
+                    .iter()
+                    .filter_map(|mark| mark.unrealized_pnl)
+                    .filter_map(optional_dollars_to_micros)
+                    .collect::<Vec<_>>();
+                let option_mfe_micros = option_pnls.iter().copied().max();
+                let option_mae_micros = option_pnls.iter().copied().min();
+                let maximum_available_option_pnl_micros =
+                    option_mfe_micros.filter(|value| *value > 0);
+                let capture_ratio = pnl
+                    .zip(maximum_available_option_pnl_micros)
+                    .map(|(realized, maximum)| realized as f64 / maximum as f64);
                 let result = if !closed {
                     "OPEN"
                 } else if pnl.is_some_and(|value| value > 0) {
@@ -3261,6 +3322,42 @@ impl LiveSimulationRuntime {
                             quantity: leg.quantity,
                         })
                         .collect(),
+                    wave_id: state
+                        .wave_id
+                        .or_else(|| order.and_then(|value| value.wave_id))
+                        .map(|value| value.to_string()),
+                    trigger_score: order
+                        .and_then(|value| value.trade_learning_context.as_ref())
+                        .map(|context| context.trigger_score),
+                    trigger_persistence_ms: order
+                        .and_then(|value| value.trade_learning_context.as_ref())
+                        .map(|context| context.trigger_persistence_ms),
+                    wave_age_ms: order
+                        .and_then(|value| value.trade_learning_context.as_ref())
+                        .map(|context| context.wave_age_ms),
+                    remaining_move_bps: order
+                        .and_then(|value| value.trade_learning_context.as_ref())
+                        .map(|context| context.remaining_move_bps),
+                    decision_latency_ms: order
+                        .and_then(|value| value.trade_learning_context.as_ref())
+                        .map(|context| context.decision_latency_ms),
+                    expected_pnl_micros: order.map(|value| value.evaluation.expected_pnl_micros),
+                    expected_return_on_risk: order
+                        .map(|value| value.evaluation.expected_return_on_risk),
+                    liquidity_score: order.map(|value| value.candidate.liquidity_score),
+                    fill_uncertainty_micros: order
+                        .map(|value| value.candidate.fill_uncertainty_micros),
+                    option_mfe_micros,
+                    option_mae_micros,
+                    maximum_available_option_pnl_micros,
+                    capture_ratio,
+                    exit_mark_age_ms: latest
+                        .and_then(|update| i64::try_from(update.decision.mark_age_ms).ok()),
+                    source_lag_ms: latest.map(|update| {
+                        (update.decision.decided_at - update.mark.source_timestamp)
+                            .num_milliseconds()
+                            .max(0)
+                    }),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -3421,6 +3518,13 @@ impl LiveSimulationRuntime {
             }]
         }))
     }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn optional_dollars_to_micros(value: f64) -> Option<i64> {
+    let scaled = value * 1_000_000.0;
+    (scaled.is_finite() && scaled >= i64::MIN as f64 && scaled <= i64::MAX as f64)
+        .then(|| scaled.round() as i64)
 }
 
 /// Bounded, read-only option state for the operating projection. It retains just enough causal
@@ -4999,6 +5103,15 @@ impl SessionEngine {
                 self.simulation.forced_candidate_id =
                     Some(entry.evaluation.candidate.candidate_id.to_string());
                 self.simulation.forced_wave_id = Some(wave_id);
+                self.simulation.forced_trade_learning_context = Some(RuntimeTradeLearningContext {
+                    trigger_score: trigger.score,
+                    trigger_persistence_ms: trigger.persistence_ms.max(0),
+                    wave_age_ms: (event.decision_timestamp - wave_started_at)
+                        .num_milliseconds()
+                        .max(0),
+                    remaining_move_bps: remaining.conservative_move_bps,
+                    decision_latency_ms: decision.decision_latency_ms.max(0),
+                });
                 let submission = self.simulation.consider_with_wave(
                     &symbol,
                     entry.probability_up,
@@ -5012,6 +5125,7 @@ impl SessionEngine {
                 );
                 self.simulation.forced_candidate_id = None;
                 self.simulation.forced_wave_id = None;
+                self.simulation.forced_trade_learning_context = None;
                 submission?;
                 submitted = self.simulation.selected_orders > selected_before;
                 if submitted {
@@ -13301,6 +13415,22 @@ mod tests {
                     quantity: 1,
                 },
             ],
+            wave_id: Some(format!("wave-{id}")),
+            trigger_score: Some(1.5),
+            trigger_persistence_ms: Some(1_000),
+            wave_age_ms: Some(10_000),
+            remaining_move_bps: Some(25.0),
+            decision_latency_ms: Some(3),
+            expected_pnl_micros: Some(12_000_000.0),
+            expected_return_on_risk: Some(0.06),
+            liquidity_score: Some(0.9),
+            fill_uncertainty_micros: Some(1_000_000),
+            option_mfe_micros: pnl_micros.map(|pnl| pnl.max(10_000_000)),
+            option_mae_micros: pnl_micros.map(|pnl| pnl.min(-5_000_000)),
+            maximum_available_option_pnl_micros: Some(20_000_000),
+            capture_ratio: pnl_micros.map(|pnl| pnl as f64 / 20_000_000.0),
+            exit_mark_age_ms: Some(500),
+            source_lag_ms: Some(100),
         }
     }
 

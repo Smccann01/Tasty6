@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use tasty6_tastycast::intelligence::{
     BARRIER_ROUTER_AUTHORITY, BarrierRouterSlice, BoostedBinaryModel, BoostedRegressionModel,
@@ -29,6 +29,10 @@ use tasty6_tastycast::{
     BarrierHazardBin, BarrierHazardInterval, BarrierHazardModelArtifact, BarrierRouterArtifact,
     BarrierSide, CompetingRiskModelArtifact, FeatureConditionedHazardArtifact,
     JointPriceIvModelArtifact, ReturnQuantiles,
+};
+use tasty6_wave::{
+    TRADE_MULTI_LEARNER_AUTHORITY, TRADE_MULTI_LEARNER_VERSION, TradeLearningEpisode,
+    compile_trade_learners,
 };
 
 const LEARNING_SCHEMA_VERSION: u16 = 10;
@@ -60,6 +64,8 @@ const AFTER_COST_EDGE_AUTHORITY: &str = "SHADOW_ONLY_NO_EXECUTION_AUTHORITY";
 const AFTER_COST_EDGE_MINIMUM_SAMPLES: u64 = 100;
 const AFTER_COST_EDGE_MINIMUM_DAYS: u64 = 5;
 const AFTER_COST_EDGE_PRIOR_STRENGTH: f64 = 20.0;
+const TRADE_LEARNER_MINIMUM_SAMPLES: u64 = 30;
+const TRADE_LEARNER_MINIMUM_DAYS: u64 = 5;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -137,6 +143,10 @@ struct LearningBundleMarker {
     outcome_journal_sha256: String,
     storage_report_sha256: String,
     learning_database_sha256: String,
+    trade_learning_episodes: u64,
+    trade_multi_learner_sha256: String,
+    trade_multi_learner_version: &'static str,
+    trade_multi_learner_authority: &'static str,
     compiler_version: &'static str,
 }
 
@@ -284,6 +294,19 @@ fn main() -> Result<()> {
     rebuild_barrier_router(&connection, &arguments.learning_root, &database)?;
     rebuild_joint_price_iv_model(&connection, &arguments.learning_root, &database)?;
     publish_after_cost_edge_artifact(&connection, &arguments.learning_root)?;
+    let trained_through = NaiveDate::parse_from_str(&arguments.trading_date, "%Y-%m-%d")?;
+    let mut trade_learning_episodes = load_trade_learning_episodes(&connection)?;
+    trade_learning_episodes.extend(load_gate_learning_episodes(&connection)?);
+    let trade_multi_learner = compile_trade_learners(
+        &trade_learning_episodes,
+        trained_through,
+        TRADE_LEARNER_MINIMUM_SAMPLES,
+        TRADE_LEARNER_MINIMUM_DAYS,
+    )?;
+    let trade_multi_learner_path = arguments
+        .learning_root
+        .join("trade-multi-learner-shadow.json");
+    atomic_json(&trade_multi_learner_path, &trade_multi_learner)?;
     let strike_evidence = strike_model_evidence_report(&connection, &strike_campaign)?;
     atomic_json(
         &arguments.learning_root.join("strike-model-evidence.json"),
@@ -348,6 +371,10 @@ fn main() -> Result<()> {
         outcome_journal_sha256: sha256_file(&outcome_journal)?,
         storage_report_sha256: sha256_file(&storage_report)?,
         learning_database_sha256: sha256_file(&database)?,
+        trade_learning_episodes: u64::try_from(trade_learning_episodes.len())?,
+        trade_multi_learner_sha256: sha256_file(&trade_multi_learner_path)?,
+        trade_multi_learner_version: TRADE_MULTI_LEARNER_VERSION,
+        trade_multi_learner_authority: TRADE_MULTI_LEARNER_AUTHORITY,
         compiler_version: env!("CARGO_PKG_VERSION"),
     };
     atomic_json(&session_root.join("learning-bundle-verified.json"), &marker)?;
@@ -1390,6 +1417,274 @@ fn import_trades(connection: &Connection, path: &Path) -> Result<BTreeSet<String
     Ok(imported)
 }
 
+#[allow(clippy::too_many_lines)]
+fn load_trade_learning_episodes(connection: &Connection) -> Result<Vec<TradeLearningEpisode>> {
+    let mut statement = connection.prepare(
+        "SELECT trade_id,trading_date,symbol,structure,result,pnl_micros,
+                return_on_defined_risk,trade_payload_zstd
+           FROM trade_examples
+          ORDER BY trading_date,trade_id",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, Option<f64>>(6)?,
+                row.get::<_, Vec<u8>>(7)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(
+            |(
+                trade_id,
+                trading_date,
+                symbol,
+                structure,
+                result,
+                pnl_micros,
+                return_on_risk,
+                blob,
+            )| {
+                let decoded = zstd::stream::decode_all(Cursor::new(blob))?;
+                let payload: Value = serde_json::from_slice(&decoded)
+                    .with_context(|| format!("trade {trade_id} has invalid compressed payload"))?;
+                let opened_at =
+                    payload_timestamp(&payload, &[&["opened_at"], &["position", "opened_at"]])
+                        .with_context(|| format!("trade {trade_id} has no opened_at"))?;
+                let closed_at =
+                    payload_timestamp(&payload, &[&["closed_at"], &["decision", "decided_at"]])
+                        .with_context(|| format!("trade {trade_id} has no closed_at"))?;
+                let maximum_loss_micros = payload_i64(
+                    &payload,
+                    &[
+                        &["maximum_loss_micros"],
+                        &["position", "maximum_loss_micros"],
+                    ],
+                );
+                let exit_mark_age_ms = payload_i64(
+                    &payload,
+                    &[&["exit_mark_age_ms"], &["decision", "mark_age_ms"]],
+                );
+                let source_lag_ms = payload_i64(&payload, &[&["source_lag_ms"]]).or_else(|| {
+                    let source = payload_timestamp(&payload, &[&["mark", "source_timestamp"]])?;
+                    Some((closed_at - source).num_milliseconds().max(0))
+                });
+                let duration_seconds = payload_i64(&payload, &[&["duration_seconds"]])
+                    .or_else(|| Some((closed_at - opened_at).num_seconds().max(0)));
+                let date = NaiveDate::parse_from_str(&trading_date, "%Y-%m-%d")
+                    .with_context(|| format!("trade {trade_id} has invalid trading date"))?;
+                Ok(TradeLearningEpisode {
+                    episode_id: trade_id.clone(),
+                    trade_id,
+                    episode_class: "EXECUTED_TRADE".to_owned(),
+                    trading_date: date,
+                    symbol,
+                    structure,
+                    opened_at,
+                    closed_at,
+                    result,
+                    pnl_micros,
+                    maximum_loss_micros,
+                    return_on_defined_risk: return_on_risk,
+                    duration_seconds,
+                    entry_probability_profit: payload_probability(
+                        &payload,
+                        &[&["entry_probability_profit"]],
+                    ),
+                    exit_probability_profit: payload_probability(
+                        &payload,
+                        &[&["exit_probability_profit"]],
+                    ),
+                    exit_trigger: payload_string(
+                        &payload,
+                        &[&["exit_trigger"], &["decision", "trigger"]],
+                    ),
+                    fees_micros: payload_i64(&payload, &[&["fees_micros"]]),
+                    wave_id: payload_string(&payload, &[&["wave_id"], &["position", "wave_id"]]),
+                    trigger_score: payload_f64(&payload, &[&["trigger_score"]]),
+                    trigger_persistence_ms: payload_i64(&payload, &[&["trigger_persistence_ms"]]),
+                    wave_age_ms: payload_i64(&payload, &[&["wave_age_ms"]]),
+                    remaining_move_bps: payload_f64(&payload, &[&["remaining_move_bps"]]),
+                    expected_pnl_micros: payload_f64(&payload, &[&["expected_pnl_micros"]]),
+                    expected_return_on_risk: payload_f64(&payload, &[&["expected_return_on_risk"]]),
+                    liquidity_score: payload_f64(&payload, &[&["liquidity_score"]]),
+                    fill_uncertainty_micros: payload_i64(&payload, &[&["fill_uncertainty_micros"]]),
+                    decision_latency_ms: payload_i64(&payload, &[&["decision_latency_ms"]]),
+                    option_mfe_micros: payload_i64(&payload, &[&["option_mfe_micros"]]),
+                    option_mae_micros: payload_i64(&payload, &[&["option_mae_micros"]]),
+                    maximum_available_option_pnl_micros: payload_i64(
+                        &payload,
+                        &[&["maximum_available_option_pnl_micros"]],
+                    ),
+                    capture_ratio: payload_f64(&payload, &[&["capture_ratio"]]),
+                    exit_mark_age_ms,
+                    source_lag_ms,
+                    gate_name: payload_string(&payload, &[&["gate_name"]]),
+                    gate_allowed: payload_bool(&payload, &[&["gate_allowed"]]),
+                    counterfactual_pnl_micros: payload_i64(
+                        &payload,
+                        &[&["counterfactual_pnl_micros"]],
+                    ),
+                    evidence_authority: if payload_string(&payload, &[&["wave_id"]]).is_some() {
+                        "FAST_SIM_OBSERVED".to_owned()
+                    } else {
+                        "SIM_OBSERVED".to_owned()
+                    },
+                })
+            },
+        )
+        .collect()
+}
+
+fn load_gate_learning_episodes(connection: &Connection) -> Result<Vec<TradeLearningEpisode>> {
+    let mut statement = connection.prepare(
+        "SELECT counterfactual_id,trading_date,symbol,structure,result,pnl_micros,
+                return_on_defined_risk,exit_trigger,maximum_loss_micros,lane,
+                evidence_payload_zstd
+           FROM counterfactual_trade_examples
+          WHERE result!='CENSORED'
+          ORDER BY trading_date,counterfactual_id",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, f64>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, Vec<u8>>(10)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(
+            |(
+                id,
+                trading_date,
+                symbol,
+                structure,
+                result,
+                pnl_micros,
+                return_on_risk,
+                exit_trigger,
+                maximum_loss_micros,
+                lane,
+                blob,
+            )| {
+                let decoded = zstd::stream::decode_all(Cursor::new(blob))?;
+                let payload: Value = serde_json::from_slice(&decoded).with_context(|| {
+                    format!("counterfactual {id} has invalid compressed payload")
+                })?;
+                let opened_at = payload_timestamp(&payload, &[&["openedAt"]])
+                    .with_context(|| format!("counterfactual {id} has no openedAt"))?;
+                let closed_at = payload_timestamp(&payload, &[&["closedAt"]])
+                    .with_context(|| format!("counterfactual {id} has no closedAt"))?;
+                Ok(TradeLearningEpisode {
+                    episode_id: format!("counterfactual/{id}"),
+                    trade_id: id,
+                    episode_class: "REJECTED_COUNTERFACTUAL".to_owned(),
+                    trading_date: NaiveDate::parse_from_str(&trading_date, "%Y-%m-%d")?,
+                    symbol,
+                    structure,
+                    opened_at,
+                    closed_at,
+                    result,
+                    pnl_micros,
+                    maximum_loss_micros: Some(maximum_loss_micros),
+                    return_on_defined_risk: Some(return_on_risk),
+                    duration_seconds: Some((closed_at - opened_at).num_seconds().max(0)),
+                    entry_probability_profit: None,
+                    exit_probability_profit: None,
+                    exit_trigger,
+                    fees_micros: None,
+                    wave_id: None,
+                    trigger_score: None,
+                    trigger_persistence_ms: None,
+                    wave_age_ms: None,
+                    remaining_move_bps: None,
+                    expected_pnl_micros: None,
+                    expected_return_on_risk: None,
+                    liquidity_score: None,
+                    fill_uncertainty_micros: None,
+                    decision_latency_ms: None,
+                    option_mfe_micros: None,
+                    option_mae_micros: None,
+                    maximum_available_option_pnl_micros: None,
+                    capture_ratio: None,
+                    exit_mark_age_ms: None,
+                    source_lag_ms: None,
+                    gate_name: Some(
+                        match lane.as_str() {
+                            "ADMISSION_EXPLORATION" => "ADMISSION_POLICY",
+                            _ => "FORECAST_COMPATIBILITY",
+                        }
+                        .to_owned(),
+                    ),
+                    gate_allowed: Some(false),
+                    counterfactual_pnl_micros: Some(pnl_micros),
+                    evidence_authority: "RESEARCH_COUNTERFACTUAL".to_owned(),
+                })
+            },
+        )
+        .collect()
+}
+
+fn payload_value<'a>(payload: &'a Value, paths: &[&[&str]]) -> Option<&'a Value> {
+    paths.iter().find_map(|path| {
+        path.iter()
+            .try_fold(payload, |value, field| value.get(*field))
+    })
+}
+
+fn payload_string(payload: &Value, paths: &[&[&str]]) -> Option<String> {
+    payload_value(payload, paths)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn payload_i64(payload: &Value, paths: &[&[&str]]) -> Option<i64> {
+    payload_value(payload, paths).and_then(Value::as_i64)
+}
+
+fn payload_f64(payload: &Value, paths: &[&[&str]]) -> Option<f64> {
+    payload_value(payload, paths)
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite())
+}
+
+fn payload_probability(payload: &Value, paths: &[&[&str]]) -> Option<f64> {
+    let value = payload_f64(payload, paths)?;
+    if (-1.0e-9..=1.0 + 1.0e-9).contains(&value) {
+        Some(value.clamp(0.0, 1.0))
+    } else {
+        Some(value)
+    }
+}
+
+fn payload_bool(payload: &Value, paths: &[&[&str]]) -> Option<bool> {
+    payload_value(payload, paths).and_then(Value::as_bool)
+}
+
+fn payload_timestamp(payload: &Value, paths: &[&[&str]]) -> Option<DateTime<Utc>> {
+    payload_value(payload, paths)
+        .and_then(Value::as_str)
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .map(|value| value.with_timezone(&Utc))
+}
+
 fn import_position_journals(
     connection: &Connection,
     session_root: &Path,
@@ -1443,8 +1738,7 @@ fn import_position_journals(
                    structure=excluded.structure,prediction_id=excluded.prediction_id,
                    candidate_id=excluded.candidate_id,result=excluded.result,
                    pnl_micros=excluded.pnl_micros,
-                   return_on_defined_risk=excluded.return_on_defined_risk,
-                   trade_payload_zstd=excluded.trade_payload_zstd",
+                   return_on_defined_risk=excluded.return_on_defined_risk",
                 params![
                     trade_id,
                     opened_at
@@ -4449,6 +4743,14 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn trade_episode_probability_ingestion_clamps_binary_boundaries_only() {
+        let payload = json!({"high": 1.0000000000000002, "low": -0.0, "invalid": 55.0});
+        assert_eq!(payload_probability(&payload, &[&["high"]]), Some(1.0));
+        assert_eq!(payload_probability(&payload, &[&["low"]]), Some(0.0));
+        assert_eq!(payload_probability(&payload, &[&["invalid"]]), Some(55.0));
+    }
+
+    #[test]
     fn frozen_campaign_manifest_matches_the_compiler_contract() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("campaign.json");
@@ -4820,6 +5122,29 @@ mod tests {
         assert_eq!(artifact["authority"], AFTER_COST_EDGE_AUTHORITY);
         assert_eq!(artifact["sourceLane"], "ADMISSION_EXPLORATION");
         assert_eq!(artifact["segments"][0]["status"], "INSUFFICIENT_EVIDENCE");
+
+        let gate_episodes = load_gate_learning_episodes(&connection).unwrap();
+        assert_eq!(gate_episodes.len(), 1);
+        assert_eq!(gate_episodes[0].episode_class, "REJECTED_COUNTERFACTUAL");
+        let learners = compile_trade_learners(
+            &gate_episodes,
+            NaiveDate::from_ymd_opt(2026, 9, 18).unwrap(),
+            30,
+            5,
+        )
+        .unwrap();
+        let gate = learners
+            .learners
+            .iter()
+            .find(|report| report.learner == tasty6_wave::TradeLearnerKind::GateValue)
+            .unwrap();
+        assert_eq!(gate.eligible_episodes, 1);
+        assert_eq!(gate.missing_evidence_episodes, 0);
+        assert!(
+            gate.segments[0]
+                .segment
+                .starts_with("ADMISSION_POLICY__BLOCKED")
+        );
     }
 
     #[test]
