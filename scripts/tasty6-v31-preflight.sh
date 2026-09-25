@@ -89,6 +89,11 @@ for shadow_artifact in \
     and (.authority | startswith("SHADOW_ONLY_"))
   ' "${artifact}" >/dev/null 2>&1; then
     pass "${shadow_artifact} is prior-day-only and shadow-authorized"
+  elif jq -e --arg today "$(date +%F)" '
+    .status == "SHADOW" and .trainingCutoffDate == $today
+    and (.authority | startswith("SHADOW_ONLY_"))
+  ' "${artifact}" >/dev/null 2>&1; then
+    pass "${shadow_artifact} is same-day shadow evidence and will be ignored on restart"
   else
     fail "${shadow_artifact} violates shadow authority or chronology"
   fi
@@ -104,6 +109,13 @@ elif jq -e --arg today "$(date +%F)" '
   and .thinningPolicyVersion == "SYMBOL_SIDE_DISTANCE_60_SECOND_BUCKET_V1"
 ' "${hazard}" >/dev/null 2>&1; then
   pass 'hazard challenger is prior-day-only and shadow-authorized'
+elif jq -e --arg today "$(date +%F)" '
+  .schemaVersion == 2 and .status == "SHADOW"
+  and .authority == "SHADOW_ONLY_UNCALIBRATED"
+  and .trainingCutoffDate == $today
+  and .thinningPolicyVersion == "SYMBOL_SIDE_DISTANCE_60_SECOND_BUCKET_V1"
+' "${hazard}" >/dev/null 2>&1; then
+  pass 'hazard challenger is same-day shadow evidence and will be ignored on restart'
 else
   fail 'hazard challenger violates schema, authority, thinning, or chronology'
 fi
@@ -123,6 +135,12 @@ elif jq -e --arg today "$(date +%F)" '
   and .trainingCutoffDate < $today
 ' "${matrix}" >/dev/null 2>&1; then
   pass 'V4 skill matrix is prior-day-only research evidence'
+elif jq -e --arg today "$(date +%F)" '
+  .schemaVersion == 1 and .status == "RESEARCH_ONLY"
+  and .authority == "RESEARCH_ONLY_NO_PROMOTION_AUTHORITY"
+  and .trainingCutoffDate == $today
+' "${matrix}" >/dev/null 2>&1; then
+  pass 'V4 skill matrix is same-day research evidence and will be ignored on restart'
 else
   fail 'V4 skill matrix violates research-only authority or chronology'
 fi

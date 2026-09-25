@@ -26,6 +26,12 @@ readonly PROJECTION_ROOT="${RUNTIME_ROOT}/projections"
 readonly PROJECTION_SOCKET="${RUNTIME_ROOT}/projection.sock"
 readonly SESSION_STARTED_SECONDS="${SECONDS}"
 
+prior_day_artifact() {
+  local path="$1"
+  [[ -f "${path}" ]] && jq -e --arg today "${TRADING_DATE}" \
+    '.trainingCutoffDate < $today' "${path}" >/dev/null 2>&1
+}
+
 if [[ ! "${DURATION_SECONDS}" =~ ^[0-9]+$ ]] || ((DURATION_SECONDS < 60 || DURATION_SECONDS > 86400)); then
   printf 'duration must be between 60 and 86400 seconds\n' >&2
   exit 2
@@ -123,7 +129,7 @@ if [[ ! -s "${NORMALIZED_JOURNAL}" ]]; then
 fi
 
 BARRIER_HAZARD_ARGS=()
-if [[ -f "${LEARNING_ROOT}/barrier-hazard-shadow.json" ]]; then
+if prior_day_artifact "${LEARNING_ROOT}/barrier-hazard-shadow.json"; then
   BARRIER_HAZARD_ARGS=(
     --barrier-hazard-model
     "${LEARNING_ROOT}/barrier-hazard-shadow.json"
@@ -131,7 +137,7 @@ if [[ -f "${LEARNING_ROOT}/barrier-hazard-shadow.json" ]]; then
 fi
 
 CONDITIONAL_HAZARD_ARGS=()
-if [[ -f "${LEARNING_ROOT}/conditional-hazard-shadow.json" ]]; then
+if prior_day_artifact "${LEARNING_ROOT}/conditional-hazard-shadow.json"; then
   CONDITIONAL_HAZARD_ARGS=(
     --conditional-hazard-model
     "${LEARNING_ROOT}/conditional-hazard-shadow.json"
@@ -139,7 +145,7 @@ if [[ -f "${LEARNING_ROOT}/conditional-hazard-shadow.json" ]]; then
 fi
 
 COMPETING_RISK_ARGS=()
-if [[ -f "${LEARNING_ROOT}/competing-risk-shadow.json" ]]; then
+if prior_day_artifact "${LEARNING_ROOT}/competing-risk-shadow.json"; then
   COMPETING_RISK_ARGS=(
     --competing-risk-model
     "${LEARNING_ROOT}/competing-risk-shadow.json"
@@ -147,7 +153,7 @@ if [[ -f "${LEARNING_ROOT}/competing-risk-shadow.json" ]]; then
 fi
 
 BARRIER_ROUTER_ARGS=()
-if [[ -f "${LEARNING_ROOT}/barrier-router-shadow.json" ]]; then
+if prior_day_artifact "${LEARNING_ROOT}/barrier-router-shadow.json"; then
   BARRIER_ROUTER_ARGS=(
     --barrier-router
     "${LEARNING_ROOT}/barrier-router-shadow.json"
@@ -155,7 +161,7 @@ if [[ -f "${LEARNING_ROOT}/barrier-router-shadow.json" ]]; then
 fi
 
 JOINT_PRICE_IV_ARGS=()
-if [[ -f "${LEARNING_ROOT}/joint-price-iv-shadow.json" ]]; then
+if prior_day_artifact "${LEARNING_ROOT}/joint-price-iv-shadow.json"; then
   JOINT_PRICE_IV_ARGS=(
     --joint-price-iv-model
     "${LEARNING_ROOT}/joint-price-iv-shadow.json"
@@ -171,11 +177,24 @@ if [[ -d "${LEARNING_ROOT}/path-challengers" ]]; then
 fi
 
 SKILL_MATRIX_ARGS=()
-if [[ -f "${LEARNING_ROOT}/skill-matrix-v4.json" ]]; then
+if prior_day_artifact "${LEARNING_ROOT}/skill-matrix-v4.json"; then
   SKILL_MATRIX_ARGS=(
     --skill-matrix
     "${LEARNING_ROOT}/skill-matrix-v4.json"
   )
+fi
+
+LEARNING_STATE_ARGS=()
+learning_cutoff=''
+if command -v sqlite3 >/dev/null 2>&1 && [[ -f "${LEARNING_ROOT}/learning.sqlite" ]]; then
+  learning_cutoff="$(sqlite3 -readonly "${LEARNING_ROOT}/learning.sqlite" \
+    'SELECT COALESCE(MAX(trading_date), "") FROM forecast_examples;' 2>/dev/null || true)"
+fi
+if [[ -n "${learning_cutoff}" && "${learning_cutoff}" < "${TRADING_DATE}" ]]; then
+  LEARNING_STATE_ARGS=(--learning-state-dir "${LEARNING_ROOT}/calibration")
+else
+  printf 'same-day or unverified calibration state ignored for causal restart (cutoff=%s today=%s)\n' \
+    "${learning_cutoff:-unknown}" "${TRADING_DATE}"
 fi
 
 "${BIN_DIR}/tasty6-forecast-sidecar" \
@@ -183,7 +202,7 @@ fi
   --state-dir "${TASTYCAST_STATE}" \
   --symbols-file "${REPOSITORY_DIR}/config/mover-universe.txt" \
   --focus-file "${TASTYCAST_STATE}/focus.json" \
-  --learning-state-dir "${LEARNING_ROOT}/calibration" \
+  "${LEARNING_STATE_ARGS[@]}" \
   "${BARRIER_HAZARD_ARGS[@]}" \
   "${CONDITIONAL_HAZARD_ARGS[@]}" \
   "${COMPETING_RISK_ARGS[@]}" \
@@ -211,7 +230,7 @@ if [[ -f "${LEARNING_ROOT}/strike-model-evidence.json" ]]; then
 fi
 
 V4_RESEARCH_ARGS=()
-if [[ -f "${LEARNING_ROOT}/skill-matrix-v4.json" ]]; then
+if prior_day_artifact "${LEARNING_ROOT}/skill-matrix-v4.json"; then
   V4_RESEARCH_ARGS+=(
     --skill-matrix-file
     "${LEARNING_ROOT}/skill-matrix-v4.json"

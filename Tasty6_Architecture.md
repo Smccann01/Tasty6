@@ -736,6 +736,12 @@ per day. The runner refuses to start below 20 GiB free and applies retention aft
 session. `scripts/promote-golden-session.sh` is the explicit, operator-only compressed replay path;
 normal forecasting and training do not consume replay archives.
 
+For a same-date restart after compilation, chronology wins over availability: the runner omits
+current-date shadow/V4 artifacts and starts the sidecar with an isolated empty calibration state
+when the learning database already contains today's forecasts. Those artifacts become eligible on
+the next trading date. Valid same-day research files therefore cannot leak into served decisions or
+keep the read-only feed offline.
+
 The 2026-09-18 migration retained 74,552 compact forecast examples and nineteen completed SIM
 trades, rebuilt four 512-observation calibration buckets, and removed 8,912,357,372 bytes across
 nineteen verified or no-forecast smoke sessions. The two newest full sessions remain. The deletion

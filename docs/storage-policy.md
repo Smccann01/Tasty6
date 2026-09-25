@@ -77,6 +77,12 @@ only at session start; the cockpit reads learner evidence through a bounded read
 That endpoint and morning preflight require `trade-multi-learner-shadow.marker.json` to match the
 artifact SHA-256, learner version, authority, cutoff, and episode count. Rebuilding the derived
 learner report therefore does not silently invalidate or rewrite an older verified session bundle.
+
+An intraday restart after learning compilation does not consume evidence from that same trading
+date. The runner attaches shadow models and V4 skill evidence only when their cutoff is before the
+current date. If the bounded calibration database contains current-date forecasts, the restarted
+sidecar uses an isolated empty calibration state for that session. Same-day artifacts remain on disk
+for the next trading date; they are neither deleted nor allowed to block market-data startup.
 The compiler's `--rebuild-trade-learners-only` maintenance mode regenerates this derived artifact
 from the bounded database after taxonomy/compiler upgrades; it does not need or reopen deleted raw
 market journals.
