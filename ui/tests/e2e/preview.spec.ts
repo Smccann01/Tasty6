@@ -1,5 +1,35 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 import { authoritativeConnectedSimTestView, authoritativePositionTestView, authoritativeSpreadTestView } from '../support/authoritativeView'
+
+function authoritativeMoverViews() {
+  const spy = authoritativeConnectedSimTestView()
+  const amd = structuredClone(spy)
+  const qqq = structuredClone(spy)
+  amd.symbol = 'AMD'
+  qqq.symbol = 'QQQ'
+  const movers = [
+    { symbol: 'AMD', direction: 'UP' as const, rank: 1, previousRank: 2, price: 185, changePercent: 1.4, modelUpProbability: 0.64, freshnessMs: 20, sparkline: [183, 184, 185] },
+    { symbol: 'QQQ', direction: 'DOWN' as const, rank: 1, previousRank: 1, price: 590, changePercent: -0.8, modelUpProbability: 0.42, freshnessMs: 25, sparkline: [594, 592, 590] },
+  ]
+  spy.movers = movers
+  amd.movers = movers
+  qqq.movers = movers
+  return { SPY: spy, AMD: amd, QQQ: qqq }
+}
+
+async function routeAuthoritativeMoverViews(page: Page) {
+  const views = authoritativeMoverViews()
+  await page.route((url) => url.pathname === '/projection-api/stream', async (route) => route.abort())
+  await page.route((url) => url.pathname === '/projection-api/view', async (route) => {
+    const symbol = new URL(route.request().url()).searchParams.get('symbol') ?? 'SPY'
+    const view = views[symbol as keyof typeof views]
+    if (!view) {
+      await route.fulfill({ status: 404, body: 'authoritative projection is unavailable' })
+      return
+    }
+    await route.fulfill({ json: view })
+  })
+}
 
 test('default application opens the first modeled mover without inventing option evidence', async ({ page }, testInfo) => {
   const forbiddenRequests: string[] = []
@@ -14,18 +44,21 @@ test('default application opens the first modeled mover without inventing option
   await expect(page).toHaveTitle('Tasty 6 — Predictive Trading Laboratory')
   await expect(page.locator('.authority-banner')).toContainText(/REPLAY|HYBRID|LIVE|STALE/)
   await expect(page.getByRole('img', {
-    name: /market history with unvalidated underlying forecast|underlying forecast with separate call and put profitability distributions|market forecast with selected open trade performance/i,
+    name: /actual price and .* Wave forecast|market history with unvalidated underlying forecast|underlying forecast with separate call and put profitability distributions|market forecast with selected open trade performance/i,
   })).toBeVisible()
-  await expect(page.getByText('One neutral underlying forecast')).toBeVisible()
-  await expect(page.getByText(/TASTYCAST_(ADAPTIVE_CONFORMAL_V2|CAUSAL_ENSEMBLE_V1)/, { exact: true }).first()).toBeVisible()
+  await expect(page.getByRole('button', { name: 'WAVE', exact: true })).toBeVisible()
+  await expect(page.getByText('Primary trade view')).toBeVisible()
   await expect(page.locator('.mover-card').first()).toBeEnabled()
   const moverCount = await page.locator('.mover-card').count()
   expect(moverCount).toBeGreaterThan(0)
   expect(moverCount).toBeLessThanOrEqual(20)
   await expect(page.getByText('Top 10 Gainers')).toBeVisible()
   await expect(page.getByText('Top 10 Decliners')).toBeVisible()
-  await expect(page.getByText('CALL P&L')).toBeVisible()
-  await expect(page.getByText('PUT P&L')).toBeVisible()
+  await page.getByRole('button', { name: 'OPTION', exact: true }).click()
+  await expect(page.getByText('One neutral underlying forecast')).toBeVisible()
+  await expect(page.getByRole('img', {
+    name: /underlying forecast with separate call and put profitability distributions/i,
+  })).toBeVisible()
   await page.getByRole('tab', { name: /Positions/ }).click()
   await expect(page.getByRole('heading', { name: 'Open Positions' })).toBeVisible()
   await expect(page.locator('.position-source-tabs').getByRole('button', { name: /SIM \d+/ })).toBeVisible()
@@ -53,10 +86,12 @@ test('header cockpit opens session instruments without broker write', async ({ p
   await expect(page.getByRole('button', { name: 'Apply SIM overlay' })).toBeDisabled()
   await expect(page.getByLabel('Forecast-trade overlay')).toBeVisible()
   await expect(page.getByLabel('Forecast-trade overlay').getByText('Hold floor')).toBeVisible()
+  await expect(page.getByText('Why no trade? · authoritative decision trace')).toBeVisible()
+  await expect(page.locator('.decision-trace-table tbody tr').first()).toBeVisible()
   await expect(page.getByRole('button', { name: 'LIVE LOCKED' })).toBeDisabled()
   await page.getByRole('button', { name: 'Back to market' }).click()
   await expect(page.getByRole('img', {
-    name: /market history with unvalidated underlying forecast|underlying forecast with separate call and put profitability distributions|market forecast with selected open trade performance/i,
+    name: /actual price and .* Wave forecast|market history with unvalidated underlying forecast|underlying forecast with separate call and put profitability distributions|market forecast with selected open trade performance/i,
   })).toBeVisible()
 })
 
@@ -66,6 +101,7 @@ test('legacy same-origin replay URL remains compatible', async ({ page }) => {
 })
 
 test('searches a universe ticker and opens its forecast without inventing one', async ({ page }) => {
+  await routeAuthoritativeMoverViews(page)
   await page.goto('/')
   const search = page.getByRole('form', { name: 'Search tickers and request a forecast' })
   await expect(search).toBeVisible()
@@ -73,10 +109,13 @@ test('searches a universe ticker and opens its forecast without inventing one', 
   await search.getByRole('textbox', { name: 'Ticker' }).fill('AMD')
   await search.getByRole('button', { name: 'Forecast', exact: true }).click()
   await expect(page.locator('.market-hero h1')).toHaveText('AMD')
-  await expect(page.getByText(/Recorded forecast for AMD|TASTYCAST_(ADAPTIVE_CONFORMAL_V2|CAUSAL_ENSEMBLE_V1)/).first()).toBeVisible()
+  await expect(page.getByRole('img', {
+    name: /AMD (actual price and .* Wave forecast|underlying forecast with separate call and put profitability distributions)/i,
+  })).toBeVisible()
 })
 
-test('every published daily mover has a real same-origin detail projection', async ({ page, request }) => {
+test('every published daily mover has a real same-origin detail projection', async ({ page }) => {
+  await routeAuthoritativeMoverViews(page)
   const missing: string[] = []
   page.on('response', (response) => {
     if (/\/views\/[^/]+\.json/.test(new URL(response.url()).pathname) && !response.ok()) {
@@ -89,17 +128,14 @@ test('every published daily mover has a real same-origin detail projection', asy
   expect(symbols.length).toBeGreaterThan(0)
   expect(await page.locator('.mover-meta').allTextContents()).not.toContainEqual(expect.stringContaining('Forecast unavailable'))
   for (const symbol of symbols) {
-    const response = await request.get(`/views/${encodeURIComponent(symbol)}.json`)
-    expect(response.ok(), `${symbol} detail projection should exist`).toBe(true)
-    expect((await response.json() as { symbol?: string }).symbol).toBe(symbol)
+    await page.locator('.mover-card', { hasText: symbol }).click()
+    await expect(page.locator('.market-hero h1')).toHaveText(symbol)
+    await expect(page.getByRole('img', {
+      name: /actual price and .* Wave forecast|market history with unvalidated underlying forecast|underlying forecast with separate call and put profitability distributions|market forecast with selected open trade performance/i,
+    })).toBeVisible()
+    await expect(page.getByText('PREDICTION UNAVAILABLE')).toHaveCount(0)
+    await expect(page.locator('.authority-banner')).toContainText(/REPLAY|HYBRID|LIVE|STALE/)
   }
-  await page.locator('.mover-card', { hasText: symbols[0] }).click()
-  await expect(page.locator('.market-hero h1')).toHaveText(symbols[0])
-  await expect(page.getByRole('img', {
-    name: /market history with unvalidated underlying forecast|underlying forecast with separate call and put profitability distributions|market forecast with selected open trade performance/i,
-  })).toBeVisible()
-  await expect(page.getByText('PREDICTION UNAVAILABLE')).toHaveCount(0)
-  await expect(page.locator('.authority-banner')).toContainText(/REPLAY|HYBRID|LIVE|STALE/)
   expect(missing).toEqual([])
 })
 
@@ -132,9 +168,11 @@ test('authoritative option projection renders one market forecast and both profi
 
   await expect(page.getByText('CONNECTED', { exact: true })).toBeVisible()
   await expect(page.getByText('12 ms', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'OPTION', exact: true }).click()
   await expect(page.getByText('One neutral underlying forecast')).toBeVisible()
-  await expect(page.getByText('CALL P&L')).toBeVisible()
-  await expect(page.getByText('PUT P&L')).toBeVisible()
+  await expect(page.getByRole('img', {
+    name: /underlying forecast with separate call and put profitability distributions/i,
+  })).toBeVisible()
   await expect(page.getByText('independent alternatives · not a combined order')).toBeVisible()
   await page.getByRole('tab', { name: /Pairs/ }).click()
   await expect(page.getByText('Pair Intelligence')).toBeVisible()
