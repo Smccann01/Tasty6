@@ -294,9 +294,12 @@ fn main() -> Result<()> {
     rebuild_barrier_router(&connection, &arguments.learning_root, &database)?;
     rebuild_joint_price_iv_model(&connection, &arguments.learning_root, &database)?;
     publish_after_cost_edge_artifact(&connection, &arguments.learning_root)?;
-    let trained_through = NaiveDate::parse_from_str(&arguments.trading_date, "%Y-%m-%d")?;
     let mut trade_learning_episodes = load_trade_learning_episodes(&connection)?;
     trade_learning_episodes.extend(load_gate_learning_episodes(&connection)?);
+    let trained_through = trade_training_cutoff(
+        &trade_learning_episodes,
+        NaiveDate::parse_from_str(&arguments.trading_date, "%Y-%m-%d")?,
+    );
     let trade_multi_learner = compile_trade_learners(
         &trade_learning_episodes,
         trained_through,
@@ -1639,6 +1642,14 @@ fn load_gate_learning_episodes(connection: &Connection) -> Result<Vec<TradeLearn
             },
         )
         .collect()
+}
+
+fn trade_training_cutoff(episodes: &[TradeLearningEpisode], fallback: NaiveDate) -> NaiveDate {
+    episodes
+        .iter()
+        .map(|episode| episode.trading_date)
+        .max()
+        .unwrap_or(fallback)
 }
 
 fn payload_value<'a>(payload: &'a Value, paths: &[&[&str]]) -> Option<&'a Value> {
@@ -4748,6 +4759,55 @@ mod tests {
         assert_eq!(payload_probability(&payload, &[&["high"]]), Some(1.0));
         assert_eq!(payload_probability(&payload, &[&["low"]]), Some(0.0));
         assert_eq!(payload_probability(&payload, &[&["invalid"]]), Some(55.0));
+    }
+
+    #[test]
+    fn trade_training_cutoff_tracks_the_newest_cross_session_episode() {
+        let older = NaiveDate::from_ymd_opt(2026, 9, 24).unwrap();
+        let newer = NaiveDate::from_ymd_opt(2026, 9, 25).unwrap();
+        let mut episode = TradeLearningEpisode {
+            episode_id: "episode".to_owned(),
+            trade_id: "trade".to_owned(),
+            episode_class: "EXECUTED_TRADE".to_owned(),
+            trading_date: newer,
+            symbol: "AMD".to_owned(),
+            structure: "LONG_CALL".to_owned(),
+            opened_at: Utc::now(),
+            closed_at: Utc::now(),
+            result: "WIN".to_owned(),
+            pnl_micros: 1,
+            maximum_loss_micros: Some(1),
+            return_on_defined_risk: Some(1.0),
+            duration_seconds: Some(0),
+            entry_probability_profit: None,
+            exit_probability_profit: None,
+            exit_trigger: None,
+            fees_micros: None,
+            wave_id: None,
+            trigger_score: None,
+            trigger_persistence_ms: None,
+            wave_age_ms: None,
+            remaining_move_bps: None,
+            expected_pnl_micros: None,
+            expected_return_on_risk: None,
+            liquidity_score: None,
+            fill_uncertainty_micros: None,
+            decision_latency_ms: None,
+            option_mfe_micros: None,
+            option_mae_micros: None,
+            maximum_available_option_pnl_micros: None,
+            capture_ratio: None,
+            exit_mark_age_ms: None,
+            source_lag_ms: None,
+            gate_name: None,
+            gate_allowed: None,
+            counterfactual_pnl_micros: None,
+            evidence_authority: "SIM_OBSERVED".to_owned(),
+        };
+        assert_eq!(trade_training_cutoff(&[episode.clone()], older), newer);
+        episode.trading_date = older;
+        assert_eq!(trade_training_cutoff(&[episode], newer), older);
+        assert_eq!(trade_training_cutoff(&[], newer), newer);
     }
 
     #[test]
