@@ -824,8 +824,11 @@ export interface FastEntryControlView {
   staged: number
   blocked: number
   blockReasons: Record<string, number>
+  decisionTraces: DecisionTraceView[]
   warmBuildInFlight: boolean
   warmBuildFailures: number
+  pendingTraceAudits: number
+  traceAuditOverflows: number
   medianRawCrossingToQualifiedMs: number | null
   p95IngestToDecisionMs: number | null
   p99HotEvaluationMicros: number | null
@@ -833,6 +836,86 @@ export interface FastEntryControlView {
   fireDecisions: number
   shadowEligible: number
   simSubmissions: number
+  authority: string
+}
+
+export type DecisionTraceLane = 'SYSTEM' | 'ATTENTION' | 'WARM' | 'WAVE' | 'FIRE' | 'EXECUTION' | 'POSITION'
+export type DecisionTraceStage = 'SOURCE_HEALTH' | 'DISCOVERED' | 'WATCHED' | 'HOT' | 'ATTACK' | 'CANDIDATE_BUILT' | 'STAGED' | 'ARMED' | 'WAVE_DETECTED' | 'TRIGGERED' | 'FIRE_ELIGIBLE' | 'SUBMITTED' | 'FILLED' | 'MANAGED' | 'CLOSED'
+export type DecisionTraceStatus = 'NOT_REACHED' | 'WAITING' | 'READY' | 'PASSED' | 'BLOCKED' | 'TERMINAL'
+export type DecisionBlockerClass = 'SYSTEM' | 'DATA' | 'ATTENTION' | 'WARM' | 'POLICY' | 'TRIGGER' | 'FIRE' | 'RISK' | 'EXECUTION'
+
+export interface DecisionTraceFactView {
+  name: string
+  observed: number | null
+  required: number | null
+  unit: string | null
+  value: string | null
+}
+
+export interface DecisionTraceBlockerView {
+  code: string
+  class: DecisionBlockerClass
+  lane: DecisionTraceLane
+  stage: DecisionTraceStage
+  facts: DecisionTraceFactView[]
+  retryCondition: string | null
+  sourceId: string | null
+  policyVersion: string
+}
+
+export interface DecisionTraceStageView {
+  lane: DecisionTraceLane
+  stage: DecisionTraceStage
+  status: DecisionTraceStatus
+  enteredAt: string
+  lastEvaluatedAt: string
+  exitedAt: string | null
+  reasonCodes: string[]
+  facts: DecisionTraceFactView[]
+  sourceIds: string[]
+  policyVersion: string
+}
+
+export interface DecisionCandidateTraceView {
+  stagedCandidateId: string
+  armedTicketId: string | null
+  direction: string
+  structure: string
+  state: string
+  quoteAgeMs: number | null
+  greeksAgeMs: number | null
+  considerAgeMs: number
+  expectedNetEdge: number
+  blockers: DecisionTraceBlockerView[]
+  primaryBlocker: DecisionTraceBlockerView | null
+}
+
+export interface DecisionTraceView {
+  schemaVersion: 1
+  symbol: string
+  observedAt: string
+  disposition: string
+  stages: DecisionTraceStageView[]
+  recentTransitions: DecisionTraceStageView[]
+  candidates: DecisionCandidateTraceView[]
+  blockers: DecisionTraceBlockerView[]
+  primaryBlocker: DecisionTraceBlockerView | null
+  nextCondition: string
+  lineage: {
+    sourceSnapshotId: string | null
+    actionSnapshotId: string | null
+    waveId: string | null
+    magazineGenerationId: string | null
+    stagedCandidateId: string | null
+    armedTicketId: string | null
+    hotTriggerId: string | null
+    fireDecisionId: string | null
+    candidateId: string | null
+    orderId: string | null
+    positionId: string | null
+  }
+  policyVersions: Record<string, string>
+  traceComplete: boolean
   authority: string
 }
 

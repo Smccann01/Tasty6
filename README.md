@@ -40,6 +40,11 @@ tastytrade REST + DXLink
  authoritative projections → loopback SSE server → React operator UI
 ```
 
+The cockpit includes an authoritative per-symbol **Why no trade?** trace. It shows the independent
+attention, warm-magazine, Wave trigger, fire, execution, and position lanes; exact gate facts and
+freshness; the primary blocker and next condition; and immutable IDs from snapshot through position.
+The trace is a read model only and cannot authorize or modify a trade.
+
 The continuous session engine follows one growing normalized journal and joins each decision to its
 exact market snapshot, forecast, scenario set, option quotes, policy versions, and resulting SIM
 lifecycle. Those identities remain attached through replay, research, and the UI so a displayed

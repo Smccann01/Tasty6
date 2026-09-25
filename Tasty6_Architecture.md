@@ -1309,6 +1309,45 @@ median raw-crossing-to-qualified time, p95 ingest-to-decision, p99 hot evaluatio
 decision-to-submit latency. The same summary is published in the UI control plane;
 `fast-entry.t6j` durably records each decision for replay and qualification.
 
+#### 10.5.2 Authoritative why-no-trade trace
+
+The two clocks are observable through `FAST_WAVE_DECISION_TRACE_V1`. This is a diagnostic read
+model with no execution authority; it correlates existing focus, magazine, Wave, fire, SIM order,
+and position evidence without replacing any of those sources of truth. It is intentionally a set
+of parallel lanes rather than one serial state machine:
+
+```text
+ATTENTION   DISCOVERED → WATCHED → HOT → ATTACK
+WARM        CANDIDATE_BUILT → STAGED → ARMED
+WAVE        WAVE_DETECTED → TRIGGERED
+                                  warm + trigger → FIRE_ELIGIBLE
+EXECUTION                               → SUBMITTED → FILLED
+POSITION                                             → MANAGED → CLOSED
+```
+
+Every stage is one of `NOT_REACHED`, `WAITING`, `READY`, `PASSED`, `BLOCKED`, or `TERMINAL`.
+`WAITING` is not a rejection: quiet action, incomplete one-second persistence, and an in-flight
+warm build remain normal waiting states. Every blocker is structured with its lane, stage, class,
+observed/required facts, retry condition, source identity, and policy version. A deterministic
+precedence selects one primary blocker while retaining the complete reason set; a concrete gate
+reason can never be overwritten by `NO_ELIGIBLE_CANDIDATE`.
+
+The trace binds `ActionSnapshotId`, `WaveId`, `MagazineGenerationId`, `StagedCandidateId`,
+`ArmedTicketId`, `HotTriggerId`, `FireDecisionId`, `CandidateId`, `OrderId`, and `PositionId` when
+available. The backend computes the explanation and next condition. The browser only validates and
+renders it. Trigger `HOLD` evidence includes score and current/required persistence, so the cockpit
+can distinguish `750 / 1000 ms` from a dead detector. Candidate shelves expose independent quote,
+Greek, and consider ages plus all static gate failures.
+
+Trace changes are hashed without publication timestamps and appended as
+`FAST_WAVE_DECISION_TRACE` records to `fast-entry.t6j` on the warm publication path. Repeated
+unchanged screens do not amplify the journal. Diagnostic audit overflow is visible and does not
+delay or authorize a fire; the existing authority-bearing fire audit retains its fail-closed queue.
+The cockpit publishes the per-symbol parallel funnel, exact primary blocker, next condition,
+candidate shelves, freshness, lineage, and bounded transition history. The projection retains at
+most 32 symbols, prioritizing open positions, the primary symbol, and current focus lanes; reducer
+history and trigger state are pruned to that same set.
+
 Every `WaveEvaluation` is bound to its frame, snapshot, configuration, model versions, action,
 wave, forecast, attack, and authority. A proposed option expression must name real captured
 contracts and match an existing session-engine candidate. The integrated gate is an intersection,

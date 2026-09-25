@@ -393,8 +393,10 @@ function fastEntry(value: unknown): boolean {
     || !value.oiLandscapeSymbols.every(nonEmpty)
     || !record(value.blockReasons)
     || !Object.entries(value.blockReasons).every(([reason, count]) => nonEmpty(reason) && Number.isInteger(count) && Number(count) >= 0)
+    || !Array.isArray(value.decisionTraces)
+    || !value.decisionTraces.every(decisionTrace)
     || typeof value.warmBuildInFlight !== 'boolean') return false
-  const counts = ['armed', 'staged', 'blocked', 'warmBuildFailures', 'fireDecisions', 'shadowEligible', 'simSubmissions']
+  const counts = ['armed', 'staged', 'blocked', 'warmBuildFailures', 'pendingTraceAudits', 'traceAuditOverflows', 'fireDecisions', 'shadowEligible', 'simSubmissions']
   const optionalMetrics = ['medianRawCrossingToQualifiedMs', 'p95IngestToDecisionMs', 'p99HotEvaluationMicros', 'p95DecisionToSubmitMs']
   const focus = value.focus
   return counts.every((key) => Number.isInteger(value[key]) && Number(value[key]) >= 0)
@@ -406,6 +408,80 @@ function fastEntry(value: unknown): boolean {
       && Array.isArray(focus.hot) && focus.hot.every(nonEmpty)
       && Array.isArray(focus.attack) && focus.attack.every(nonEmpty)
       && nonEmpty(focus.allocator_version)))
+}
+
+function decisionTraceFact(value: unknown): boolean {
+  return record(value)
+    && nonEmpty(value.name)
+    && (value.observed === null || finite(value.observed))
+    && (value.required === null || finite(value.required))
+    && (value.unit === null || nonEmpty(value.unit))
+    && (value.value === null || nonEmpty(value.value))
+}
+
+function decisionTraceBlocker(value: unknown): boolean {
+  if (!record(value)) return false
+  return nonEmpty(value.code)
+    && ['SYSTEM', 'DATA', 'ATTENTION', 'WARM', 'POLICY', 'TRIGGER', 'FIRE', 'RISK', 'EXECUTION'].includes(String(value.class))
+    && ['SYSTEM', 'ATTENTION', 'WARM', 'WAVE', 'FIRE', 'EXECUTION', 'POSITION'].includes(String(value.lane))
+    && ['SOURCE_HEALTH', 'DISCOVERED', 'WATCHED', 'HOT', 'ATTACK', 'CANDIDATE_BUILT', 'STAGED', 'ARMED', 'WAVE_DETECTED', 'TRIGGERED', 'FIRE_ELIGIBLE', 'SUBMITTED', 'FILLED', 'MANAGED', 'CLOSED'].includes(String(value.stage))
+    && Array.isArray(value.facts) && value.facts.every(decisionTraceFact)
+    && (value.retryCondition === null || nonEmpty(value.retryCondition))
+    && (value.sourceId === null || nonEmpty(value.sourceId))
+    && nonEmpty(value.policyVersion)
+}
+
+function decisionTraceStage(value: unknown): boolean {
+  if (!record(value)) return false
+  return ['SYSTEM', 'ATTENTION', 'WARM', 'WAVE', 'FIRE', 'EXECUTION', 'POSITION'].includes(String(value.lane))
+    && ['SOURCE_HEALTH', 'DISCOVERED', 'WATCHED', 'HOT', 'ATTACK', 'CANDIDATE_BUILT', 'STAGED', 'ARMED', 'WAVE_DETECTED', 'TRIGGERED', 'FIRE_ELIGIBLE', 'SUBMITTED', 'FILLED', 'MANAGED', 'CLOSED'].includes(String(value.stage))
+    && ['NOT_REACHED', 'WAITING', 'READY', 'PASSED', 'BLOCKED', 'TERMINAL'].includes(String(value.status))
+    && validTimestamp(value.enteredAt)
+    && validTimestamp(value.lastEvaluatedAt)
+    && (value.exitedAt === null || validTimestamp(value.exitedAt))
+    && Array.isArray(value.reasonCodes) && value.reasonCodes.every(nonEmpty)
+    && Array.isArray(value.facts) && value.facts.every(decisionTraceFact)
+    && Array.isArray(value.sourceIds) && value.sourceIds.every(nonEmpty)
+    && nonEmpty(value.policyVersion)
+}
+
+function decisionCandidateTrace(value: unknown): boolean {
+  if (!record(value)) return false
+  return nonEmpty(value.stagedCandidateId)
+    && (value.armedTicketId === null || nonEmpty(value.armedTicketId))
+    && nonEmpty(value.direction)
+    && nonEmpty(value.structure)
+    && ['ARMED', 'STAGED', 'BLOCKED', 'EXPIRED'].includes(String(value.state))
+    && (value.quoteAgeMs === null || finite(value.quoteAgeMs))
+    && (value.greeksAgeMs === null || finite(value.greeksAgeMs))
+    && finite(value.considerAgeMs)
+    && finite(value.expectedNetEdge)
+    && Array.isArray(value.blockers) && value.blockers.every(decisionTraceBlocker)
+    && (value.primaryBlocker === null || decisionTraceBlocker(value.primaryBlocker))
+}
+
+function decisionTrace(value: unknown): boolean {
+  if (!record(value) || !record(value.lineage) || !record(value.policyVersions)) return false
+  const lineage = value.lineage
+  const lineageKeys = [
+    'sourceSnapshotId', 'actionSnapshotId', 'waveId', 'magazineGenerationId',
+    'stagedCandidateId', 'armedTicketId', 'hotTriggerId', 'fireDecisionId',
+    'candidateId', 'orderId', 'positionId',
+  ]
+  return value.schemaVersion === 1
+    && nonEmpty(value.symbol)
+    && validTimestamp(value.observedAt)
+    && nonEmpty(value.disposition)
+    && Array.isArray(value.stages) && value.stages.every(decisionTraceStage)
+    && Array.isArray(value.recentTransitions) && value.recentTransitions.every(decisionTraceStage)
+    && Array.isArray(value.candidates) && value.candidates.every(decisionCandidateTrace)
+    && Array.isArray(value.blockers) && value.blockers.every(decisionTraceBlocker)
+    && (value.primaryBlocker === null || decisionTraceBlocker(value.primaryBlocker))
+    && nonEmpty(value.nextCondition)
+    && lineageKeys.every((key) => lineage[key] === null || nonEmpty(lineage[key]))
+    && Object.entries(value.policyVersions).every(([key, item]) => nonEmpty(key) && nonEmpty(item))
+    && typeof value.traceComplete === 'boolean'
+    && nonEmpty(value.authority)
 }
 
 function forecastTrade(value: unknown): boolean {

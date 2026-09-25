@@ -7,6 +7,7 @@
 
 mod action;
 mod attack;
+mod decision_trace;
 mod detector;
 mod engine;
 mod fast_qualification;
@@ -32,6 +33,7 @@ mod types;
 
 pub use action::*;
 pub use attack::*;
+pub use decision_trace::*;
 pub use detector::*;
 pub use engine::*;
 pub use fast_qualification::*;

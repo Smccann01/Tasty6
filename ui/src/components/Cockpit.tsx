@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import type { ControlPlaneForecastTradeView, ControlPlaneSimExecutionView, ControlPlaneView, PositionView } from '../domain/view'
+import type { ControlPlaneForecastTradeView, ControlPlaneSimExecutionView, ControlPlaneView, DecisionTraceFactView, DecisionTraceStage, DecisionTraceView, PositionView } from '../domain/view'
 
 const percent = (value: number) => `${(value * 100).toFixed(0)}%`
 const money = (value: number) => `$${value.toLocaleString(undefined, { maximumFractionDigits: 0 })}`
@@ -106,6 +106,9 @@ function CockpitInstruments({
   const trade = control.policy.forecastTrade
   const reasons = Object.entries(control.funnel.rejectionReasons).sort((left, right) => right[1] - left[1])
   const fastBlockReasons = Object.entries(control.fastEntry?.blockReasons ?? {}).sort((left, right) => right[1] - left[1])
+  const traces = control.fastEntry?.decisionTraces ?? []
+  const [selectedTraceSymbol, setSelectedTraceSymbol] = useState(traces[0]?.symbol ?? '')
+  const selectedTrace = traces.find((trace) => trace.symbol === selectedTraceSymbol) ?? traces[0]
   const openSim = positions.filter((position) => position.source === 'SIM' && position.status !== 'CLOSED')
   const overlay = control.policy.overlay
   return (
@@ -222,6 +225,7 @@ function CockpitInstruments({
             <Row label="OI terrain" value={control.fastEntry.oiLandscapeSymbols.length > 0 ? `${control.fastEntry.oiLandscapeSymbols.length} symbols live` : 'awaiting option summaries'} />
             <Row label="Armed / staged / blocked" value={`${control.fastEntry.armed} / ${control.fastEntry.staged} / ${control.fastEntry.blocked}`} />
             <Row label="Warm builder" value={control.fastEntry.warmBuildInFlight ? 'REFRESHING' : control.fastEntry.warmBuildFailures > 0 ? `${control.fastEntry.warmBuildFailures} FAILURES` : 'READY'} />
+            <Row label="Trace audit" value={control.fastEntry.traceAuditOverflows > 0 ? `${control.fastEntry.traceAuditOverflows} OVERFLOWS` : control.fastEntry.pendingTraceAudits > 0 ? `${control.fastEntry.pendingTraceAudits} QUEUED` : 'DURABLE'} />
             <Row label="Raw → qualified" value={control.fastEntry.medianRawCrossingToQualifiedMs == null ? 'awaiting evidence' : `${control.fastEntry.medianRawCrossingToQualifiedMs} ms median`} />
             <Row label="Ingest → decision" value={control.fastEntry.p95IngestToDecisionMs == null ? 'awaiting evidence' : `${control.fastEntry.p95IngestToDecisionMs} ms p95`} />
             <Row label="Hot evaluation" value={control.fastEntry.p99HotEvaluationMicros == null ? 'awaiting evidence' : `${control.fastEntry.p99HotEvaluationMicros.toLocaleString()} µs p99`} />
@@ -239,6 +243,41 @@ function CockpitInstruments({
                 <span key={reason}><b>{count.toLocaleString()}</b>{reason.replaceAll('_', ' ')}</span>
               ))}
           </div>
+        </section>
+      ) : null}
+      {control.fastEntry ? (
+        <section className="decision-trace-panel">
+          <h3>Why no trade? · authoritative decision trace</h3>
+          {traces.length === 0 ? (
+            <p>No per-symbol decision trace has been published yet.</p>
+          ) : (
+            <>
+              <div className="decision-trace-table-wrap">
+                <table className="decision-trace-table">
+                  <thead>
+                    <tr><th>Symbol</th><th>Attention</th><th>Wave</th><th>Magazine</th><th>Fire</th><th>Submit</th><th>Why / next</th></tr>
+                  </thead>
+                  <tbody>
+                    {traces.map((trace) => (
+                      <tr key={trace.symbol} className={trace.symbol === selectedTrace?.symbol ? 'selected' : undefined}>
+                        <td><button type="button" onClick={() => setSelectedTraceSymbol(trace.symbol)}>{trace.symbol}</button></td>
+                        <td><TraceStatus trace={trace} stage="ATTACK" /></td>
+                        <td><TraceStatus trace={trace} stage="TRIGGERED" /></td>
+                        <td><TraceStatus trace={trace} stage="ARMED" /></td>
+                        <td><TraceStatus trace={trace} stage="FIRE_ELIGIBLE" /></td>
+                        <td><TraceStatus trace={trace} stage="SUBMITTED" /></td>
+                        <td className="trace-next">
+                          <b>{trace.primaryBlocker?.code.replaceAll('_', ' ') ?? trace.disposition.replaceAll('_', ' ')}</b>
+                          <small>{trace.nextCondition.replaceAll('_', ' ')}</small>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {selectedTrace ? <DecisionTraceDetail trace={selectedTrace} /> : null}
+            </>
+          )}
         </section>
       ) : null}
       <section>
@@ -352,6 +391,80 @@ function CockpitInstruments({
           </table>
         )}
       </section>
+    </div>
+  )
+}
+
+function traceStage(trace: DecisionTraceView, stage: DecisionTraceStage) {
+  return trace.stages.find((item) => item.stage === stage)
+}
+
+function TraceStatus({ trace, stage }: { trace: DecisionTraceView; stage: DecisionTraceStage }) {
+  const item = traceStage(trace, stage)
+  const status = item?.status ?? 'NOT_REACHED'
+  return <span className={`trace-status status-${status.toLowerCase().replaceAll('_', '-')}`}>{status.replaceAll('_', ' ')}</span>
+}
+
+function traceFact(fact: DecisionTraceFactView): string {
+  if (fact.value !== null) return `${fact.name}: ${fact.value}`
+  if (fact.observed === null) return fact.name
+  const observed = Number.isInteger(fact.observed) ? fact.observed.toLocaleString() : fact.observed.toFixed(2)
+  const required = fact.required === null
+    ? ''
+    : ` / ${Number.isInteger(fact.required) ? fact.required.toLocaleString() : fact.required.toFixed(2)}`
+  return `${fact.name}: ${observed}${required}${fact.unit ? ` ${fact.unit}` : ''}`
+}
+
+function DecisionTraceDetail({ trace }: { trace: DecisionTraceView }) {
+  const primaryFacts = trace.primaryBlocker?.facts ?? []
+  return (
+    <div className="decision-trace-detail">
+      <header>
+        <div>
+          <strong>{trace.symbol} · {trace.disposition.replaceAll('_', ' ')}</strong>
+          <span>{trace.traceComplete ? 'complete authoritative trace' : 'partial trace · evidence still warming'}</span>
+        </div>
+        <div className="trace-primary">
+          <b>{trace.primaryBlocker?.code.replaceAll('_', ' ') ?? 'NO ACTIVE BLOCKER'}</b>
+          <small>{trace.nextCondition.replaceAll('_', ' ')}</small>
+          {primaryFacts.map((fact) => <small key={fact.name}>{traceFact(fact)}</small>)}
+        </div>
+      </header>
+      <div className="trace-stage-strip" aria-label={`${trace.symbol} decision stages`}>
+        {trace.stages.map((stage) => (
+          <div key={`${stage.lane}-${stage.stage}`} className={`trace-stage status-${stage.status.toLowerCase().replaceAll('_', '-')}`}>
+            <span>{stage.lane}</span>
+            <b>{stage.stage.replaceAll('_', ' ')}</b>
+            <small>{stage.status.replaceAll('_', ' ')}</small>
+          </div>
+        ))}
+      </div>
+      {trace.candidates.length > 0 ? (
+        <div className="trace-candidates">
+          <h4>Candidate shelves</h4>
+          <table>
+            <thead><tr><th>Side</th><th>Structure</th><th>State</th><th>Quote age</th><th>Greek age</th><th>Why</th></tr></thead>
+            <tbody>
+              {trace.candidates.slice(0, 16).map((candidate) => (
+                <tr key={candidate.stagedCandidateId}>
+                  <td>{candidate.direction}</td>
+                  <td>{candidate.structure.replaceAll('_', ' ')}</td>
+                  <td><span className={`trace-status status-${candidate.state.toLowerCase()}`}>{candidate.state}</span></td>
+                  <td>{candidate.quoteAgeMs === null ? '—' : `${Math.max(0, candidate.quoteAgeMs).toLocaleString()} ms`}</td>
+                  <td>{candidate.greeksAgeMs === null ? '—' : `${Math.max(0, Math.round(candidate.greeksAgeMs / 1000)).toLocaleString()} s`}</td>
+                  <td>{candidate.primaryBlocker?.code.replaceAll('_', ' ') ?? 'READY'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : <p>No candidate shelf has been built for this symbol.</p>}
+      <footer>
+        <span>Wave {trace.lineage.waveId?.slice(0, 12) ?? '—'}</span>
+        <span>Ticket {trace.lineage.armedTicketId?.slice(0, 12) ?? '—'}</span>
+        <span>Order {trace.lineage.orderId?.slice(0, 12) ?? '—'}</span>
+        <span>Position {trace.lineage.positionId?.slice(0, 12) ?? '—'}</span>
+      </footer>
     </div>
   )
 }

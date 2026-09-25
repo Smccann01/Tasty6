@@ -47,8 +47,36 @@ describe('Cockpit', () => {
       staged: 0,
       blocked: 8,
       blockReasons: { MODELED_POP_BELOW_LIMIT: 4, NON_POSITIVE_EXPECTED_PNL: 4 },
+      decisionTraces: [{
+        schemaVersion: 1,
+        symbol: 'SPY',
+        observedAt: '2026-09-21T16:00:01Z',
+        disposition: 'CANDIDATE_BLOCKED',
+        stages: [
+          { lane: 'ATTENTION', stage: 'ATTACK', status: 'WAITING', enteredAt: '2026-09-21T16:00:00Z', lastEvaluatedAt: '2026-09-21T16:00:01Z', exitedAt: null, reasonCodes: ['NOT_IN_ATTACK_LANE'], facts: [], sourceIds: [], policyVersion: 'test-focus-v1' },
+          { lane: 'WAVE', stage: 'TRIGGERED', status: 'WAITING', enteredAt: '2026-09-21T16:00:00Z', lastEvaluatedAt: '2026-09-21T16:00:01Z', exitedAt: null, reasonCodes: ['PERSISTENCE_NOT_MET'], facts: [{ name: 'persistence', observed: 750, required: 1000, unit: 'ms', value: null }], sourceIds: ['trigger-1'], policyVersion: 'trigger-v1' },
+          { lane: 'WARM', stage: 'ARMED', status: 'BLOCKED', enteredAt: '2026-09-21T16:00:00Z', lastEvaluatedAt: '2026-09-21T16:00:01Z', exitedAt: null, reasonCodes: ['NO_FRESH_ARMED_TICKET'], facts: [], sourceIds: [], policyVersion: 'magazine-v1' },
+          { lane: 'FIRE', stage: 'FIRE_ELIGIBLE', status: 'NOT_REACHED', enteredAt: '2026-09-21T16:00:00Z', lastEvaluatedAt: '2026-09-21T16:00:01Z', exitedAt: null, reasonCodes: ['FIRE_GATE_NOT_REACHED'], facts: [], sourceIds: [], policyVersion: 'fire-v1' },
+          { lane: 'EXECUTION', stage: 'SUBMITTED', status: 'NOT_REACHED', enteredAt: '2026-09-21T16:00:00Z', lastEvaluatedAt: '2026-09-21T16:00:01Z', exitedAt: null, reasonCodes: ['SUBMISSION_NOT_REACHED'], facts: [], sourceIds: [], policyVersion: 'sim-v1' },
+        ],
+        recentTransitions: [],
+        candidates: [{
+          stagedCandidateId: 'staged-1', armedTicketId: null, direction: 'UP', structure: 'BULL_CALL_DEBIT', state: 'BLOCKED', quoteAgeMs: 1200, greeksAgeMs: 180000, considerAgeMs: 500, expectedNetEdge: 0.12,
+          blockers: [{ code: 'MODELED_POP_BELOW_LIMIT', class: 'POLICY', lane: 'WARM', stage: 'ARMED', facts: [], retryCondition: null, sourceId: 'staged-1', policyVersion: 'magazine-v1' }],
+          primaryBlocker: { code: 'MODELED_POP_BELOW_LIMIT', class: 'POLICY', lane: 'WARM', stage: 'ARMED', facts: [], retryCondition: null, sourceId: 'staged-1', policyVersion: 'magazine-v1' },
+        }],
+        blockers: [{ code: 'PERSISTENCE_NOT_MET', class: 'TRIGGER', lane: 'WAVE', stage: 'TRIGGERED', facts: [{ name: 'persistence', observed: 750, required: 1000, unit: 'ms', value: null }], retryCondition: 'WAIT_FOR_PERSISTENT_IGNITION', sourceId: 'trigger-1', policyVersion: 'trigger-v1' }],
+        primaryBlocker: { code: 'PERSISTENCE_NOT_MET', class: 'TRIGGER', lane: 'WAVE', stage: 'TRIGGERED', facts: [{ name: 'persistence', observed: 750, required: 1000, unit: 'ms', value: null }], retryCondition: 'WAIT_FOR_PERSISTENT_IGNITION', sourceId: 'trigger-1', policyVersion: 'trigger-v1' },
+        nextCondition: 'WAIT_FOR_PERSISTENT_IGNITION',
+        lineage: { sourceSnapshotId: 'snapshot-1', actionSnapshotId: null, waveId: null, magazineGenerationId: 'test-generation', stagedCandidateId: 'staged-1', armedTicketId: null, hotTriggerId: 'trigger-1', fireDecisionId: null, candidateId: null, orderId: null, positionId: null },
+        policyVersions: { trace: 'trace-v1' },
+        traceComplete: true,
+        authority: 'DIAGNOSTIC_READ_MODEL_NO_EXECUTION_AUTHORITY',
+      }],
       warmBuildInFlight: false,
       warmBuildFailures: 0,
+      pendingTraceAudits: 0,
+      traceAuditOverflows: 0,
       medianRawCrossingToQualifiedMs: null,
       p95IngestToDecisionMs: null,
       p99HotEvaluationMicros: null,
@@ -62,8 +90,11 @@ describe('Cockpit', () => {
     view.controlPlane = control
     expect(parseAuthoritativeView(view).controlPlane?.fastEntry?.blockReasons.MODELED_POP_BELOW_LIMIT).toBe(4)
     render(<Cockpit control={control} positions={[]} onClose={() => undefined} />)
-    expect(screen.getByText('MODELED POP BELOW LIMIT')).toBeInTheDocument()
+    expect(screen.getAllByText('MODELED POP BELOW LIMIT').length).toBeGreaterThan(0)
     expect(screen.getByText('NON POSITIVE EXPECTED PNL')).toBeInTheDocument()
+    expect(screen.getByText('Why no trade? · authoritative decision trace')).toBeInTheDocument()
+    expect(screen.getAllByText('PERSISTENCE NOT MET').length).toBeGreaterThan(0)
+    expect(screen.getByText('persistence: 750 / 1,000 ms')).toBeInTheDocument()
   })
 
   it('queues an audited pause with the published operator endpoint', async () => {

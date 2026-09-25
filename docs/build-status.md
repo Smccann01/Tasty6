@@ -2,6 +2,23 @@
 
 Acceptance gates are recorded here. A later failure or contract change reopens affected gates.
 
+## 2026-09-24 Authoritative why-no-trade decision trace
+
+- Added `FAST_WAVE_DECISION_TRACE_V1`, a no-authority read model correlating Action Hunter, the warm
+  magazine, Wave/hot trigger, fire gate, SIM order, and position-manager lineage.
+- The runtime now retains ordinary hot-trigger `HOLD` observations, including score and current vs
+  required persistence, instead of recording only qualified fires or position exits.
+- Every focused or magazine symbol publishes parallel lane states, exact blockers, retry condition,
+  candidate quote/Greek/consider ages, policy versions, and bounded transition history.
+- Specific candidate and final-consider reasons remain visible; a generic aggregate rejection never
+  replaces them. Source/feed health is separate from strategy-policy rejection.
+- Change-only `FAST_WAVE_DECISION_TRACE` evidence is drained to `fast-entry.t6j` on the warm clock.
+  Trace audit overflow is visible and cannot delay a fire tick.
+- The cockpit now has an operator-facing **Why no trade?** table and candidate-shelf drill-down.
+  The browser strictly validates and renders the backend contract without computing decisions.
+- Full Rust workspace/all-target tests, strict workspace Clippy, all 107 UI tests, and the production
+  UI build pass.
+
 ## 2026-09-24 Calibration stability and pre-ignition structure repair
 
 - Direction calibration is now compiled from raw probabilities with at most one observation per

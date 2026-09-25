@@ -68,6 +68,9 @@ use tasty6_tastycast::{
 use tasty6_wave::{
     ActionHunterPolicy, ActionScore, ActionSnapshot, ArmBlockReason, ArmResult, ArmedTicket,
     AttackDisposition as WaveAttackDisposition, CachedVeto, ConsiderSnapshot, ContractLegRef,
+    DECISION_TRACE_POLICY_VERSION, DecisionBlockerClass, DecisionCandidateTrace,
+    DecisionTraceBlocker, DecisionTraceFact, DecisionTraceLane, DecisionTraceReducer,
+    DecisionTraceStage, DecisionTraceStageView, DecisionTraceStatus, DecisionTraceView,
     Direction as WaveDirection, DynamicFireState, FAST_WAVE_AUTHORITY, FIRE_POLICY_VERSION,
     FastEntryLatencyMetrics, FastWaveActivation, FireDecision, FireDisposition, FireGatePolicy,
     FlowPersistence, FocusAllocation, FocusPolicy, HOT_TRIGGER_VERSION, HotFeatureSample,
@@ -108,6 +111,7 @@ const ADMISSION_EXPLORATION_POP_CEILING: f64 = 0.55;
 const FAST_WAVE_RUNTIME_VERSION: &str = "FAST_WAVE_RUNTIME_V2_TWO_CLOCK";
 const FAST_WAVE_DECISION_HISTORY_LIMIT: usize = 256;
 const FAST_WAVE_PENDING_AUDIT_LIMIT: usize = 4_096;
+const FAST_WAVE_TRACE_SYMBOL_LIMIT: usize = 32;
 
 const fn arm_block_reason_code(reason: &ArmBlockReason) -> &'static str {
     match reason {
@@ -121,6 +125,163 @@ const fn arm_block_reason_code(reason: &ArmBlockReason) -> &'static str {
         ArmBlockReason::GreeksStale => "GREEKS_STALE",
         ArmBlockReason::ConsiderStale => "CONSIDER_STALE",
     }
+}
+
+fn decision_blocker_class(code: &str) -> DecisionBlockerClass {
+    if matches!(
+        code,
+        "SOURCE_STALE"
+            | "ENGINE_RECOVERING"
+            | "NEW_SIM_ENTRIES_PAUSED"
+            | "FAST_AUDIT_QUEUE_OVERFLOW"
+    ) {
+        DecisionBlockerClass::System
+    } else if matches!(
+        code,
+        "QUOTE_STALE"
+            | "GREEKS_STALE"
+            | "CONSIDER_STALE"
+            | "FUTURE_TIMESTAMP"
+            | "TASTYCAST_VETO_STALE"
+            | "TASTYCAST_ABSTAIN_OR_DATA_FAIL"
+    ) {
+        DecisionBlockerClass::Data
+    } else if matches!(
+        code,
+        "NOT_IN_WATCH_LANE" | "NOT_IN_HOT_LANE" | "NOT_IN_ATTACK_LANE"
+    ) {
+        DecisionBlockerClass::Attention
+    } else if matches!(
+        code,
+        "MAGAZINE_BUILD_IN_FLIGHT"
+            | "NO_CANDIDATE_BUILT"
+            | "NO_FRESH_ARMED_TICKET"
+            | "TICKET_EXPIRED"
+            | "EMPTY_LEGS"
+            | "DIRECTION_MISSING"
+    ) {
+        DecisionBlockerClass::Warm
+    } else if matches!(
+        code,
+        "PERSISTENCE_NOT_MET" | "TRIGGER_HOLD" | "NO_ACTIVE_WAVE"
+    ) {
+        DecisionBlockerClass::Trigger
+    } else if matches!(
+        code,
+        "RISK_CLOSED"
+            | "CONSIDER_RECHECK_FAILED"
+            | "MAXIMUM_OPEN_POSITIONS_REACHED"
+            | "DAILY_ORDER_LIMIT_REACHED"
+            | "DAILY_LOSS_LIMIT_REACHED"
+            | "SYMBOL_COOLDOWN_ACTIVE"
+            | "SYMBOL_ALREADY_PENDING_OR_OPEN"
+            | "PORTFOLIO_DEFINED_RISK_LIMIT_REACHED"
+            | "CANDIDATE_MAXIMUM_LOSS_ABOVE_LIMIT"
+    ) {
+        DecisionBlockerClass::Risk
+    } else if matches!(
+        code,
+        "LATE_WAVE_NO_TRADE"
+            | "REMAINING_EXCURSION_INSUFFICIENT"
+            | "TICKET_TRIGGER_MISMATCH"
+            | "WAVE_ALREADY_FIRED"
+    ) {
+        DecisionBlockerClass::Fire
+    } else if matches!(
+        code,
+        "FINAL_CONSIDER_REJECTED" | "ORDER_REJECTED" | "ORDER_CANCELLED" | "ORDER_EXPIRED"
+    ) {
+        DecisionBlockerClass::Execution
+    } else {
+        DecisionBlockerClass::Policy
+    }
+}
+
+const fn blocker_priority(class: DecisionBlockerClass) -> u8 {
+    match class {
+        DecisionBlockerClass::System => 0,
+        DecisionBlockerClass::Data => 1,
+        DecisionBlockerClass::Attention => 2,
+        DecisionBlockerClass::Warm => 3,
+        DecisionBlockerClass::Policy => 4,
+        DecisionBlockerClass::Trigger => 5,
+        DecisionBlockerClass::Fire => 6,
+        DecisionBlockerClass::Risk => 7,
+        DecisionBlockerClass::Execution => 8,
+    }
+}
+
+fn retry_condition(code: &str) -> Option<String> {
+    let condition = match code {
+        "SOURCE_STALE" | "ENGINE_RECOVERING" => "WAIT_FOR_LIVE_SOURCE",
+        "QUOTE_STALE" => "WAIT_FOR_FRESH_QUOTE",
+        "GREEKS_STALE" => "WAIT_FOR_PROVIDER_GREEKS",
+        "CONSIDER_STALE" => "WAIT_FOR_WARM_PRECLEAR",
+        "CACHED_VETO_CLOSED" | "TASTYCAST_ABSTAIN_OR_DATA_FAIL" => {
+            "WAIT_FOR_HEALTHY_CACHED_ACCEPTANCE"
+        }
+        "NOT_IN_WATCH_LANE" | "NOT_IN_HOT_LANE" | "NOT_IN_ATTACK_LANE" => "WAIT_FOR_ACTION_SCORE",
+        "MAGAZINE_BUILD_IN_FLIGHT" | "NO_CANDIDATE_BUILT" => "WAIT_FOR_WARM_BUILD",
+        "NO_FRESH_ARMED_TICKET" | "TICKET_EXPIRED" => "WAIT_FOR_FRESH_ARMED_TICKET",
+        "PERSISTENCE_NOT_MET" | "TRIGGER_HOLD" | "NO_ACTIVE_WAVE" => "WAIT_FOR_PERSISTENT_IGNITION",
+        "LATE_WAVE_NO_TRADE" => "WAIT_FOR_NEXT_WAVE",
+        "REMAINING_EXCURSION_INSUFFICIENT" => "WAIT_FOR_SUFFICIENT_REMAINING_MOVE",
+        "SYMBOL_COOLDOWN_ACTIVE" => "WAIT_FOR_SYMBOL_COOLDOWN",
+        "SYMBOL_ALREADY_PENDING_OR_OPEN" => "WAIT_FOR_SYMBOL_TO_CLEAR",
+        "MAXIMUM_OPEN_POSITIONS_REACHED" => "WAIT_FOR_POSITION_SLOT",
+        "DAILY_ORDER_LIMIT_REACHED" | "DAILY_LOSS_LIMIT_REACHED" => "WAIT_FOR_NEXT_SESSION",
+        _ => return None,
+    };
+    Some(condition.to_owned())
+}
+
+fn decision_blocker(
+    code: impl Into<String>,
+    lane: DecisionTraceLane,
+    stage: DecisionTraceStage,
+    facts: Vec<DecisionTraceFact>,
+    source_id: Option<String>,
+    policy_version: impl Into<String>,
+) -> DecisionTraceBlocker {
+    let code = code.into();
+    DecisionTraceBlocker {
+        class: decision_blocker_class(&code),
+        retry_condition: retry_condition(&code),
+        code,
+        lane,
+        stage,
+        facts,
+        source_id,
+        policy_version: policy_version.into(),
+    }
+}
+
+fn primary_blocker(blockers: &[DecisionTraceBlocker]) -> Option<DecisionTraceBlocker> {
+    blockers
+        .iter()
+        .min_by_key(|blocker| {
+            let generic_penalty = u8::from(matches!(
+                blocker.code.as_str(),
+                "CONSIDER_RECHECK_FAILED"
+                    | "RISK_CLOSED"
+                    | "FINAL_CONSIDER_REJECTED"
+                    | "NO_ELIGIBLE_CANDIDATE"
+            ));
+            (
+                blocker_priority(blocker.class),
+                generic_penalty,
+                blocker.code.clone(),
+            )
+        })
+        .cloned()
+}
+
+fn trace_u64(value: u64) -> f64 {
+    f64::from(u32::try_from(value).unwrap_or(u32::MAX))
+}
+
+fn trace_i64(value: i64) -> f64 {
+    f64::from(i32::try_from(value).unwrap_or(if value < 0 { i32::MIN } else { i32::MAX }))
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -926,11 +1087,102 @@ struct FastRuntimeDecision {
     hot_evaluation_micros: u64,
 }
 
+fn candidate_decision_trace(
+    candidate: &StagedCandidate,
+    armed_ticket_id: Option<String>,
+    state: &str,
+    reasons: &[ArmBlockReason],
+    now: DateTime<Utc>,
+) -> DecisionCandidateTrace {
+    let mut codes = Vec::new();
+    for reason in reasons {
+        if *reason == ArmBlockReason::ConsiderRejected
+            && !candidate.consider.reason_codes.is_empty()
+        {
+            codes.extend(candidate.consider.reason_codes.iter().cloned());
+        } else {
+            codes.push(arm_block_reason_code(reason).to_owned());
+        }
+    }
+    if state == "EXPIRED" {
+        codes.push("TICKET_EXPIRED".to_owned());
+    }
+    codes.sort();
+    codes.dedup();
+    let source_id = Some(candidate.staged_candidate_id.to_string());
+    let blockers = codes
+        .into_iter()
+        .map(|code| {
+            decision_blocker(
+                code,
+                DecisionTraceLane::Warm,
+                DecisionTraceStage::Armed,
+                Vec::new(),
+                source_id.clone(),
+                candidate.policy_version.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let quote_age_ms = candidate
+        .legs
+        .iter()
+        .map(|leg| (now - leg.quote_observed_at).num_milliseconds())
+        .max();
+    let greeks_age_ms = candidate
+        .legs
+        .iter()
+        .map(|leg| (now - leg.greeks_observed_at).num_milliseconds())
+        .max();
+    DecisionCandidateTrace {
+        staged_candidate_id: candidate.staged_candidate_id.to_string(),
+        armed_ticket_id,
+        direction: format!("{:?}", candidate.direction).to_ascii_uppercase(),
+        structure: candidate.structure.clone(),
+        state: state.to_owned(),
+        quote_age_ms,
+        greeks_age_ms,
+        consider_age_ms: (now - candidate.consider.evaluated_at).num_milliseconds(),
+        expected_net_edge: candidate.expected_net_edge,
+        primary_blocker: primary_blocker(&blockers),
+        blockers,
+    }
+}
+
+fn decision_trace_signature(trace: &DecisionTraceView) -> Result<[u8; 32]> {
+    let stable = json!({
+        "symbol": trace.symbol,
+        "disposition": trace.disposition,
+        "primaryBlocker": trace.primary_blocker.as_ref().map(|blocker| &blocker.code),
+        "nextCondition": trace.next_condition,
+        "stages": trace.stages.iter().map(|stage| (
+            stage.lane,
+            stage.stage,
+            stage.status,
+            &stage.reason_codes,
+        )).collect::<Vec<_>>(),
+        "candidates": trace.candidates.iter().map(|candidate| (
+            &candidate.direction,
+            &candidate.structure,
+            &candidate.state,
+            candidate.primary_blocker.as_ref().map(|blocker| &blocker.code),
+        )).collect::<Vec<_>>(),
+        "lineage": {
+            "waveId": &trace.lineage.wave_id,
+            "fireDecisionId": &trace.lineage.fire_decision_id,
+            "orderId": &trace.lineage.order_id,
+            "positionId": &trace.lineage.position_id,
+        },
+        "complete": trace.trace_complete,
+    });
+    Ok(Sha256::digest(serde_json::to_vec(&stable)?).into())
+}
+
 struct FastEntryRuntime {
     generation: u64,
     magazine: Option<MagazineSnapshot>,
     entries: BTreeMap<String, FastMagazineEntry>,
     trigger: HotTriggerEngine,
+    latest_triggers: BTreeMap<String, HotTrigger>,
     prices: BTreeMap<String, VecDeque<PriceSample>>,
     flows: BTreeMap<String, VecDeque<FastFlowBucket>>,
     decisions: VecDeque<FastRuntimeDecision>,
@@ -951,6 +1203,11 @@ struct FastEntryRuntime {
     action_scores: BTreeMap<String, ActionScore>,
     focus: Option<FocusAllocation>,
     oi_landscapes: BTreeMap<String, OiLandscape>,
+    decision_trace_reducer: DecisionTraceReducer,
+    decision_traces: Vec<DecisionTraceView>,
+    decision_trace_signatures: BTreeMap<String, [u8; 32]>,
+    pending_trace_audits: VecDeque<(SessionId, DecisionTraceView)>,
+    trace_audit_overflows: u64,
 }
 
 impl Default for FastEntryRuntime {
@@ -960,6 +1217,7 @@ impl Default for FastEntryRuntime {
             magazine: None,
             entries: BTreeMap::new(),
             trigger: HotTriggerEngine::new(HotTriggerPolicy::default()),
+            latest_triggers: BTreeMap::new(),
             prices: BTreeMap::new(),
             flows: BTreeMap::new(),
             decisions: VecDeque::with_capacity(FAST_WAVE_DECISION_HISTORY_LIMIT),
@@ -980,6 +1238,11 @@ impl Default for FastEntryRuntime {
             action_scores: BTreeMap::new(),
             focus: None,
             oi_landscapes: BTreeMap::new(),
+            decision_trace_reducer: DecisionTraceReducer::default(),
+            decision_traces: Vec::new(),
+            decision_trace_signatures: BTreeMap::new(),
+            pending_trace_audits: VecDeque::new(),
+            trace_audit_overflows: 0,
         }
     }
 }
@@ -4419,6 +4682,18 @@ impl SessionEngine {
                 .append(&JournalRecord::from_event(&envelope)?)?;
             self.fast_entry_events = self.fast_entry_events.saturating_add(1);
         }
+        while let Some((session_id, trace)) = self.fast_entry.pending_trace_audits.pop_front() {
+            let envelope = self.derived_event(
+                session_id,
+                "FAST_WAVE_DECISION_TRACE",
+                trace.observed_at,
+                self.runtime_config_hash.clone(),
+                &trace,
+            )?;
+            self.fast_entry_journal
+                .append(&JournalRecord::from_event(&envelope)?)?;
+            self.fast_entry_events = self.fast_entry_events.saturating_add(1);
+        }
         Ok(())
     }
 
@@ -4560,6 +4835,10 @@ impl SessionEngine {
         }
         let trigger_started = Instant::now();
         let trigger = self.fast_entry.trigger.observe(&sample);
+        self.fast_entry
+            .latest_triggers
+            .insert(symbol.clone(), trigger.clone());
+        self.dirty = true;
         self.performance
             .record("fast_hot_trigger", trigger_started.elapsed());
         let wave_evaluation = self
@@ -5534,6 +5813,8 @@ impl SessionEngine {
             )?;
         }
         let research_trades = self.merged_research_trades()?;
+        self.refresh_decision_traces(now, freshness_ms, connected)?;
+        self.flush_fast_warm_evidence()?;
         if self.research_trade_ledger_file.is_some() {
             let pruned = self.simulation.prune_archived_closed_positions();
             self.performance
@@ -5648,6 +5929,7 @@ impl SessionEngine {
                 "actionScores": self.fast_entry.action_scores,
                 "oiLandscapes": self.fast_entry.oi_landscapes,
                 "recentDecisions": self.fast_entry.decisions,
+                "decisionTraces": self.fast_entry.decision_traces,
                 "fireDecisions": self.fast_entry.fire_decisions,
                 "shadowEligible": self.fast_entry.shadow_eligible,
                 "simSubmissions": self.fast_entry.sim_submissions,
@@ -5661,6 +5943,8 @@ impl SessionEngine {
                 "warmAuditPending": self.fast_entry.warm_audit_pending,
                 "pendingDecisionJournals": self.fast_entry.pending_decisions.len(),
                 "auditOverflows": self.fast_entry.audit_overflows,
+                "pendingTraceAudits": self.fast_entry.pending_trace_audits.len(),
+                "traceAuditOverflows": self.fast_entry.trace_audit_overflows,
                 "generatedAt": now,
             }),
         )?;
@@ -5706,6 +5990,8 @@ impl SessionEngine {
                 "fast_oi_landscape_symbols": self.fast_entry.oi_landscapes.len(),
                 "fast_pending_decision_journals": self.fast_entry.pending_decisions.len(),
                 "fast_audit_overflows": self.fast_entry.audit_overflows,
+                "fast_pending_trace_audits": self.fast_entry.pending_trace_audits.len(),
+                "fast_trace_audit_overflows": self.fast_entry.trace_audit_overflows,
                 "recovery_mover_events_suppressed": self.recovery_mover_events_suppressed,
                 "recovery_prediction_events_suppressed": self.recovery_prediction_events_suppressed,
                 "recovery_source_events_skipped": self.recovery_source_events_skipped,
@@ -5798,6 +6084,914 @@ impl SessionEngine {
         self.last_published_simulation_active = Some(simulation_active);
         self.dirty = false;
         Ok(())
+    }
+
+    fn refresh_decision_traces(
+        &mut self,
+        now: DateTime<Utc>,
+        freshness_ms: u64,
+        connected: bool,
+    ) -> Result<()> {
+        let mut symbols = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut push = |symbol: &str| {
+            let normalized = symbol.to_ascii_uppercase();
+            if seen.insert(normalized.clone()) {
+                symbols.push(normalized);
+            }
+        };
+        for state in self
+            .simulation
+            .positions
+            .values()
+            .filter(|state| state.position.status != PositionStatus::Closed)
+        {
+            push(&state.position.symbol);
+        }
+        push(&self.primary_symbol);
+        if let Some(focus) = &self.fast_entry.focus {
+            for symbol in focus
+                .attack
+                .iter()
+                .chain(focus.hot.iter())
+                .chain(focus.watch.iter())
+            {
+                push(symbol);
+            }
+        }
+        if let Some(magazine) = &self.fast_entry.magazine {
+            for symbol in magazine
+                .tickets
+                .iter()
+                .map(|item| item.candidate.symbol.as_str())
+                .chain(
+                    magazine
+                        .staged
+                        .iter()
+                        .map(|item| item.candidate.symbol.as_str()),
+                )
+                .chain(
+                    magazine
+                        .blocked
+                        .iter()
+                        .map(|item| item.candidate.symbol.as_str()),
+                )
+            {
+                push(symbol);
+            }
+        }
+        for symbol in self.fast_entry.latest_triggers.keys() {
+            push(symbol);
+        }
+        symbols.truncate(FAST_WAVE_TRACE_SYMBOL_LIMIT);
+        let active_symbols = symbols.iter().cloned().collect::<BTreeSet<_>>();
+        self.fast_entry
+            .latest_triggers
+            .retain(|symbol, _| active_symbols.contains(symbol));
+        self.fast_entry
+            .decision_trace_signatures
+            .retain(|symbol, _| active_symbols.contains(symbol));
+
+        let mut reducer = std::mem::take(&mut self.fast_entry.decision_trace_reducer);
+        reducer.retain_symbols(&active_symbols);
+        let traces = symbols
+            .iter()
+            .map(|symbol| {
+                self.build_decision_trace(symbol, now, freshness_ms, connected, &mut reducer)
+            })
+            .collect();
+        if let Some(session_id) = self.last_session_id {
+            for trace in &traces {
+                let signature = decision_trace_signature(trace)?;
+                if self.fast_entry.decision_trace_signatures.get(&trace.symbol) != Some(&signature)
+                {
+                    self.fast_entry
+                        .decision_trace_signatures
+                        .insert(trace.symbol.clone(), signature);
+                    if self.fast_entry.pending_trace_audits.len() >= FAST_WAVE_PENDING_AUDIT_LIMIT {
+                        let _ = self.fast_entry.pending_trace_audits.pop_front();
+                        self.fast_entry.trace_audit_overflows =
+                            self.fast_entry.trace_audit_overflows.saturating_add(1);
+                        self.performance.increment("fast_trace_audit_overflow", 1);
+                    }
+                    self.fast_entry
+                        .pending_trace_audits
+                        .push_back((session_id, trace.clone()));
+                }
+            }
+        }
+        self.fast_entry.decision_trace_reducer = reducer;
+        self.fast_entry.decision_traces = traces;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn build_decision_trace(
+        &self,
+        symbol: &str,
+        now: DateTime<Utc>,
+        freshness_ms: u64,
+        connected: bool,
+        reducer: &mut DecisionTraceReducer,
+    ) -> DecisionTraceView {
+        let mut trace = DecisionTraceView::empty(symbol, now);
+        let focus = self.fast_entry.focus.as_ref();
+        let watched = focus.is_some_and(|focus| focus.watch.iter().any(|item| item == symbol));
+        let hot = focus.is_some_and(|focus| focus.hot.iter().any(|item| item == symbol));
+        let attacked = focus.is_some_and(|focus| focus.attack.iter().any(|item| item == symbol));
+        let action = self.fast_entry.action_scores.get(symbol);
+        let open_symbol = self.simulation.positions.values().any(|state| {
+            state.position.symbol == symbol && state.position.status != PositionStatus::Closed
+        });
+        let attention_at = action.map_or(now, |score| score.observed_at);
+        let focus_policy = FocusPolicy::default();
+
+        let mut stages = Vec::new();
+        let mut add_stage = |stage: DecisionTraceStageView| {
+            stages.push(reducer.reduce_stage(symbol, stage));
+        };
+        add_stage(DecisionTraceStageView::new(
+            DecisionTraceLane::System,
+            DecisionTraceStage::SourceHealth,
+            if connected && !self.recovering_from_source_history {
+                DecisionTraceStatus::Passed
+            } else {
+                DecisionTraceStatus::Blocked
+            },
+            self.last_snapshot_at.unwrap_or(now),
+            vec![if connected {
+                "SOURCE_HEALTHY".to_owned()
+            } else {
+                "SOURCE_STALE".to_owned()
+            }],
+            vec![DecisionTraceFact::numeric(
+                "sourceAge",
+                trace_u64(freshness_ms),
+                30_000.0,
+                "ms",
+            )],
+            self.last_session_id
+                .map(|session| vec![session.to_string()])
+                .unwrap_or_default(),
+            "SESSION_SOURCE_HEALTH_V1",
+        ));
+        add_stage(DecisionTraceStageView::new(
+            DecisionTraceLane::Attention,
+            DecisionTraceStage::Discovered,
+            DecisionTraceStatus::Passed,
+            attention_at,
+            vec!["SYMBOL_DISCOVERED".to_owned()],
+            Vec::new(),
+            action
+                .map(|score| vec![score.action_snapshot_id.to_string()])
+                .unwrap_or_default(),
+            action.map_or("ACTION_HUNTER_V1", |score| &score.scoring_version),
+        ));
+        let action_score = action.map_or(0.0, |score| score.score);
+        add_stage(DecisionTraceStageView::new(
+            DecisionTraceLane::Attention,
+            DecisionTraceStage::Watched,
+            if watched || hot || attacked || open_symbol {
+                DecisionTraceStatus::Passed
+            } else {
+                DecisionTraceStatus::Waiting
+            },
+            attention_at,
+            vec![if watched || hot || attacked || open_symbol {
+                "WATCH_LANE_REACHED".to_owned()
+            } else {
+                "NOT_IN_WATCH_LANE".to_owned()
+            }],
+            vec![DecisionTraceFact::numeric(
+                "actionScore",
+                action_score,
+                focus_policy.watch_minimum_score,
+                "score",
+            )],
+            Vec::new(),
+            &focus_policy.allocator_version,
+        ));
+        add_stage(DecisionTraceStageView::new(
+            DecisionTraceLane::Attention,
+            DecisionTraceStage::Hot,
+            if hot || attacked || open_symbol {
+                DecisionTraceStatus::Ready
+            } else {
+                DecisionTraceStatus::Waiting
+            },
+            attention_at,
+            vec![if hot || attacked || open_symbol {
+                "HOT_LANE_REACHED".to_owned()
+            } else {
+                "NOT_IN_HOT_LANE".to_owned()
+            }],
+            vec![DecisionTraceFact::numeric(
+                "actionScore",
+                action_score,
+                focus_policy.hot_minimum_score,
+                "score",
+            )],
+            Vec::new(),
+            &focus_policy.allocator_version,
+        ));
+        add_stage(DecisionTraceStageView::new(
+            DecisionTraceLane::Attention,
+            DecisionTraceStage::Attack,
+            if attacked || open_symbol {
+                DecisionTraceStatus::Ready
+            } else {
+                DecisionTraceStatus::Waiting
+            },
+            attention_at,
+            vec![if attacked || open_symbol {
+                "ATTACK_LANE_REACHED".to_owned()
+            } else {
+                "NOT_IN_ATTACK_LANE".to_owned()
+            }],
+            vec![DecisionTraceFact::numeric(
+                "actionScore",
+                action_score,
+                focus_policy.attack_minimum_score,
+                "score",
+            )],
+            Vec::new(),
+            &focus_policy.allocator_version,
+        ));
+
+        let mut candidate_traces = Vec::new();
+        let mut magazine_at = now;
+        let mut generation_id = None;
+        if let Some(magazine) = &self.fast_entry.magazine {
+            magazine_at = magazine.built_at;
+            generation_id = Some(magazine.generation_id.to_string());
+            for ticket in magazine
+                .tickets
+                .iter()
+                .filter(|ticket| ticket.candidate.symbol == symbol)
+            {
+                candidate_traces.push(candidate_decision_trace(
+                    &ticket.candidate,
+                    Some(ticket.armed_ticket_id.to_string()),
+                    if now <= ticket.armed_until {
+                        "ARMED"
+                    } else {
+                        "EXPIRED"
+                    },
+                    &[],
+                    now,
+                ));
+            }
+            for item in magazine
+                .staged
+                .iter()
+                .filter(|item| item.candidate.symbol == symbol)
+            {
+                candidate_traces.push(candidate_decision_trace(
+                    &item.candidate,
+                    None,
+                    "STAGED",
+                    &item.reasons,
+                    now,
+                ));
+            }
+            for item in magazine
+                .blocked
+                .iter()
+                .filter(|item| item.candidate.symbol == symbol)
+            {
+                candidate_traces.push(candidate_decision_trace(
+                    &item.candidate,
+                    None,
+                    "BLOCKED",
+                    &item.reasons,
+                    now,
+                ));
+            }
+        }
+        candidate_traces.sort_by(|left, right| {
+            left.state
+                .cmp(&right.state)
+                .then_with(|| left.direction.cmp(&right.direction))
+                .then_with(|| left.structure.cmp(&right.structure))
+        });
+        let candidate_count = candidate_traces.len();
+        let armed_count = candidate_traces
+            .iter()
+            .filter(|candidate| candidate.state == "ARMED")
+            .count();
+        add_stage(DecisionTraceStageView::new(
+            DecisionTraceLane::Warm,
+            DecisionTraceStage::CandidateBuilt,
+            if candidate_count > 0 {
+                DecisionTraceStatus::Passed
+            } else if self.fast_entry.warm_job.is_some() {
+                DecisionTraceStatus::Waiting
+            } else {
+                DecisionTraceStatus::Blocked
+            },
+            magazine_at,
+            vec![if candidate_count > 0 {
+                "CANDIDATES_BUILT".to_owned()
+            } else if self.fast_entry.warm_job.is_some() {
+                "MAGAZINE_BUILD_IN_FLIGHT".to_owned()
+            } else {
+                "NO_CANDIDATE_BUILT".to_owned()
+            }],
+            vec![DecisionTraceFact::text(
+                "candidateCount",
+                candidate_count.to_string(),
+            )],
+            generation_id.iter().cloned().collect(),
+            MAGAZINE_POLICY_VERSION,
+        ));
+        add_stage(DecisionTraceStageView::new(
+            DecisionTraceLane::Warm,
+            DecisionTraceStage::Staged,
+            if candidate_count > 0 {
+                DecisionTraceStatus::Passed
+            } else {
+                DecisionTraceStatus::NotReached
+            },
+            magazine_at,
+            vec![if candidate_count > 0 {
+                "CANDIDATE_SHELVES_PRESENT".to_owned()
+            } else {
+                "NO_CANDIDATE_SHELF".to_owned()
+            }],
+            Vec::new(),
+            generation_id.iter().cloned().collect(),
+            MAGAZINE_POLICY_VERSION,
+        ));
+        add_stage(DecisionTraceStageView::new(
+            DecisionTraceLane::Warm,
+            DecisionTraceStage::Armed,
+            if armed_count > 0 {
+                DecisionTraceStatus::Ready
+            } else if candidate_count > 0 {
+                DecisionTraceStatus::Blocked
+            } else {
+                DecisionTraceStatus::NotReached
+            },
+            magazine_at,
+            vec![if armed_count > 0 {
+                "FRESH_ARMED_TICKET_AVAILABLE".to_owned()
+            } else if candidate_count > 0 {
+                "NO_FRESH_ARMED_TICKET".to_owned()
+            } else {
+                "ARMING_NOT_REACHED".to_owned()
+            }],
+            vec![DecisionTraceFact::text(
+                "armedCount",
+                armed_count.to_string(),
+            )],
+            candidate_traces
+                .iter()
+                .filter_map(|candidate| candidate.armed_ticket_id.clone())
+                .collect(),
+            MAGAZINE_POLICY_VERSION,
+        ));
+
+        let wave_evaluation = self
+            .fast_entry
+            .warm_projections
+            .get(symbol)
+            .and_then(|warmed| warmed.projection.wave_trader.as_ref())
+            .and_then(|value| serde_json::from_value::<WaveEvaluation>(value.clone()).ok());
+        let wave_active = wave_evaluation
+            .as_ref()
+            .is_some_and(|evaluation| evaluation.wave.state.is_active());
+        let wave_at = wave_evaluation
+            .as_ref()
+            .map_or(now, |evaluation| evaluation.wave.observed_at);
+        add_stage(DecisionTraceStageView::new(
+            DecisionTraceLane::Wave,
+            DecisionTraceStage::WaveDetected,
+            if wave_active {
+                DecisionTraceStatus::Passed
+            } else {
+                DecisionTraceStatus::Waiting
+            },
+            wave_at,
+            wave_evaluation.as_ref().map_or_else(
+                || vec!["NO_ACTIVE_WAVE".to_owned()],
+                |evaluation| evaluation.wave.reason_codes.clone(),
+            ),
+            wave_evaluation
+                .as_ref()
+                .map_or_else(Vec::new, |evaluation| {
+                    vec![DecisionTraceFact::text(
+                        "waveState",
+                        format!("{:?}", evaluation.wave.state).to_ascii_uppercase(),
+                    )]
+                }),
+            wave_evaluation
+                .as_ref()
+                .and_then(|evaluation| evaluation.wave.wave_id)
+                .map(|wave_id| vec![wave_id.to_string()])
+                .unwrap_or_default(),
+            wave_evaluation
+                .as_ref()
+                .map_or("WAVE_DETECTOR_V1", |evaluation| {
+                    evaluation.wave.detector_version.as_str()
+                }),
+        ));
+
+        let trigger = self.fast_entry.latest_triggers.get(symbol);
+        let trigger_policy = HotTriggerPolicy::default();
+        let trigger_fired = trigger.is_some_and(|trigger| {
+            matches!(
+                trigger.action,
+                tasty6_wave::HotTriggerAction::FireUp | tasty6_wave::HotTriggerAction::FireDown
+            )
+        });
+        let trigger_at = trigger.map_or(now, |trigger| trigger.observed_at);
+        add_stage(DecisionTraceStageView::new(
+            DecisionTraceLane::Wave,
+            DecisionTraceStage::Triggered,
+            if trigger_fired {
+                DecisionTraceStatus::Ready
+            } else {
+                DecisionTraceStatus::Waiting
+            },
+            trigger_at,
+            trigger.map_or_else(
+                || vec!["PERSISTENCE_NOT_MET".to_owned()],
+                |trigger| trigger.reason_codes.clone(),
+            ),
+            vec![
+                DecisionTraceFact::numeric(
+                    "triggerScore",
+                    trigger.map_or(0.0, |trigger| trigger.score.abs()),
+                    trigger_policy.fire_score,
+                    "score",
+                ),
+                DecisionTraceFact::numeric(
+                    "persistence",
+                    trigger.map_or(0.0, |trigger| trace_i64(trigger.persistence_ms.max(0))),
+                    trace_i64(trigger_policy.persistence_ms),
+                    "ms",
+                ),
+            ],
+            trigger
+                .map(|trigger| vec![trigger.hot_trigger_id.to_string()])
+                .unwrap_or_default(),
+            HOT_TRIGGER_VERSION,
+        ));
+
+        let latest_decision = self
+            .fast_entry
+            .decisions
+            .iter()
+            .rev()
+            .find(|decision| decision.trigger.symbol == symbol);
+        let fire = latest_decision.and_then(|decision| decision.fire.as_ref());
+        let submitted_by_fast_path = latest_decision.is_some_and(|decision| decision.submitted);
+        add_stage(DecisionTraceStageView::new(
+            DecisionTraceLane::Fire,
+            DecisionTraceStage::FireEligible,
+            match fire.map(|decision| decision.disposition) {
+                Some(FireDisposition::FireSim)
+                    if !latest_decision.is_some_and(|decision| {
+                        decision
+                            .runtime_reasons
+                            .iter()
+                            .any(|reason| reason == "FINAL_CONSIDER_REJECTED")
+                    }) =>
+                {
+                    DecisionTraceStatus::Ready
+                }
+                Some(FireDisposition::FireSim | FireDisposition::Hold) => {
+                    DecisionTraceStatus::Blocked
+                }
+                None => DecisionTraceStatus::NotReached,
+            },
+            fire.map_or(trigger_at, |decision| decision.decided_at),
+            fire.map_or_else(
+                || vec!["FIRE_GATE_NOT_REACHED".to_owned()],
+                |decision| decision.reason_codes.clone(),
+            ),
+            fire.map_or_else(Vec::new, |decision| {
+                vec![DecisionTraceFact::numeric(
+                    "decisionLatency",
+                    trace_i64(decision.decision_latency_ms),
+                    100.0,
+                    "ms",
+                )]
+            }),
+            fire.map(|decision| vec![decision.fire_decision_id.to_string()])
+                .unwrap_or_default(),
+            FIRE_POLICY_VERSION,
+        ));
+
+        let latest_order = self
+            .simulation
+            .orders
+            .iter()
+            .filter(|(_, order)| order.symbol == symbol)
+            .filter_map(|(order_id, order)| {
+                order.events.last().map(|event| (order_id, order, event))
+            })
+            .max_by_key(|(_, _, event)| event.occurred_at);
+        let latest_position = self
+            .simulation
+            .positions
+            .values()
+            .filter(|state| state.position.symbol == symbol)
+            .max_by_key(|state| state.position.opened_at);
+        let submitted = latest_order.is_some() || submitted_by_fast_path;
+        let filled = latest_order.is_some_and(|(_, _, event)| event.state == OrderState::Filled)
+            || latest_position.is_some();
+        let order_at = latest_order.map_or(now, |(_, _, event)| event.occurred_at);
+        add_stage(DecisionTraceStageView::new(
+            DecisionTraceLane::Execution,
+            DecisionTraceStage::Submitted,
+            if submitted {
+                DecisionTraceStatus::Passed
+            } else if fire.is_some_and(|decision| decision.disposition == FireDisposition::FireSim)
+            {
+                DecisionTraceStatus::Blocked
+            } else {
+                DecisionTraceStatus::NotReached
+            },
+            order_at,
+            latest_order.map_or_else(
+                || {
+                    if submitted_by_fast_path {
+                        vec!["FAST_SIM_ORDER_SUBMITTED".to_owned()]
+                    } else {
+                        vec!["SUBMISSION_NOT_REACHED".to_owned()]
+                    }
+                },
+                |(_, _, event)| event.reason_codes.clone(),
+            ),
+            Vec::new(),
+            latest_order
+                .map(|(order_id, _, _)| vec![order_id.to_string()])
+                .unwrap_or_default(),
+            self.simulation.execution_policy.policy_version.clone(),
+        ));
+        add_stage(DecisionTraceStageView::new(
+            DecisionTraceLane::Execution,
+            DecisionTraceStage::Filled,
+            if filled {
+                DecisionTraceStatus::Passed
+            } else if submitted {
+                DecisionTraceStatus::Waiting
+            } else {
+                DecisionTraceStatus::NotReached
+            },
+            order_at,
+            vec![if filled {
+                "SIM_FILL_CONFIRMED".to_owned()
+            } else if submitted {
+                "WAITING_FOR_SIM_FILL".to_owned()
+            } else {
+                "FILL_NOT_REACHED".to_owned()
+            }],
+            Vec::new(),
+            latest_order
+                .map(|(order_id, _, _)| vec![order_id.to_string()])
+                .unwrap_or_default(),
+            latest_order.map_or("SIM_FILL_POLICY_UNAVAILABLE", |(_, _, event)| {
+                event.fill_policy_version.as_str()
+            }),
+        ));
+        let position_status = latest_position.map(|state| state.position.status);
+        let position_at = latest_position.map_or(now, |state| {
+            state
+                .latest
+                .as_ref()
+                .map_or(state.position.opened_at, |update| {
+                    update.decision.decided_at
+                })
+        });
+        add_stage(DecisionTraceStageView::new(
+            DecisionTraceLane::Position,
+            DecisionTraceStage::Managed,
+            match position_status {
+                Some(PositionStatus::Open | PositionStatus::ExitPending) => {
+                    DecisionTraceStatus::Ready
+                }
+                Some(PositionStatus::Closed) => DecisionTraceStatus::Passed,
+                None => DecisionTraceStatus::NotReached,
+            },
+            position_at,
+            latest_position.map_or_else(
+                || vec!["POSITION_NOT_REACHED".to_owned()],
+                |state| {
+                    state.latest.as_ref().map_or_else(
+                        || vec!["POSITION_OPEN".to_owned()],
+                        |update| update.decision.reason_codes.clone(),
+                    )
+                },
+            ),
+            Vec::new(),
+            latest_position
+                .map(|state| vec![state.position.position_id.clone()])
+                .unwrap_or_default(),
+            latest_position.map_or("POSITION_POLICY_UNAVAILABLE", |state| {
+                state.policy.policy_version.as_str()
+            }),
+        ));
+        add_stage(DecisionTraceStageView::new(
+            DecisionTraceLane::Position,
+            DecisionTraceStage::Closed,
+            if position_status == Some(PositionStatus::Closed) {
+                DecisionTraceStatus::Terminal
+            } else {
+                DecisionTraceStatus::NotReached
+            },
+            position_at,
+            vec![if position_status == Some(PositionStatus::Closed) {
+                "POSITION_CLOSED".to_owned()
+            } else {
+                "POSITION_OPEN_OR_NOT_REACHED".to_owned()
+            }],
+            Vec::new(),
+            latest_position
+                .map(|state| vec![state.position.position_id.clone()])
+                .unwrap_or_default(),
+            latest_position.map_or("POSITION_POLICY_UNAVAILABLE", |state| {
+                state.policy.policy_version.as_str()
+            }),
+        ));
+        let _ = add_stage;
+
+        let mut blockers = Vec::new();
+        if !connected {
+            blockers.push(decision_blocker(
+                "SOURCE_STALE",
+                DecisionTraceLane::System,
+                DecisionTraceStage::SourceHealth,
+                vec![DecisionTraceFact::numeric(
+                    "sourceAge",
+                    trace_u64(freshness_ms),
+                    30_000.0,
+                    "ms",
+                )],
+                self.last_session_id.map(|session| session.to_string()),
+                "SESSION_SOURCE_HEALTH_V1",
+            ));
+        }
+        if self.recovering_from_source_history {
+            blockers.push(decision_blocker(
+                "ENGINE_RECOVERING",
+                DecisionTraceLane::System,
+                DecisionTraceStage::SourceHealth,
+                Vec::new(),
+                self.last_session_id.map(|session| session.to_string()),
+                "SESSION_SOURCE_HEALTH_V1",
+            ));
+        }
+        if self.simulation.new_entries_paused && !open_symbol {
+            blockers.push(decision_blocker(
+                "NEW_SIM_ENTRIES_PAUSED",
+                DecisionTraceLane::System,
+                DecisionTraceStage::SourceHealth,
+                Vec::new(),
+                None,
+                self.simulation.execution_policy.policy_version.clone(),
+            ));
+        }
+        if !attacked && !open_symbol && !submitted {
+            blockers.push(decision_blocker(
+                "NOT_IN_ATTACK_LANE",
+                DecisionTraceLane::Attention,
+                DecisionTraceStage::Attack,
+                vec![DecisionTraceFact::numeric(
+                    "actionScore",
+                    action_score,
+                    focus_policy.attack_minimum_score,
+                    "score",
+                )],
+                action.map(|score| score.action_snapshot_id.to_string()),
+                &focus_policy.allocator_version,
+            ));
+        }
+        if armed_count == 0 && !open_symbol && !submitted {
+            if candidate_count == 0 {
+                blockers.push(decision_blocker(
+                    if self.fast_entry.warm_job.is_some() {
+                        "MAGAZINE_BUILD_IN_FLIGHT"
+                    } else {
+                        "NO_CANDIDATE_BUILT"
+                    },
+                    DecisionTraceLane::Warm,
+                    DecisionTraceStage::CandidateBuilt,
+                    Vec::new(),
+                    generation_id.clone(),
+                    MAGAZINE_POLICY_VERSION,
+                ));
+            } else {
+                blockers.extend(
+                    candidate_traces
+                        .iter()
+                        .flat_map(|candidate| candidate.blockers.iter().cloned()),
+                );
+            }
+        }
+        if !trigger_fired && !open_symbol && !submitted {
+            blockers.push(decision_blocker(
+                "PERSISTENCE_NOT_MET",
+                DecisionTraceLane::Wave,
+                DecisionTraceStage::Triggered,
+                vec![DecisionTraceFact::numeric(
+                    "persistence",
+                    trigger.map_or(0.0, |trigger| trace_i64(trigger.persistence_ms.max(0))),
+                    trace_i64(trigger_policy.persistence_ms),
+                    "ms",
+                )],
+                trigger.map(|trigger| trigger.hot_trigger_id.to_string()),
+                HOT_TRIGGER_VERSION,
+            ));
+        }
+        if let Some(decision) = latest_decision {
+            if let Some(fire) = &decision.fire {
+                for code in &fire.reason_codes {
+                    if code != "ALL_FAST_FIRE_GATES_PASSED" {
+                        blockers.push(decision_blocker(
+                            code.clone(),
+                            DecisionTraceLane::Fire,
+                            DecisionTraceStage::FireEligible,
+                            Vec::new(),
+                            Some(fire.fire_decision_id.to_string()),
+                            fire.policy_version.clone(),
+                        ));
+                    }
+                }
+            }
+            for code in &decision.runtime_reasons {
+                if !matches!(code.as_str(), "FAST_SIM_ORDER_SUBMITTED" | "CONSIDER_GREEN")
+                    && !code.starts_with("OPPOSITE_TRIGGER_EXIT_REQUESTED")
+                    && !code.starts_with("TRIGGER_RELEASED_FOR")
+                {
+                    blockers.push(decision_blocker(
+                        code.clone(),
+                        if code == "FINAL_CONSIDER_REJECTED" {
+                            DecisionTraceLane::Execution
+                        } else {
+                            DecisionTraceLane::Fire
+                        },
+                        if code == "FINAL_CONSIDER_REJECTED" {
+                            DecisionTraceStage::Submitted
+                        } else {
+                            DecisionTraceStage::FireEligible
+                        },
+                        Vec::new(),
+                        fire.map(|fire| fire.fire_decision_id.to_string()),
+                        self.simulation.execution_policy.policy_version.clone(),
+                    ));
+                }
+            }
+        }
+        if let Some((order_id, _, event)) = latest_order {
+            let execution_code = match event.state {
+                OrderState::Rejected => Some("ORDER_REJECTED"),
+                OrderState::Cancelled => Some("ORDER_CANCELLED"),
+                OrderState::Expired => Some("ORDER_EXPIRED"),
+                _ => None,
+            };
+            if let Some(code) = execution_code {
+                blockers.push(decision_blocker(
+                    code,
+                    DecisionTraceLane::Execution,
+                    DecisionTraceStage::Submitted,
+                    Vec::new(),
+                    Some(order_id.to_string()),
+                    event.fill_policy_version.clone(),
+                ));
+            }
+        }
+        blockers.sort_by(|left, right| {
+            blocker_priority(left.class)
+                .cmp(&blocker_priority(right.class))
+                .then_with(|| left.code.cmp(&right.code))
+        });
+        blockers.dedup_by(|left, right| left.code == right.code && left.lane == right.lane);
+
+        let disposition = if position_status == Some(PositionStatus::Closed) {
+            "CLOSED"
+        } else if open_symbol {
+            "MANAGED"
+        } else if filled {
+            "FILLED"
+        } else if submitted {
+            "SUBMITTED"
+        } else if fire.is_some_and(|decision| decision.disposition == FireDisposition::FireSim) {
+            "FIRE_ELIGIBLE"
+        } else if trigger_fired {
+            "TRIGGERED"
+        } else if armed_count > 0 {
+            "ARMED"
+        } else if candidate_count > 0 {
+            "CANDIDATE_BLOCKED"
+        } else if attacked {
+            "ATTACK"
+        } else if hot {
+            "HOT"
+        } else if watched {
+            "WATCHED"
+        } else {
+            "WAITING"
+        };
+        disposition.clone_into(&mut trace.disposition);
+        trace.primary_blocker = if matches!(trace.disposition.as_str(), "MANAGED" | "CLOSED") {
+            None
+        } else {
+            primary_blocker(&blockers)
+        };
+        trace.next_condition = trace.primary_blocker.as_ref().map_or_else(
+            || match trace.disposition.as_str() {
+                "SUBMITTED" => "WAIT_FOR_FILL".to_owned(),
+                "FILLED" | "MANAGED" => "MANAGE_POSITION".to_owned(),
+                "CLOSED" => "TERMINAL".to_owned(),
+                "ARMED" => "WAIT_FOR_PERSISTENT_IGNITION".to_owned(),
+                "FIRE_ELIGIBLE" => "SUBMIT_PRECLEARED_TICKET".to_owned(),
+                _ => "WAIT_FOR_NEXT_TRANSITION".to_owned(),
+            },
+            |blocker| {
+                blocker
+                    .retry_condition
+                    .clone()
+                    .unwrap_or_else(|| format!("RESOLVE_{}", blocker.code))
+            },
+        );
+        trace.trace_complete = action.is_some()
+            || candidate_count > 0
+            || trigger.is_some()
+            || latest_order.is_some()
+            || latest_position.is_some();
+        trace.stages = stages;
+        trace.recent_transitions = reducer.recent_transitions(symbol);
+        trace.candidates = candidate_traces;
+        trace.blockers = blockers;
+        trace.lineage.source_snapshot_id = trigger
+            .map(|trigger| trigger.source_snapshot_id.to_string())
+            .or_else(|| {
+                trace.candidates.first().and_then(|candidate| {
+                    self.fast_entry.magazine.as_ref().and_then(|magazine| {
+                        magazine
+                            .tickets
+                            .iter()
+                            .map(|item| &item.candidate)
+                            .chain(magazine.staged.iter().map(|item| &item.candidate))
+                            .chain(magazine.blocked.iter().map(|item| &item.candidate))
+                            .find(|item| {
+                                item.staged_candidate_id.to_string()
+                                    == candidate.staged_candidate_id
+                            })
+                            .map(|item| item.source_snapshot_id.to_string())
+                    })
+                })
+            });
+        trace.lineage.action_snapshot_id = action.map(|score| score.action_snapshot_id.to_string());
+        trace.lineage.wave_id = fire
+            .map(|decision| decision.wave_id.to_string())
+            .or_else(|| {
+                wave_evaluation
+                    .as_ref()
+                    .and_then(|evaluation| evaluation.wave.wave_id)
+                    .map(|wave_id| wave_id.to_string())
+            });
+        trace.lineage.magazine_generation_id = generation_id;
+        trace.lineage.staged_candidate_id = trace
+            .candidates
+            .first()
+            .map(|candidate| candidate.staged_candidate_id.clone());
+        trace.lineage.armed_ticket_id = trace
+            .candidates
+            .iter()
+            .find_map(|candidate| candidate.armed_ticket_id.clone());
+        trace.lineage.hot_trigger_id = trigger.map(|trigger| trigger.hot_trigger_id.to_string());
+        trace.lineage.fire_decision_id = fire.map(|decision| decision.fire_decision_id.to_string());
+        if let Some((order_id, order, _)) = latest_order {
+            trace.lineage.candidate_id = Some(order.candidate.candidate_id.to_string());
+            trace.lineage.order_id = Some(order_id.to_string());
+        }
+        if let Some(position) = latest_position {
+            trace.lineage.candidate_id = Some(position.position.candidate_id.to_string());
+            trace.lineage.position_id = Some(position.position.position_id.clone());
+        }
+        trace
+            .policy_versions
+            .insert("trace".to_owned(), DECISION_TRACE_POLICY_VERSION.to_owned());
+        trace
+            .policy_versions
+            .insert("focus".to_owned(), focus_policy.allocator_version.clone());
+        trace
+            .policy_versions
+            .insert("magazine".to_owned(), MAGAZINE_POLICY_VERSION.to_owned());
+        trace
+            .policy_versions
+            .insert("trigger".to_owned(), HOT_TRIGGER_VERSION.to_owned());
+        trace
+            .policy_versions
+            .insert("fire".to_owned(), FIRE_POLICY_VERSION.to_owned());
+        trace.policy_versions.insert(
+            "simulation".to_owned(),
+            self.simulation.execution_policy.policy_version.clone(),
+        );
+        trace
     }
 
     #[allow(clippy::cast_precision_loss)]
@@ -5986,10 +7180,13 @@ impl SessionEngine {
                 "staged": self.fast_entry.magazine.as_ref().map_or(0, |magazine| magazine.staged.len()),
                 "blocked": self.fast_entry.magazine.as_ref().map_or(0, |magazine| magazine.blocked.len()),
                 "blockReasons": fast_block_reasons,
+                "decisionTraces": self.fast_entry.decision_traces,
                 "warmBuildInFlight": self.fast_entry.warm_job.is_some(),
                 "warmBuildFailures": self.fast_entry.warm_failures,
                 "pendingDecisionJournals": self.fast_entry.pending_decisions.len(),
                 "auditOverflows": self.fast_entry.audit_overflows,
+                "pendingTraceAudits": self.fast_entry.pending_trace_audits.len(),
+                "traceAuditOverflows": self.fast_entry.trace_audit_overflows,
                 "medianRawCrossingToQualifiedMs": self.fast_entry.latency.median_raw_crossing_to_qualified_ms(),
                 "p95IngestToDecisionMs": self.fast_entry.latency.p95_ingest_to_decision_ms(),
                 "p99HotEvaluationMicros": self.fast_entry.latency.p99_hot_evaluation_micros(),
@@ -9618,6 +10815,73 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use tasty6_options::CalibrationResult;
+
+    #[test]
+    fn decision_trace_primary_blocker_is_deterministic_and_specific() {
+        let blockers = vec![
+            decision_blocker(
+                "MODELED_POP_BELOW_LIMIT",
+                DecisionTraceLane::Warm,
+                DecisionTraceStage::Armed,
+                Vec::new(),
+                Some("candidate".to_owned()),
+                "consider-v1",
+            ),
+            decision_blocker(
+                "QUOTE_STALE",
+                DecisionTraceLane::Warm,
+                DecisionTraceStage::Armed,
+                vec![DecisionTraceFact::numeric(
+                    "quoteAge", 2_500.0, 2_000.0, "ms",
+                )],
+                Some("candidate".to_owned()),
+                "magazine-v1",
+            ),
+            decision_blocker(
+                "SOURCE_STALE",
+                DecisionTraceLane::System,
+                DecisionTraceStage::SourceHealth,
+                Vec::new(),
+                Some("session".to_owned()),
+                "source-v1",
+            ),
+        ];
+        let primary = primary_blocker(&blockers).unwrap();
+        assert_eq!(primary.code, "SOURCE_STALE");
+        assert_eq!(primary.class, DecisionBlockerClass::System);
+        assert_eq!(
+            primary.retry_condition.as_deref(),
+            Some("WAIT_FOR_LIVE_SOURCE")
+        );
+
+        let without_system = primary_blocker(&blockers[..2]).unwrap();
+        assert_eq!(without_system.code, "QUOTE_STALE");
+        assert_eq!(without_system.class, DecisionBlockerClass::Data);
+        assert!(
+            blockers
+                .iter()
+                .any(|item| item.code == "MODELED_POP_BELOW_LIMIT")
+        );
+    }
+
+    #[test]
+    fn decision_trace_audit_signature_ignores_publication_clock() {
+        let start = Utc.with_ymd_and_hms(2026, 9, 24, 15, 0, 0).unwrap();
+        let mut first = DecisionTraceView::empty("SPY", start);
+        first.disposition = "ARMED".to_owned();
+        first.next_condition = "WAIT_FOR_PERSISTENT_IGNITION".to_owned();
+        let mut later = first.clone();
+        later.observed_at = start + ChronoDuration::seconds(5);
+        assert_eq!(
+            decision_trace_signature(&first).unwrap(),
+            decision_trace_signature(&later).unwrap()
+        );
+        later.disposition = "TRIGGERED".to_owned();
+        assert_ne!(
+            decision_trace_signature(&first).unwrap(),
+            decision_trace_signature(&later).unwrap()
+        );
+    }
 
     fn compatibility_barrier(probability: f64) -> CompatibilityBarrierEvidence {
         CompatibilityBarrierEvidence {

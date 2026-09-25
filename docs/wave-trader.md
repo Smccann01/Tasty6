@@ -76,6 +76,24 @@ is in the browser cockpit. The journal poll default is 50 ms. Fast audit records
 hot path and drained by the warm publication cycle; every completed magazine, fire, hold-at-fire,
 and Wave exit request is durably appended to the run's `fast-entry.t6j` evidence log.
 
+## Why-no-trade decision trace
+
+`fast-entry.json` and the browser control plane publish an authoritative per-symbol decision trace.
+It keeps attention, warm construction, hot Wave detection, fire, execution, and position management
+as parallel correlated lanes. It does not serialize magazine construction behind ignition and has
+no execution authority.
+
+Each lane reports `NOT_REACHED`, `WAITING`, `READY`, `PASSED`, `BLOCKED`, or `TERMINAL`, with stage
+entry/evaluation/exit timestamps, exact reason codes, observed/required facts, source IDs, and policy
+versions. Candidate rows retain quote, Greek, and consider ages. Trigger holds retain score and
+one-second persistence progress. The engine chooses one deterministic primary blocker but publishes
+all blockers and a machine-produced next condition; the UI performs no trading inference.
+
+Only trace changes are durably journaled as `FAST_WAVE_DECISION_TRACE`. Diagnostic trace writes run
+on the warm publication clock and cannot block the hot actor. Fire decisions and submissions keep
+their existing stronger audit semantics. The live projection is bounded to 32 symbols with open
+positions and the primary symbol retained first; trace history is pruned with the same roster.
+
 ## Replay command
 
 Each non-empty input line must be a serialized `WaveFrame`. Frames must be chronological per

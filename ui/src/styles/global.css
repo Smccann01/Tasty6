@@ -496,6 +496,38 @@ main { max-width: 1920px; margin: 0 auto; padding: 10px 14px 16px; }
 .cockpit th, .cockpit td { padding: 6px; border-bottom: 1px solid var(--line-soft); text-align: right; white-space: nowrap; }
 .cockpit th:first-child, .cockpit td:first-child { text-align: left; }
 .cockpit p { margin: 0; color: var(--muted); font-size: 9px; }
+.cockpit-instruments > .decision-trace-panel { grid-column: 1 / -1; }
+.decision-trace-table-wrap { overflow-x: auto; }
+.decision-trace-table tbody tr { cursor: pointer; }
+.decision-trace-table tbody tr:hover, .decision-trace-table tbody tr.selected { background: color-mix(in srgb, var(--orange) 7%, transparent); }
+.decision-trace-table td:first-child button { min-width: 0; padding: 0; border: 0; background: transparent; color: var(--text); font: inherit; font-weight: 850; cursor: pointer; }
+.decision-trace-table .trace-next { min-width: 180px; text-align: left; white-space: normal; }
+.trace-next b, .trace-next small { display: block; }
+.trace-next b { color: var(--text); font-size: 8px; }
+.trace-next small { margin-top: 2px; color: var(--muted); font-size: 7px; }
+.trace-status { display: inline-flex; align-items: center; justify-content: center; min-width: 54px; padding: 3px 5px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 7px; font-weight: 850; letter-spacing: .04em; }
+.trace-status.status-ready, .trace-status.status-passed, .trace-status.status-armed { border-color: color-mix(in srgb, var(--green) 55%, var(--line)); color: var(--green); background: color-mix(in srgb, var(--green) 7%, transparent); }
+.trace-status.status-waiting, .trace-status.status-staged { border-color: color-mix(in srgb, var(--orange) 55%, var(--line)); color: var(--orange); background: color-mix(in srgb, var(--orange) 6%, transparent); }
+.trace-status.status-blocked, .trace-status.status-expired { border-color: color-mix(in srgb, var(--red) 55%, var(--line)); color: var(--red); background: color-mix(in srgb, var(--red) 6%, transparent); }
+.trace-status.status-terminal { border-color: color-mix(in srgb, var(--blue) 55%, var(--line)); color: var(--blue); }
+.decision-trace-detail { display: grid; gap: 10px; margin-top: 10px; padding: 10px; border: 1px solid var(--line-soft); border-radius: 8px; background: color-mix(in srgb, var(--surface) 92%, transparent); }
+.decision-trace-detail > header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.decision-trace-detail > header > div { display: grid; gap: 3px; }
+.decision-trace-detail > header strong { color: var(--text); font-size: 11px; }
+.decision-trace-detail > header span, .decision-trace-detail > header small { color: var(--muted); font-size: 7px; }
+.decision-trace-detail .trace-primary { text-align: right; }
+.decision-trace-detail .trace-primary b { color: var(--orange); font-size: 9px; }
+.trace-stage-strip { display: grid; grid-template-columns: repeat(5, minmax(95px, 1fr)); gap: 5px; overflow-x: auto; }
+.trace-stage { display: grid; gap: 2px; padding: 6px; border: 1px solid var(--line-soft); border-radius: 6px; }
+.trace-stage span { color: var(--muted); font-size: 6px; letter-spacing: .08em; }
+.trace-stage b { color: var(--text); font-size: 7px; }
+.trace-stage small { color: var(--muted); font-size: 6px; }
+.trace-stage.status-ready, .trace-stage.status-passed { border-color: color-mix(in srgb, var(--green) 35%, var(--line-soft)); }
+.trace-stage.status-waiting { border-color: color-mix(in srgb, var(--orange) 35%, var(--line-soft)); }
+.trace-stage.status-blocked { border-color: color-mix(in srgb, var(--red) 40%, var(--line-soft)); }
+.trace-candidates { display: grid; gap: 5px; }
+.trace-candidates h4 { margin: 0; color: var(--muted); font-size: 7px; letter-spacing: .08em; text-transform: uppercase; }
+.decision-trace-detail > footer { display: flex; flex-wrap: wrap; gap: 10px; color: var(--muted); font-family: var(--mono); font-size: 7px; }
 .cockpit-controls { display: grid; gap: 8px; align-content: start; }
 .cockpit-sliders { display: grid; gap: 7px; padding: 8px; border: 1px dashed color-mix(in srgb, var(--orange) 38%, var(--line)); border-radius: 8px; background: color-mix(in srgb, var(--orange) 4%, var(--surface)); }
 .cockpit-sliders label { display: grid; gap: 2px; }
