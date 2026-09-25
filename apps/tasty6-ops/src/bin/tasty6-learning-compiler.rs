@@ -90,6 +90,9 @@ struct Arguments {
     /// Optional V4 campaign manifest. Evaluation is research-only and cannot self-promote.
     #[arg(long)]
     v4_campaign_manifest: Option<PathBuf>,
+    /// Rebuild only the bounded trade-learner artifact from the existing learning database.
+    #[arg(long, default_value_t = false)]
+    rebuild_trade_learners_only: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -235,6 +238,20 @@ struct AfterCostEdgeAccumulator {
 fn main() -> Result<()> {
     let arguments = Arguments::parse();
     validate_date(&arguments.trading_date)?;
+    if arguments.rebuild_trade_learners_only {
+        fs::create_dir_all(&arguments.learning_root)?;
+        let database = arguments.learning_root.join("learning.sqlite");
+        let connection = Connection::open(&database)?;
+        initialize_schema(&connection)?;
+        let fallback = NaiveDate::parse_from_str(&arguments.trading_date, "%Y-%m-%d")?;
+        let (episode_count, artifact_path) =
+            publish_trade_multi_learner_artifact(&connection, &arguments.learning_root, fallback)?;
+        println!(
+            "TRADE_MULTI_LEARNER_REBUILT episodes={episode_count} artifact={}",
+            artifact_path.display()
+        );
+        return Ok(());
+    }
     let strike_campaign = load_strike_campaign_manifest(&arguments.strike_campaign_manifest)?;
     let session_root = arguments.session_root.canonicalize().with_context(|| {
         format!(
@@ -294,22 +311,9 @@ fn main() -> Result<()> {
     rebuild_barrier_router(&connection, &arguments.learning_root, &database)?;
     rebuild_joint_price_iv_model(&connection, &arguments.learning_root, &database)?;
     publish_after_cost_edge_artifact(&connection, &arguments.learning_root)?;
-    let mut trade_learning_episodes = load_trade_learning_episodes(&connection)?;
-    trade_learning_episodes.extend(load_gate_learning_episodes(&connection)?);
-    let trained_through = trade_training_cutoff(
-        &trade_learning_episodes,
-        NaiveDate::parse_from_str(&arguments.trading_date, "%Y-%m-%d")?,
-    );
-    let trade_multi_learner = compile_trade_learners(
-        &trade_learning_episodes,
-        trained_through,
-        TRADE_LEARNER_MINIMUM_SAMPLES,
-        TRADE_LEARNER_MINIMUM_DAYS,
-    )?;
-    let trade_multi_learner_path = arguments
-        .learning_root
-        .join("trade-multi-learner-shadow.json");
-    atomic_json(&trade_multi_learner_path, &trade_multi_learner)?;
+    let fallback = NaiveDate::parse_from_str(&arguments.trading_date, "%Y-%m-%d")?;
+    let (trade_learning_episode_count, trade_multi_learner_path) =
+        publish_trade_multi_learner_artifact(&connection, &arguments.learning_root, fallback)?;
     let strike_evidence = strike_model_evidence_report(&connection, &strike_campaign)?;
     atomic_json(
         &arguments.learning_root.join("strike-model-evidence.json"),
@@ -369,7 +373,7 @@ fn main() -> Result<()> {
         outcome_journal_sha256: sha256_file(&outcome_journal)?,
         storage_report_sha256: sha256_file(&storage_report)?,
         learning_database_sha256: sha256_file(&database)?,
-        trade_learning_episodes: u64::try_from(trade_learning_episodes.len())?,
+        trade_learning_episodes: trade_learning_episode_count,
         trade_multi_learner_sha256: sha256_file(&trade_multi_learner_path)?,
         trade_multi_learner_version: TRADE_MULTI_LEARNER_VERSION,
         trade_multi_learner_authority: TRADE_MULTI_LEARNER_AUTHORITY,
@@ -1538,6 +1542,25 @@ fn load_trade_learning_episodes(connection: &Connection) -> Result<Vec<TradeLear
             },
         )
         .collect()
+}
+
+fn publish_trade_multi_learner_artifact(
+    connection: &Connection,
+    learning_root: &Path,
+    fallback: NaiveDate,
+) -> Result<(u64, PathBuf)> {
+    let mut episodes = load_trade_learning_episodes(connection)?;
+    episodes.extend(load_gate_learning_episodes(connection)?);
+    let trained_through = trade_training_cutoff(&episodes, fallback);
+    let artifact = compile_trade_learners(
+        &episodes,
+        trained_through,
+        TRADE_LEARNER_MINIMUM_SAMPLES,
+        TRADE_LEARNER_MINIMUM_DAYS,
+    )?;
+    let path = learning_root.join("trade-multi-learner-shadow.json");
+    atomic_json(&path, &artifact)?;
+    Ok((u64::try_from(episodes.len())?, path))
 }
 
 fn load_gate_learning_episodes(connection: &Connection) -> Result<Vec<TradeLearningEpisode>> {

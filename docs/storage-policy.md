@@ -64,6 +64,9 @@ reports evidence coverage and conservative, prior-shrunk after-cost segment resu
 historical fields remain gaps. The artifact is permanently
 `SHADOW_ONLY_NO_EXECUTION_AUTHORITY`; it cannot rewrite an operating threshold or policy without a
 separate frozen, chronological promotion campaign.
+The compiler's `--rebuild-trade-learners-only` maintenance mode regenerates this derived artifact
+from the bounded database after taxonomy/compiler upgrades; it does not need or reopen deleted raw
+market journals.
 
 The compiler uses deterministic bounded sampling for the research population and a separate recent
 window for calibration. It atomically rebuilds
