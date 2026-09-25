@@ -33,7 +33,10 @@ function primaryAlert(view: PredictiveTradeView, exits: number, blocked: number)
   }
   if (exits > 0) return { tone: 'critical', title: `${exits} position${exits === 1 ? '' : 's'} require exit`, detail: 'Open the position workspace for the authoritative trigger and policy.' }
   if (blocked > 0) return { tone: 'warning', title: `${blocked} position${blocked === 1 ? '' : 's'} management-blocked`, detail: 'Fresh marks or policy evidence are missing; no replacement values are inferred.' }
-  if (view.provenance.dataState === 'STALE' || view.freshnessMs > 5_000) {
+  // Freshness authority belongs to the backend source-health policy. A quiet
+  // underlying can legitimately go more than five seconds without producing a
+  // new projection while the source and engine remain healthy.
+  if (view.provenance.dataState === 'STALE') {
     return { tone: 'warning', title: 'Evidence is stale', detail: `Latest projection age ${Math.round(view.freshnessMs / 1_000)}s.` }
   }
   return { tone: 'healthy', title: 'Operating normally', detail: `${view.operatingContext.connectionState} · ${view.freshnessMs}ms projection freshness.` }
