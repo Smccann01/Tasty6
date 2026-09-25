@@ -96,6 +96,14 @@ info() { printf 'INFO     %s\n' "$*"; }
 
 FAILURES=0
 
+# The normal market-session runner creates these runtime evidence directories before preflight.
+# Morning readiness must do the same so a fresh/deployed clone is not falsely reported as
+# "learning root not writable" merely because the runtime data tree has not been created yet.
+if ! mkdir -p -- "${OPERATIONS_DIR}" "${LEARNING_ROOT}/calibration" "${LEARNING_ROOT}/daily"; then
+  printf 'BLOCKED  unable to create runtime operations/learning directories\n' >&2
+  exit 1
+fi
+
 printf '\nTASTY6 MORNING STARTUP / READINESS\n'
 printf '==================================\n'
 printf 'checked_at  %s\n' "$(date --iso-8601=seconds)"
