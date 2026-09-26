@@ -66,12 +66,12 @@ if [[ ! -f "${database}" ]]; then
   pass 'learning database is explicitly warming'
 else
   learning_schema="$(sqlite3 "${database}" "SELECT value FROM metadata WHERE key='schema_version';" 2>/dev/null)"
-  if [[ "${learning_schema}" == '10' ]]; then
-    pass 'learning schema is version 10'
-  elif [[ "${learning_schema}" =~ ^([1-9])$ ]]; then
-    pass "learning schema version ${learning_schema} is supported and will atomically migrate to version 10 at compilation"
+  if [[ "${learning_schema}" == '11' ]]; then
+    pass 'learning schema is version 11'
+  elif [[ "${learning_schema}" =~ ^([1-9]|10)$ ]]; then
+    pass "learning schema version ${learning_schema} is supported and will atomically migrate to version 11 at compilation"
   else
-    fail 'learning database schema is not version 10 or a supported migration source'
+    fail 'learning database schema is not version 11 or a supported migration source'
   fi
 fi
 
