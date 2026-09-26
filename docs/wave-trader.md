@@ -90,11 +90,16 @@ When an eligible losing position receives a persistent opposing signal, confirma
 500 ms. Management closes the old position before selection; a successfully closed position may be
 replaced on the same tick despite the normal symbol cooldown. The replacement must pass with fresh
 quotes, equal-or-smaller defined risk, and all other gates. If it cannot, the system stays flat.
+The old spread closes atomically before the replacement order exists. Submission leaves the chain
+in `REVERSAL_REQUESTED`; it becomes `REVERSED` only after the whole replacement spread fills. A
+rejected, cancelled, or expired replacement becomes `FLATTENED`, consumes the one permitted
+attempt, and is never retried.
+
 The chain permits exactly one reversal, preventing loss-driven ping-pong or martingale sizing. A
 generation-one reversal closes when combined root-plus-child after-cost P&L reaches +2% of the
-root's risk, or earlier under ordinary risk management. No other gate is bypassed. The new trade still needs
-fresh quotes, after-cost positive economics, capacity, loss and defined-risk headroom, and the final
-authoritative `consider()` result.
+root's risk, or earlier under ordinary risk management. No other gate is bypassed. The new trade
+still needs fresh quotes, after-cost positive economics, capacity, loss and defined-risk headroom,
+and the final authoritative `consider()` result.
 
 The entry economics gate is derived from the position stop rather than duplicated configuration:
 immediate-liquidation return must exceed `stop + 5% RoR headroom`. The default −20% stop therefore

@@ -1318,8 +1318,13 @@ healthy marks at or below −10%. A confirmed 500 ms opposing breakout then exit
 first and may bypass only the 15-minute symbol cooldown for its same-tick replacement. Generation
 one consumes the chain's sole reversal and cannot reverse again. A missing or rejected replacement
 leaves the book flat. It cannot bypass freshness, economics, `consider()`, loss, capacity,
-liquidity, or portfolio-risk gates. The
-canonical start controls the late-entry gate, so a newly observed local trigger cannot reset an old
+liquidity, or portfolio-risk gates. The root is `REVERSAL_REQUESTED` after close and submission,
+not `REVERSED`; only a confirmed complete
+replacement fill advances that state. Rejection, cancellation, or expiry advances it to
+`FLATTENED`, consumes the sole attempt, and cannot trigger a retry. The closed root remains retained
+until the replacement reaches one of those terminal outcomes, preventing projection cleanup from
+losing the chain transition. The canonical start controls the late-entry gate, so a newly observed
+local trigger cannot reset an old
 wave's age. Risk exits are processed before the hot signal. Cached WaveForecast health additionally
 drives continuation collapse, remaining-reward collapse, exhaustion, and reversal exits; trigger
 release remains a faster local exit input. A generation-one position closes when root plus child

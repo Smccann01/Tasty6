@@ -126,7 +126,9 @@ daily-order slot. Protection watches adverse excursion from the post-fill liquid
 500 ms opposite breakout close the original first and attempt one same-or-smaller-risk reversal.
 The chain may reverse exactly once: the child is generation one and cannot spawn another child.
 If its fresh ticket or any final gate fails, the system remains flat instead of reopening the
-original. The reversal targets total chain P&L of +2% of the root risk; stop, daily-loss, capacity,
+original. A submitted replacement remains `REVERSAL_REQUESTED` until its complete spread fill is
+confirmed; rejection, cancellation, or expiry records `FLATTENED` and cannot retry. The reversal
+targets total chain P&L of +2% of the root risk; stop, daily-loss, capacity,
 freshness, liquidity, `consider()`, and the −40% absolute circuit breaker remain dominant. Normal
 stops use adverse excursion from the immediate post-fill conservative liquidation value, so
 bid/ask friction cannot arm protection or stop a trade by itself.

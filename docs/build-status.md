@@ -13,6 +13,11 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
 - A persisted chain permits exactly one reversal. Generation one cannot reverse, cannot increase
   root risk, and closes when combined after-cost chain P&L reaches +2% of root risk or an ordinary
   risk exit fires. A stale, missing, oversized, or rejected reversal leaves the account flat.
+- Reversal submission is not treated as a fill. The closed root remains `REVERSAL_REQUESTED` until
+  execution evidence confirms the complete replacement spread; only then does the chain become
+  `REVERSED`. Rejection, cancellation, or expiry settles it as `FLATTENED`, with the sole attempt
+  consumed and no retry. Closed roots awaiting settlement are retained so this transition cannot
+  be lost during projection compaction.
 - TastyCast's old directional opinion may not veto protection after observed loss invalidates the
   premise, but data health, ticket/quote freshness, economics, `consider()`, order capacity, daily
   loss, overlap, and portfolio risk remain binding.

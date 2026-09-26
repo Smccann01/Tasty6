@@ -3011,24 +3011,62 @@ impl LiveSimulationRuntime {
         &mut self,
         closure: &LossProtectionClosure,
         submitted: bool,
-    ) {
+    ) -> Option<LossProtectionState> {
         if let Some(state) = self.positions.get_mut(&closure.parent_position_id)
             && let Some(protection) = state.loss_protection.as_mut()
         {
             protection.reversals_used = protection.maximum_reversals;
-            protection.state = if submitted {
-                LossProtectionState::Reversed
-            } else {
-                LossProtectionState::Flattened
-            };
+            if !submitted {
+                protection.state = LossProtectionState::Flattened;
+            } else if !matches!(
+                protection.state,
+                LossProtectionState::Reversed | LossProtectionState::Flattened
+            ) {
+                // Submission is not a fill. Keep the closed root pending until execution evidence
+                // proves that the replacement filled or terminated without a fill.
+                protection.state = LossProtectionState::ReversalRequested;
+            }
+            return Some(protection.state);
         }
+        None
+    }
+
+    fn settle_loss_protection_reversal(&mut self, reversal: &RuntimeLossProtection, filled: bool) {
+        if reversal.generation != 1 {
+            return;
+        }
+        let Some(parent_position_id) = reversal.parent_position_id.as_deref() else {
+            return;
+        };
+        let Some(parent) = self.positions.get_mut(parent_position_id) else {
+            return;
+        };
+        let Some(protection) = parent.loss_protection.as_mut() else {
+            return;
+        };
+        if protection.reversal_chain_id != reversal.reversal_chain_id
+            || protection.root_position_id != reversal.root_position_id
+        {
+            return;
+        }
+        protection.reversals_used = protection.maximum_reversals;
+        protection.state = if filled {
+            LossProtectionState::Reversed
+        } else {
+            LossProtectionState::Flattened
+        };
     }
 
     fn prune_archived_closed_positions(&mut self) -> usize {
         let closed = self
             .positions
             .iter()
-            .filter(|(_, state)| state.position.status == PositionStatus::Closed)
+            .filter(|(_, state)| {
+                state.position.status == PositionStatus::Closed
+                    && !state.loss_protection.as_ref().is_some_and(|protection| {
+                        protection.state == LossProtectionState::ReversalRequested
+                    })
+            })
             .map(|(position_id, state)| (position_id.clone(), state.position.candidate_id))
             .collect::<Vec<_>>();
         let closed_candidates = closed
@@ -3071,7 +3109,11 @@ impl LiveSimulationRuntime {
                 execution.state,
                 OrderState::Rejected | OrderState::Cancelled | OrderState::Expired
             ) {
+                let loss_protection = order.loss_protection.clone();
                 self.pending_symbols.remove(&order.symbol);
+                if let Some(protection) = loss_protection.as_ref() {
+                    self.settle_loss_protection_reversal(protection, false);
+                }
                 continue;
             }
             if execution.state != OrderState::Filled || !self.opened_orders.insert(order_id) {
@@ -3123,6 +3165,16 @@ impl LiveSimulationRuntime {
             self.total_fees_micros = self
                 .total_fees_micros
                 .saturating_add(execution.commission_and_fees_micros);
+            let mut filled_loss_protection = order.loss_protection.clone();
+            if let Some(protection) = filled_loss_protection.as_mut()
+                && protection.generation == 1
+            {
+                protection.state = LossProtectionState::Reversed;
+            }
+            let reversal_to_settle = filled_loss_protection
+                .as_ref()
+                .filter(|protection| protection.generation == 1)
+                .cloned();
             self.positions.insert(
                 position.position_id.clone(),
                 RuntimePositionEvidence {
@@ -3141,12 +3193,15 @@ impl LiveSimulationRuntime {
                     stop_loss_marks: 0,
                     wave_id: order.wave_id,
                     exit_spread_cost_micros: None,
-                    loss_protection: order.loss_protection.clone(),
+                    loss_protection: filled_loss_protection,
                 },
             );
             self.pending_symbols.remove(&order.symbol);
             self.filled_orders = self.filled_orders.saturating_add(1);
             self.increment_funnel("FILLED", 1);
+            if let Some(protection) = reversal_to_settle.as_ref() {
+                self.settle_loss_protection_reversal(protection, true);
+            }
         }
         Ok(())
     }
@@ -5475,7 +5530,8 @@ impl SessionEngine {
         };
         let Some(entry) = entry else {
             if let Some(closure) = protection_closure.as_ref() {
-                self.simulation
+                let _ = self
+                    .simulation
                     .finalize_loss_protection_attempt(closure, false);
             }
             self.record_fast_decision(
@@ -5500,7 +5556,8 @@ impl SessionEngine {
             && entry.evaluation.candidate.max_loss_micros
                 > closure.protection.root_maximum_loss_micros
         {
-            self.simulation
+            let _ = self
+                .simulation
                 .finalize_loss_protection_attempt(closure, false);
             self.record_fast_decision(
                 event.session_id,
@@ -5664,7 +5721,7 @@ impl SessionEngine {
                 protection.primed_candidate_id =
                     entry.evaluation.candidate.candidate_id.to_string();
                 protection.primed_at = event.decision_timestamp;
-                protection.state = LossProtectionState::Reversed;
+                protection.state = LossProtectionState::ReversalRequested;
                 protection.original_realized_pnl_micros = closure.original_realized_pnl_micros;
                 Some(protection)
             } else {
@@ -5719,7 +5776,8 @@ impl SessionEngine {
             self.simulation.forced_loss_protection = None;
             if let Err(error) = submission {
                 if let Some(closure) = protection_closure.as_ref() {
-                    self.simulation
+                    let _ = self
+                        .simulation
                         .finalize_loss_protection_attempt(closure, false);
                 }
                 return Err(error);
@@ -5740,13 +5798,21 @@ impl SessionEngine {
             }
         }
         if let Some(closure) = protection_closure.as_ref() {
-            self.simulation
+            let protection_state = self
+                .simulation
                 .finalize_loss_protection_attempt(closure, submitted);
-            runtime_reasons.push(if submitted {
-                "ONE_SHOT_LOSS_PROTECTION_REVERSED".to_owned()
-            } else {
-                "ONE_SHOT_LOSS_PROTECTION_FLAT_NO_REENTRY".to_owned()
-            });
+            runtime_reasons.push(
+                match protection_state {
+                    Some(LossProtectionState::Reversed) => {
+                        "ONE_SHOT_LOSS_PROTECTION_REVERSAL_FILLED"
+                    }
+                    Some(LossProtectionState::ReversalRequested) => {
+                        "ONE_SHOT_LOSS_PROTECTION_REVERSAL_PENDING"
+                    }
+                    _ => "ONE_SHOT_LOSS_PROTECTION_FLAT_NO_REENTRY",
+                }
+                .to_owned(),
+            );
         }
         self.record_fast_decision(
             event.session_id,
@@ -13176,11 +13242,132 @@ mod tests {
             .expect("eligible loss must close before reversal");
         assert_eq!(closure.protection.maximum_reversals, 1);
         assert!(runtime.apply_loss_protection(&trigger).unwrap().is_none());
-        runtime.finalize_loss_protection_attempt(&closure, true);
+        assert_eq!(
+            runtime.finalize_loss_protection_attempt(&closure, true),
+            Some(LossProtectionState::ReversalRequested)
+        );
         let root = runtime.positions.get(&closure.parent_position_id).unwrap();
         assert_eq!(root.loss_protection.as_ref().unwrap().reversals_used, 1);
         assert_eq!(
             root.loss_protection.as_ref().unwrap().state,
+            LossProtectionState::ReversalRequested
+        );
+        assert_eq!(
+            runtime.prune_archived_closed_positions(),
+            0,
+            "a closed root must remain available until its replacement settles"
+        );
+
+        let mut reversal = closure.protection.clone();
+        reversal.parent_position_id = Some(closure.parent_position_id.clone());
+        reversal.generation = 1;
+        reversal.reversals_used = reversal.maximum_reversals;
+        reversal.state = LossProtectionState::ReversalRequested;
+
+        let mut reversal_evaluation = directional_evaluation();
+        reversal_evaluation.candidate.candidate_id =
+            tasty6_core::CandidateId::derived("loss-protection-reversal");
+        reversal_evaluation.candidate.kind = SpreadKind::BearPutDebit;
+        let mut no_fill_runtime = runtime.clone();
+        no_fill_runtime.last_market_at = Some(trigger_at);
+        arm_consider_quotes(
+            &mut no_fill_runtime,
+            &reversal_evaluation.candidate,
+            trigger_at,
+        );
+        no_fill_runtime.forced_candidate_id =
+            Some(reversal_evaluation.candidate.candidate_id.to_string());
+        no_fill_runtime.forced_reversal = true;
+        no_fill_runtime.forced_loss_protection = Some(reversal.clone());
+        no_fill_runtime
+            .consider(
+                "AMD",
+                Some(0.38),
+                std::slice::from_ref(&reversal_evaluation),
+                true,
+                &[SpreadKind::BearPutDebit],
+                300,
+                RunDirection::None,
+            )
+            .unwrap();
+        let expiration_events = no_fill_runtime
+            .exchange
+            .advance_time(trigger_at + ChronoDuration::seconds(6))
+            .unwrap();
+        no_fill_runtime
+            .consume_execution_events(expiration_events)
+            .unwrap();
+        let no_fill_root = no_fill_runtime
+            .positions
+            .get(&closure.parent_position_id)
+            .unwrap();
+        assert_eq!(
+            no_fill_root.loss_protection.as_ref().unwrap().state,
+            LossProtectionState::Flattened
+        );
+        assert_eq!(no_fill_runtime.prune_archived_closed_positions(), 1);
+
+        let mut filled_runtime = runtime;
+        filled_runtime.last_market_at = Some(trigger_at);
+        arm_consider_quotes(
+            &mut filled_runtime,
+            &reversal_evaluation.candidate,
+            trigger_at,
+        );
+        filled_runtime.forced_candidate_id =
+            Some(reversal_evaluation.candidate.candidate_id.to_string());
+        filled_runtime.forced_reversal = true;
+        filled_runtime.forced_loss_protection = Some(reversal.clone());
+        filled_runtime
+            .consider(
+                "AMD",
+                Some(0.38),
+                std::slice::from_ref(&reversal_evaluation),
+                true,
+                &[SpreadKind::BearPutDebit],
+                300,
+                RunDirection::None,
+            )
+            .unwrap();
+        for quote in [
+            sim_quote_for_entry_gate(
+                &reversal_evaluation.candidate.long_leg.symbol,
+                1_980_000,
+                1_990_000,
+                trigger_at + ChronoDuration::milliseconds(30),
+            ),
+            sim_quote_for_entry_gate(
+                &reversal_evaluation.candidate.short_leg.symbol,
+                1_000_000,
+                1_010_000,
+                trigger_at + ChronoDuration::milliseconds(31),
+            ),
+            sim_quote_for_entry_gate(
+                &reversal_evaluation.candidate.long_leg.symbol,
+                1_980_000,
+                1_990_000,
+                trigger_at + ChronoDuration::milliseconds(36),
+            ),
+        ] {
+            let events = filled_runtime.exchange.on_quote(quote.clone()).unwrap();
+            filled_runtime.quotes.insert(quote.symbol.clone(), quote);
+            filled_runtime.consume_execution_events(events).unwrap();
+        }
+        let root = filled_runtime
+            .positions
+            .get(&closure.parent_position_id)
+            .unwrap();
+        assert_eq!(
+            root.loss_protection.as_ref().unwrap().state,
+            LossProtectionState::Reversed
+        );
+        let child = filled_runtime
+            .positions
+            .values()
+            .find(|state| state.position.status != PositionStatus::Closed)
+            .expect("filled reversal child");
+        assert_eq!(
+            child.loss_protection.as_ref().unwrap().state,
             LossProtectionState::Reversed
         );
     }
