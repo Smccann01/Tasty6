@@ -8,9 +8,9 @@ StartLimitBurst=6
 
 [Service]
 Type=exec
-WorkingDirectory=%h/Desktop/Tasty 6
-ExecStartPre=/usr/bin/bash "%h/Desktop/Tasty 6/scripts/sim-morning-readiness.sh" --infrastructure-only
-ExecStart=/usr/bin/bash "%h/Desktop/Tasty 6/scripts/run-read-only-market-session.sh" 25200 SPY
+EnvironmentFile=%h/.config/tasty6/environment
+ExecStartPre=/usr/bin/bash -c 'exec "$TASTY6_HOME/scripts/sim-morning-readiness.sh" --infrastructure-only'
+ExecStart=/usr/bin/bash -c 'exec "$TASTY6_HOME/scripts/run-read-only-market-session.sh" 25200 SPY'
 TimeoutStartSec=infinity
 TimeoutStopSec=2min
 KillSignal=SIGINT

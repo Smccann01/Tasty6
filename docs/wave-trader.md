@@ -86,6 +86,12 @@ same tick despite the normal symbol cooldown. No other gate is bypassed. The new
 fresh quotes, after-cost positive economics, capacity, loss and defined-risk headroom, and the final
 authoritative `consider()` result.
 
+The entry economics gate is derived from the position stop rather than duplicated configuration:
+immediate-liquidation return must exceed `stop + 5% RoR headroom`. The default −20% stop therefore
+implies a −15% floor. Completed trade evidence separately records fees, modeled entry slippage,
+opening/closing spread cost, initial liquidation return, stop, and exit cause. Attribution reports
+preserve explicit missing coverage for older trades.
+
 `<state-dir>/fast-entry.json` publishes the current magazine, Action Hunter focus, blocked rows,
 recent trigger/fire decisions, worker health, shadow/submission counts, deliberate confirmation time,
 p95 ingest-to-decision, p99 hot evaluation, and p95 decision-to-submit. The same operating summary

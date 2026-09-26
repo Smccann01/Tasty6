@@ -1,11 +1,11 @@
 [Unit]
 Description=Tasty 6 accepted-session simulation and research pipeline for %i
 After=tasty6-qualification-%i.service
-ConditionPathExists=%h/Desktop/Tasty 6/data/movers/golden-normalized-session-%i-SPY/qualification-complete.json
 
 [Service]
 Type=oneshot
-WorkingDirectory=%h/Desktop/Tasty 6
-ExecStart=/usr/bin/bash "%h/Desktop/Tasty 6/scripts/run-qualified-complete-pipeline.sh" %i SPY
+EnvironmentFile=%h/.config/tasty6/environment
+ExecCondition=/usr/bin/bash -c 'test -f "$TASTY6_HOME/data/movers/golden-normalized-session-%i-SPY/qualification-complete.json"'
+ExecStart=/usr/bin/bash -c 'exec "$TASTY6_HOME/scripts/run-qualified-complete-pipeline.sh" %i SPY'
 TimeoutStartSec=infinity
 NoNewPrivileges=yes

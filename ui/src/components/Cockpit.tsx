@@ -191,8 +191,11 @@ function CockpitInstruments({
           <Row label="Candidate / book" value={`${money(policy.maximumCandidateLoss)} / ${money(policy.maximumTotalDefinedRisk)}`} />
           <Row label="Positions / daily" value={`${policy.maximumOpenPositions} / ${policy.maximumDailySelectedOrders}`} />
           <Row label="Daily loss / cooldown" value={`−${money(policy.maximumDailyLoss)} / ${Math.round(policy.symbolCooldownSeconds / 60)}m`} />
-          {policy.minimumLiquidationBufferReturnOnRisk !== undefined && (
-            <Row label="Liquidation buffer" value={`> ${percent(policy.minimumLiquidationBufferReturnOnRisk)}`} />
+          {policy.minimumEntryStopHeadroomReturnOnRisk !== undefined && (
+            <Row label="Entry / stop headroom" value={`≥ ${percent(policy.minimumEntryStopHeadroomReturnOnRisk)}`} />
+          )}
+          {policy.effectiveMinimumEntryLiquidationReturnOnRisk !== undefined && (
+            <Row label="Effective entry floor" value={`> ${percent(policy.effectiveMinimumEntryLiquidationReturnOnRisk)}`} />
           )}
         </dl>
       </section>
@@ -605,10 +608,10 @@ const OVERLAY_SLIDERS = [
   { key: 'maximumCandidateLoss', label: 'Max candidate loss', min: 50, max: 500, step: 10, kind: 'money' },
   { key: 'maximumTotalDefinedRisk', label: 'Max book risk', min: 200, max: 2000, step: 50, kind: 'money' },
   { key: 'maximumOpenPositions', label: 'Max open', min: 1, max: 5, step: 1, kind: 'number' },
-  { key: 'maximumDailySelectedOrders', label: 'Max daily entries', min: 1, max: 48, step: 1, kind: 'number' },
+  { key: 'maximumDailySelectedOrders', label: 'Max daily entries', min: 1, max: 12, step: 1, kind: 'number' },
   { key: 'maximumDailyLoss', label: 'Max daily loss', min: 50, max: 500, step: 10, kind: 'money' },
   { key: 'symbolCooldownSeconds', label: 'Symbol cooldown', min: 60, max: 900, step: 30, kind: 'seconds' },
-  { key: 'minimumLiquidationBufferReturnOnRisk', label: 'Liquidation buffer', min: -0.80, max: 0, step: 0.01, kind: 'percent' },
+  { key: 'minimumEntryStopHeadroomReturnOnRisk', label: 'Entry / stop headroom', min: 0.05, max: 0.20, step: 0.01, kind: 'percent' },
 ] as const
 
 const CAP_KEYS = new Set<(typeof OVERLAY_SLIDERS)[number]['key']>([
@@ -633,7 +636,7 @@ function overlayDraftFrom(policy: ControlPlaneSimExecutionView): OverlayDraft {
     maximumDailySelectedOrders: policy.maximumDailySelectedOrders,
     maximumDailyLoss: policy.maximumDailyLoss,
     symbolCooldownSeconds: policy.symbolCooldownSeconds,
-    minimumLiquidationBufferReturnOnRisk: policy.minimumLiquidationBufferReturnOnRisk ?? -0.15,
+    minimumEntryStopHeadroomReturnOnRisk: policy.minimumEntryStopHeadroomReturnOnRisk ?? 0.05,
   }
 }
 

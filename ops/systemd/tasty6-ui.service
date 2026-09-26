@@ -5,8 +5,8 @@ After=network.target tasty6-projection.service
 
 [Service]
 Type=simple
-WorkingDirectory=%h/Desktop/Tasty 6/ui
-ExecStart=/usr/bin/npm run dev
+EnvironmentFile=%h/.config/tasty6/environment
+ExecStart=/usr/bin/bash -c 'cd "$TASTY6_HOME/ui" && exec /usr/bin/npm run dev'
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=true

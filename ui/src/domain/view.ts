@@ -675,7 +675,8 @@ export interface ControlPlaneSimExecutionView {
   maximumDailySelectedOrders: number
   maximumDailyLoss: number
   symbolCooldownSeconds: number
-  minimumLiquidationBufferReturnOnRisk?: number
+  minimumEntryStopHeadroomReturnOnRisk?: number
+  effectiveMinimumEntryLiquidationReturnOnRisk?: number
 }
 
 export interface ControlPlaneForecastTradeView {

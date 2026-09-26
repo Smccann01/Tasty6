@@ -418,14 +418,15 @@ fn utc_trading_date() -> NaiveDate {
 const SIM_POSITION_MARK_BUCKET_SECONDS: i64 = 5;
 const SIM_ENTRY_COMMISSION_MICROS_PER_CONTRACT: i64 = 650_000;
 const SIM_ENTRY_FIXED_ORDER_FEE_MICROS: i64 = 100_000;
+const SIM_SLIPPAGE_MICROS_PER_LEG: i64 = 5_000;
 const MAX_EXACT_MONEY_MICROS: u64 = 9_007_199_254_740_992;
 const LIVE_TAIL_THRESHOLD_SECONDS: i64 = 5;
 const RECOVERY_PREDICTION_WARMUP_SECONDS: i64 = 60;
 const UI_RECOVERY_MOVER_WINDOW_SECONDS: i64 = 600;
 
 const OPERATING_POLICY_BUNDLE_VERSION: &str =
-    "TASTY6_OPERATING_POLICY_BUNDLE_V3_FAST_DIRECTIONAL_REVERSAL";
-const SIM_EXECUTION_POLICY_VERSION: &str = "TASTY6_SIM_FAST_DIRECTIONAL_POLICY_V3";
+    "TASTY6_OPERATING_POLICY_BUNDLE_V4_ENTRY_HEADROOM_ATTRIBUTION";
+const SIM_EXECUTION_POLICY_VERSION: &str = "TASTY6_SIM_FAST_DIRECTIONAL_POLICY_V4";
 const POSITION_POLICY_VERSION: &str = "TASTY6_POSITION_POLICY_ENTRY_REFERENCED_STOP_V2";
 const FORECAST_TRADE_POLICY_VERSION: &str =
     "TASTY6_FORECAST_TRADE_POLICY_V3_ENTRY_REFERENCED_FAST_REVERSAL";
@@ -457,7 +458,12 @@ struct SimExecutionPolicy {
     maximum_daily_selected_orders: u64,
     maximum_daily_loss_micros: i64,
     symbol_cooldown_seconds: i64,
-    minimum_liquidation_buffer_return_on_risk: f64,
+    #[serde(default = "default_entry_stop_headroom_return_on_risk")]
+    minimum_entry_stop_headroom_return_on_risk: f64,
+}
+
+const fn default_entry_stop_headroom_return_on_risk() -> f64 {
+    0.05
 }
 
 impl Default for SimExecutionPolicy {
@@ -474,7 +480,8 @@ impl Default for SimExecutionPolicy {
             maximum_daily_selected_orders: 12,
             maximum_daily_loss_micros: 500_000_000,
             symbol_cooldown_seconds: 900,
-            minimum_liquidation_buffer_return_on_risk: -0.15,
+            minimum_entry_stop_headroom_return_on_risk: default_entry_stop_headroom_return_on_risk(
+            ),
         }
     }
 }
@@ -1330,6 +1337,8 @@ struct RuntimePositionEvidence {
     stop_loss_marks: u8,
     #[serde(default)]
     wave_id: Option<WaveId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_spread_cost_micros: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1360,6 +1369,22 @@ struct ResearchTradeProjection {
     return_on_defined_risk: Option<f64>,
     exit_trigger: Option<String>,
     fees_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entry_fees_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_fees_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entry_slippage_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entry_round_trip_spread_cost_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_spread_cost_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entry_liquidation_pnl_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entry_liquidation_return_on_risk: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stop_loss_return_on_risk: Option<f64>,
     prediction_id: String,
     candidate_id: String,
     policy_version: String,
@@ -1516,7 +1541,7 @@ fn simulation_fill_policy(policy_version: &str) -> SimFillPolicy {
         acknowledgement_latency_ms: 10,
         minimum_fill_latency_ms: 25,
         maximum_quote_age_ms: 2_000,
-        slippage_micros_per_leg: 5_000,
+        slippage_micros_per_leg: SIM_SLIPPAGE_MICROS_PER_LEG,
         commission_micros_per_contract: 650_000,
         fixed_order_fee_micros: 100_000,
         liquidity_participation_bps: 1_000,
@@ -2015,12 +2040,12 @@ impl LiveSimulationRuntime {
             self.record_selection_rejection("ENTRY_LIQUIDATION_MARK_UNAVAILABLE");
             return Ok(());
         };
-        if immediate_return_on_risk
-            <= self
+        let required_entry_return_on_risk = self.forecast_trade_policy.stop_loss_return_on_risk
+            + self
                 .execution_policy
-                .minimum_liquidation_buffer_return_on_risk
-        {
-            self.record_selection_rejection("ENTRY_LIQUIDATION_TOO_CLOSE_TO_STOP");
+                .minimum_entry_stop_headroom_return_on_risk;
+        if immediate_return_on_risk <= required_entry_return_on_risk {
+            self.record_selection_rejection("ENTRY_STOP_HEADROOM_BELOW_LIMIT");
             return Ok(());
         }
         let request = spread_order_request(
@@ -2911,6 +2936,7 @@ impl LiveSimulationRuntime {
                     forecast_valid_seen: false,
                     stop_loss_marks: 0,
                     wave_id: order.wave_id,
+                    exit_spread_cost_micros: None,
                 },
             );
             self.pending_symbols.remove(&order.symbol);
@@ -2953,6 +2979,8 @@ impl LiveSimulationRuntime {
             else {
                 continue;
             };
+            let close_spread_cost_micros =
+                position_close_spread_cost_micros(&position, &self.quotes);
             let underlying_price_micros = self
                 .underlying_prices
                 .get(&position.symbol)
@@ -3083,6 +3111,7 @@ impl LiveSimulationRuntime {
                 self.pending_position_updates.push(update.clone());
             }
             if was_open && state.position.status == PositionStatus::Closed {
+                state.exit_spread_cost_micros = close_spread_cost_micros;
                 self.closed_pnls.push(update.decision.after_cost_pnl_micros);
                 self.increment_funnel("CLOSED", 1);
             }
@@ -3165,6 +3194,17 @@ impl LiveSimulationRuntime {
                     .map(|order| reconstruct_execution(&order.events))
                     .transpose()?
                     .map(|execution| execution.commission_and_fees_micros);
+                let entry_slippage = order
+                    .is_some()
+                    .then(|| position_entry_slippage_micros(position))
+                    .flatten();
+                let entry_liquidation_pnl = position.entry_liquidation_pnl_micros;
+                let entry_round_trip_spread_cost = entry_liquidation_pnl.and_then(|baseline| {
+                    let known_costs = entry_fees?
+                        .checked_add(position.exit_fees_micros)?
+                        .checked_add(entry_slippage?)?;
+                    Some(baseline.saturating_neg().saturating_sub(known_costs).max(0))
+                });
                 let fees = entry_fees.map(|entry| {
                     if closed {
                         entry.saturating_add(position.exit_fees_micros)
@@ -3229,6 +3269,17 @@ impl LiveSimulationRuntime {
                         .map(exit_trigger_label)
                         .map(str::to_owned),
                     fees_micros: fees,
+                    entry_fees_micros: entry_fees,
+                    exit_fees_micros: closed.then_some(position.exit_fees_micros),
+                    entry_slippage_micros: entry_slippage,
+                    entry_round_trip_spread_cost_micros: entry_round_trip_spread_cost,
+                    exit_spread_cost_micros: closed
+                        .then_some(state.exit_spread_cost_micros)
+                        .flatten(),
+                    entry_liquidation_pnl_micros: entry_liquidation_pnl,
+                    entry_liquidation_return_on_risk: entry_liquidation_pnl
+                        .map(|pnl| pnl as f64 / position.maximum_loss_micros.max(1) as f64),
+                    stop_loss_return_on_risk: state.policy.stop_loss_return_on_risk,
                     prediction_id: position.prediction_id.to_string(),
                     candidate_id: position.candidate_id.to_string(),
                     policy_version: position.exit_policy_version.clone(),
@@ -3343,6 +3394,92 @@ impl LiveSimulationRuntime {
         summaries
     }
 
+    fn research_failure_attribution(trades: &[ResearchTradeProjection]) -> Value {
+        let closed = trades
+            .iter()
+            .filter(|trade| trade.status == "CLOSED")
+            .collect::<Vec<_>>();
+        let mut exit_causes = BTreeMap::<String, (u64, i64)>::new();
+        let mut friction_buckets = BTreeMap::<&'static str, (u64, i64)>::new();
+        let mut friction_available = 0_u64;
+        for trade in &closed {
+            let pnl = trade.pnl_micros.unwrap_or_default();
+            let cause = trade
+                .exit_trigger
+                .as_deref()
+                .unwrap_or("UNKNOWN")
+                .to_owned();
+            let cause_entry = exit_causes.entry(cause).or_default();
+            cause_entry.0 = cause_entry.0.saturating_add(1);
+            cause_entry.1 = cause_entry.1.saturating_add(pnl);
+            if let Some(friction) = trade.entry_liquidation_return_on_risk {
+                friction_available = friction_available.saturating_add(1);
+                let bucket = if friction <= -0.20 {
+                    "AT_OR_BELOW_NEGATIVE_20"
+                } else if friction <= -0.10 {
+                    "NEGATIVE_20_TO_10"
+                } else if friction < 0.0 {
+                    "NEGATIVE_10_TO_ZERO"
+                } else {
+                    "NON_NEGATIVE"
+                };
+                let bucket_entry = friction_buckets.entry(bucket).or_default();
+                bucket_entry.0 = bucket_entry.0.saturating_add(1);
+                bucket_entry.1 = bucket_entry.1.saturating_add(pnl);
+            }
+        }
+        let completed = u64::try_from(closed.len()).unwrap_or(u64::MAX);
+        let missing_friction = completed.saturating_sub(friction_available);
+        let exit_causes = exit_causes
+            .into_iter()
+            .map(|(cause, (trades, pnl))| {
+                json!({"exitCause": cause, "trades": trades, "totalPnlMicros": pnl})
+            })
+            .collect::<Vec<_>>();
+        let friction_buckets = [
+            "AT_OR_BELOW_NEGATIVE_20",
+            "NEGATIVE_20_TO_10",
+            "NEGATIVE_10_TO_ZERO",
+            "NON_NEGATIVE",
+        ]
+        .into_iter()
+        .map(|bucket| {
+            let (trades, pnl) = friction_buckets.get(bucket).copied().unwrap_or_default();
+            json!({"bucket": bucket, "trades": trades, "totalPnlMicros": pnl})
+        })
+        .collect::<Vec<_>>();
+        let sum_optional = |field: fn(&ResearchTradeProjection) -> Option<i64>| {
+            trades.iter().filter_map(field).sum::<i64>()
+        };
+        let count_optional = |field: fn(&ResearchTradeProjection) -> Option<i64>| {
+            u64::try_from(trades.iter().filter_map(field).count()).unwrap_or(u64::MAX)
+        };
+        json!({
+            "authority": "OBSERVED_SIM_TRADE_EVIDENCE",
+            "completedTrades": completed,
+            "byExitCause": exit_causes,
+            "entryFriction": {
+                "availableTrades": friction_available,
+                "missingTrades": missing_friction,
+                "buckets": friction_buckets,
+                "historicalCoverageCaveat": (missing_friction > 0)
+                    .then_some("HISTORICAL_ENTRY_FRICTION_NOT_RECORDED")
+            },
+            "transactionCosts": {
+                "entryFeesMicros": sum_optional(|trade| trade.entry_fees_micros),
+                "entryFeeObservations": count_optional(|trade| trade.entry_fees_micros),
+                "exitFeesMicros": sum_optional(|trade| trade.exit_fees_micros),
+                "exitFeeObservations": count_optional(|trade| trade.exit_fees_micros),
+                "entrySlippageMicros": sum_optional(|trade| trade.entry_slippage_micros),
+                "entrySlippageObservations": count_optional(|trade| trade.entry_slippage_micros),
+                "entryRoundTripSpreadCostMicros": sum_optional(|trade| trade.entry_round_trip_spread_cost_micros),
+                "entryRoundTripSpreadCostObservations": count_optional(|trade| trade.entry_round_trip_spread_cost_micros),
+                "exitSpreadCostMicros": sum_optional(|trade| trade.exit_spread_cost_micros),
+                "exitSpreadCostObservations": count_optional(|trade| trade.exit_spread_cost_micros)
+            }
+        })
+    }
+
     #[allow(clippy::cast_precision_loss)]
     fn research_projection(
         &self,
@@ -3394,6 +3531,15 @@ impl LiveSimulationRuntime {
             .iter()
             .filter_map(|trade| trade.fees_micros)
             .sum::<i64>();
+        let total_slippage_micros = trades
+            .iter()
+            .filter_map(|trade| trade.entry_slippage_micros)
+            .sum::<i64>();
+        let slippage_observations = trades
+            .iter()
+            .filter(|trade| trade.entry_slippage_micros.is_some())
+            .count();
+        let failure_attribution = Self::research_failure_attribution(trades);
         let total_defined_risk_micros = trades
             .iter()
             .map(|trade| trade.maximum_loss_micros)
@@ -3401,7 +3547,7 @@ impl LiveSimulationRuntime {
         let source_hash =
             hash_config(&json!({"run_id": run_id, "selected": self.selected_orders}))?;
         let config_hash = hash_config(&json!({
-            "selector": "positive_ev_directional_ror5_liquidity40_entry_liquidation15_v3",
+            "selector": "positive_ev_directional_ror5_liquidity40_stop_plus_headroom5_v4",
             "fill": "conservative_natural_side_live_sim_v1",
             "position": "target30_stop20_time15_live_sim_v1"
         }))?;
@@ -3418,6 +3564,7 @@ impl LiveSimulationRuntime {
             "filled_trades": filled_trades,
             "daily_summaries": daily_summaries,
             "trades": trades,
+            "failure_attribution": failure_attribution,
             "strike_model_evidence": strike_model_evidence,
             "metrics": [{
                 "population": "SIMULATION_SELECTED",
@@ -3442,7 +3589,8 @@ impl LiveSimulationRuntime {
                 "total_defined_risk_micros": total_defined_risk_micros,
                 "return_on_defined_risk": Value::Null,
                 "maximum_drawdown_micros": maximum_drawdown,
-                "total_slippage_micros": 0,
+                "total_slippage_micros": total_slippage_micros,
+                "slippage_observations": slippage_observations,
                 "total_fees_micros": total_fees_micros
             }]
         }))
@@ -7252,8 +7400,14 @@ impl SessionEngine {
                 "fillVersion": self.policy_bundle.fill_version,
                 "positionVersion": self.policy_bundle.position_version,
                 "forecastTradeVersion": FORECAST_TRADE_POLICY_VERSION,
-                "simExecution": sim_execution_control_view(&self.simulation.execution_policy),
-                "compiledSimExecution": sim_execution_control_view(&self.policy_bundle.sim_execution),
+                "simExecution": sim_execution_control_view(
+                    &self.simulation.execution_policy,
+                    self.simulation.forecast_trade_policy.stop_loss_return_on_risk,
+                ),
+                "compiledSimExecution": sim_execution_control_view(
+                    &self.policy_bundle.sim_execution,
+                    ForecastTradePolicy::default().stop_loss_return_on_risk,
+                ),
                 "forecastTrade": forecast_trade_control_view(&self.simulation.forecast_trade_policy),
                 "compiledForecastTrade": forecast_trade_control_view(&ForecastTradePolicy::default()),
                 "overlay": overlay_control_view(self.simulation.execution_overlay.as_ref()),
@@ -8596,6 +8750,36 @@ fn position_close_cash_flow(
             .checked_mul(quantity)?,
         source_timestamp?,
     ))
+}
+
+/// Natural-side close friction versus the same quotes' midpoint. This is captured at the actual
+/// closing decision, so later research can separate directional loss from exit spread cost.
+fn position_close_spread_cost_micros(
+    position: &ManagedPosition,
+    quotes: &BTreeMap<String, SimMarketQuote>,
+) -> Option<i64> {
+    let per_share = position.legs.iter().try_fold(0_i64, |total, leg| {
+        let quote = quotes.get(&leg.symbol)?;
+        let half_spread = quote
+            .ask_micros
+            .checked_sub(quote.bid_micros)?
+            .checked_div(2)?;
+        total.checked_add(half_spread.checked_mul(i64::from(leg.quantity))?)
+    })?;
+    per_share
+        .checked_mul(i64::from(position.multiplier))?
+        .checked_mul(i64::from(position.quantity.unsigned_abs()))
+}
+
+/// Exact entry slippage for positions filled by the current fixed SIM fill policy.
+fn position_entry_slippage_micros(position: &ManagedPosition) -> Option<i64> {
+    let contracts_per_unit = position.legs.iter().try_fold(0_i64, |total, leg| {
+        total.checked_add(i64::from(leg.quantity))
+    })?;
+    contracts_per_unit
+        .checked_mul(SIM_SLIPPAGE_MICROS_PER_LEG)?
+        .checked_mul(i64::from(position.multiplier))?
+        .checked_mul(i64::from(position.quantity.unsigned_abs()))
 }
 
 /// Estimates the return that would be realized if a newly selected spread filled at its limit and
@@ -10059,7 +10243,9 @@ fn spread_cycle_score(
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn sim_execution_control_view(policy: &SimExecutionPolicy) -> Value {
+fn sim_execution_control_view(policy: &SimExecutionPolicy, stop_loss_return_on_risk: f64) -> Value {
+    let effective_entry_floor =
+        stop_loss_return_on_risk + policy.minimum_entry_stop_headroom_return_on_risk;
     json!({
         "minimumExpectedPnl": policy.minimum_expected_pnl_micros / 1_000_000.0,
         "minimumReturnOnRisk": policy.minimum_return_on_risk,
@@ -10071,7 +10257,8 @@ fn sim_execution_control_view(policy: &SimExecutionPolicy) -> Value {
         "maximumDailySelectedOrders": policy.maximum_daily_selected_orders,
         "maximumDailyLoss": policy.maximum_daily_loss_micros as f64 / 1_000_000.0,
         "symbolCooldownSeconds": policy.symbol_cooldown_seconds,
-        "minimumLiquidationBufferReturnOnRisk": policy.minimum_liquidation_buffer_return_on_risk,
+        "minimumEntryStopHeadroomReturnOnRisk": policy.minimum_entry_stop_headroom_return_on_risk,
+        "effectiveMinimumEntryLiquidationReturnOnRisk": effective_entry_floor,
     })
 }
 
@@ -10143,7 +10330,26 @@ fn merge_session_overlay(
     } else {
         compiled_trade.clone()
     };
+    validate_entry_stop_headroom(&execution, &trade)?;
     Ok((execution, trade, Value::Object(fields)))
+}
+
+fn validate_entry_stop_headroom(
+    execution: &SimExecutionPolicy,
+    trade: &ForecastTradePolicy,
+) -> Result<()> {
+    let headroom = execution.minimum_entry_stop_headroom_return_on_risk;
+    let effective_floor = trade.stop_loss_return_on_risk + headroom;
+    if !headroom.is_finite()
+        || headroom <= 0.0
+        || !effective_floor.is_finite()
+        || effective_floor >= 0.0
+    {
+        bail!(
+            "entry stop headroom must be positive and keep the effective immediate-liquidation floor below zero"
+        )
+    }
+    Ok(())
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -10173,10 +10379,15 @@ fn merge_sim_execution_overlay(
                 policy.minimum_return_on_risk = next;
                 fields.insert(key.clone(), json!(next));
             }
-            "minimumLiquidationBufferReturnOnRisk" => {
+            "minimumEntryStopHeadroomReturnOnRisk" => {
                 let next = overlay_finite(value, key)?;
-                overlay_range(key, next, -0.80, 0.0)?;
-                policy.minimum_liquidation_buffer_return_on_risk = next;
+                overlay_range(
+                    key,
+                    next,
+                    compiled.minimum_entry_stop_headroom_return_on_risk,
+                    0.20,
+                )?;
+                policy.minimum_entry_stop_headroom_return_on_risk = next;
                 fields.insert(key.clone(), json!(next));
             }
             "minimumLiquidityScore" => {
@@ -11384,6 +11595,18 @@ mod tests {
     #[test]
     fn sim_execution_overlay_tightens_gates_and_rejects_loosened_caps() {
         let compiled = SimExecutionPolicy::default();
+        let mut legacy = serde_json::to_value(&compiled).unwrap();
+        let legacy_object = legacy.as_object_mut().unwrap();
+        legacy_object.remove("minimum_entry_stop_headroom_return_on_risk");
+        legacy_object.insert(
+            "minimum_liquidation_buffer_return_on_risk".to_owned(),
+            json!(-0.15),
+        );
+        let migrated: SimExecutionPolicy = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            migrated.minimum_entry_stop_headroom_return_on_risk,
+            default_entry_stop_headroom_return_on_risk()
+        );
         let (policy, fields) = merge_sim_execution_overlay(
             &compiled,
             &json!({
@@ -11455,7 +11678,25 @@ mod tests {
         assert_eq!(overlaid.invalidation_marks, 1);
         assert_eq!(overlaid.hold_floor_seconds, 120);
         assert_eq!(overlaid.ranking_expected_value, 0.40);
+        assert!(
+            (overlaid.stop_loss_return_on_risk
+                + execution.minimum_entry_stop_headroom_return_on_risk
+                + 0.10)
+                .abs()
+                < f64::EPSILON
+        );
         assert!(fields.get("forecastTrade").is_some());
+        assert!(
+            merge_session_overlay(
+                &compiled,
+                &trade,
+                &json!({
+                    "minimumEntryStopHeadroomReturnOnRisk": 0.20,
+                    "forecastTrade": {"stopLossReturnOnRisk": -0.15}
+                })
+            )
+            .is_err()
+        );
         assert!(
             merge_session_overlay(
                 &compiled,
@@ -11511,10 +11752,19 @@ mod tests {
     #[test]
     fn control_plane_publishes_runtime_execution_and_forecast_trade_knobs() {
         let policy = SimExecutionPolicy::default();
-        let execution = sim_execution_control_view(&policy);
-        assert_eq!(execution["minimumLiquidationBufferReturnOnRisk"], -0.15);
+        let trade_policy = ForecastTradePolicy::default();
+        let execution = sim_execution_control_view(&policy, trade_policy.stop_loss_return_on_risk);
+        assert_eq!(execution["minimumEntryStopHeadroomReturnOnRisk"], 0.05);
+        assert!(
+            (execution["effectiveMinimumEntryLiquidationReturnOnRisk"]
+                .as_f64()
+                .unwrap()
+                + 0.15)
+                .abs()
+                < f64::EPSILON
+        );
         assert_eq!(execution["maximumDailySelectedOrders"], 12);
-        let trade = forecast_trade_control_view(&ForecastTradePolicy::default());
+        let trade = forecast_trade_control_view(&trade_policy);
         assert_eq!(trade["version"], FORECAST_TRADE_POLICY_VERSION);
         assert_eq!(trade["holdFloorSeconds"], FORECAST_HOLD_FLOOR_SECONDS);
         assert_eq!(trade["holdCeilingSeconds"], FORECAST_HOLD_CEILING_SECONDS);
@@ -12444,7 +12694,8 @@ mod tests {
 
         assert!(
             return_on_risk
-                > SimExecutionPolicy::default().minimum_liquidation_buffer_return_on_risk
+                > ForecastTradePolicy::default().stop_loss_return_on_risk
+                    + SimExecutionPolicy::default().minimum_entry_stop_headroom_return_on_risk
         );
     }
 
@@ -13281,6 +13532,47 @@ mod tests {
         assert_eq!(metric["wins"], 1);
         assert_eq!(metric["losses"], 1);
         assert_eq!(metric["total_pnl_micros"], 30_000_000);
+        assert_eq!(
+            projection["failure_attribution"]["entryFriction"]["availableTrades"],
+            0
+        );
+        assert_eq!(
+            projection["failure_attribution"]["entryFriction"]["missingTrades"],
+            2
+        );
+        assert_eq!(
+            projection["failure_attribution"]["entryFriction"]["historicalCoverageCaveat"],
+            "HISTORICAL_ENTRY_FRICTION_NOT_RECORDED"
+        );
+    }
+
+    #[test]
+    fn research_attribution_separates_exit_cause_and_entry_friction() {
+        let mut stop = research_trade_for_test("stop", 16, Some(-30_000_000));
+        stop.entry_liquidation_return_on_risk = Some(-0.12);
+        stop.entry_fees_micros = Some(1_400_000);
+        stop.exit_fees_micros = Some(1_000_000);
+        stop.entry_slippage_micros = Some(1_000_000);
+        stop.entry_round_trip_spread_cost_micros = Some(20_000_000);
+        stop.exit_spread_cost_micros = Some(8_000_000);
+        let mut target = research_trade_for_test("target", 16, Some(40_000_000));
+        target.entry_liquidation_return_on_risk = Some(-0.04);
+        let attribution = LiveSimulationRuntime::research_failure_attribution(&[stop, target]);
+
+        assert_eq!(attribution["completedTrades"], 2);
+        assert_eq!(attribution["entryFriction"]["availableTrades"], 2);
+        assert_eq!(attribution["entryFriction"]["missingTrades"], 0);
+        assert_eq!(
+            attribution["transactionCosts"]["entryRoundTripSpreadCostMicros"],
+            20_000_000
+        );
+        assert!(
+            attribution["byExitCause"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["exitCause"] == "STOP_LOSS" && row["trades"] == 1)
+        );
     }
 
     #[test]
@@ -13585,6 +13877,14 @@ mod tests {
                 .to_owned()
             }),
             fees_micros: Some(2_000_000),
+            entry_fees_micros: None,
+            exit_fees_micros: None,
+            entry_slippage_micros: None,
+            entry_round_trip_spread_cost_micros: None,
+            exit_spread_cost_micros: None,
+            entry_liquidation_pnl_micros: None,
+            entry_liquidation_return_on_risk: None,
+            stop_loss_return_on_risk: None,
             prediction_id: format!("prediction-{id}"),
             candidate_id: format!("candidate-{id}"),
             policy_version: "test-policy-v1".to_owned(),

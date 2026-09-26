@@ -1303,7 +1303,9 @@ uses 250 ms buckets, one-second persistence, a 500 ms opposing-position reversal
 500 ms maximum sample gap, and a 500 ms release. A
 fire requires a direction-matched live ticket, no hard cached TastyCast opposition, a two-second live quote last-look for every leg,
 sufficient remaining excursion and time, first-20%-of-wave entry, no prior fire for the WaveId, and
-a bounded dynamic portfolio last-look. The authoritative SIM state then executes the unchanged
+a bounded dynamic portfolio last-look. Immediate-liquidation return must also exceed the configured
+stop by five return-on-risk points; with the compiled −20% stop the derived entry floor is −15%, and
+the two values cannot drift independently. The authoritative SIM state then executes the unchanged
 `consider()` against the exact candidate; any race fails closed. Fast-entry audit writes are queued
 and drained by the publication cycle instead of blocking the market-event path.
 
@@ -1758,7 +1760,11 @@ limits); a new session loads that archive and merges it by immutable trade ID wi
 closed positions. `trades[]` and the leading completed-trade population therefore describe the same
 cross-session evidence set. Each trade carries its symbol, vertical legs,
 entry/exit timestamps and cash flows, realized or current marked P&L, outcome/exit trigger,
-directional path state, defined risk, fees, policy, and prediction/candidate lineage. Server-computed
+directional path state, defined risk, fees, policy, and prediction/candidate lineage. New rows also
+carry entry and exit fees separately, modeled entry slippage, initial round-trip spread cost,
+closing spread cost, entry-liquidation P&L/RoR, and the governing stop. The research projection
+aggregates realized P&L by exit cause and by initial-friction band, with explicit available/missing
+coverage counts so pre-instrumentation history is never backfilled by assumption. Server-computed
 `daily_summaries[]` groups those records by trading date and publishes filled/completed/open counts,
 wins/losses, win rate, realized P&L, expectancy, drawdown, and fees. The runtime adapter verifies
 ledger counts and daily realized P&L against the trade records before the UI accepts the projection;

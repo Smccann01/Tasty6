@@ -2,7 +2,7 @@
 Description=Watch for Tasty 6 accepted Build 3 session marker for %i
 
 [Path]
-PathExists=%h/Desktop/Tasty 6/data/movers/golden-normalized-session-%i-SPY/qualification-complete.json
+PathExists=@TASTY6_HOME@/data/movers/golden-normalized-session-%i-SPY/qualification-complete.json
 Unit=tasty6-qualified-pipeline@%i.service
 
 [Install]

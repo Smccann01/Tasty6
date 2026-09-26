@@ -515,8 +515,11 @@ function simExecutionShape(value: unknown): boolean {
     && Number.isInteger(value.maximumDailySelectedOrders)
     && finite(value.maximumDailyLoss)
     && Number.isInteger(value.symbolCooldownSeconds)
-    && (value.minimumLiquidationBufferReturnOnRisk === undefined
-      || finite(value.minimumLiquidationBufferReturnOnRisk))
+    && (value.minimumEntryStopHeadroomReturnOnRisk === undefined
+      || (finite(value.minimumEntryStopHeadroomReturnOnRisk)
+        && Number(value.minimumEntryStopHeadroomReturnOnRisk) > 0))
+    && (value.effectiveMinimumEntryLiquidationReturnOnRisk === undefined
+      || finite(value.effectiveMinimumEntryLiquidationReturnOnRisk))
 }
 
 function teacher(value: unknown): boolean {

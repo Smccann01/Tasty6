@@ -125,6 +125,12 @@ risk. Normal stops use adverse excursion from the immediate post-fill conservati
 value, so bid/ask friction cannot stop a trade by itself. Actual P&L remains fully after-cost, and a
 separate −40% total-return circuit breaker remains absolute.
 
+Entry economics are coupled to that stop: immediate-liquidation return must be greater than the
+configured stop plus 5% return-on-risk headroom. The default −20% stop therefore produces a −15%
+entry floor automatically. New ledger rows separately retain fees, entry slippage, opening and
+closing spread cost, initial liquidation return, and exit cause; old rows expose missing coverage
+instead of receiving reconstructed values.
+
 The compiled session limit is 12 selected orders. Its selected/filled counts and realized losses
 are atomically persisted against the America/Chicago trading date, so restarting a process cannot
 reset an intraday limit.
@@ -213,7 +219,15 @@ Inspect the scheduled session and its two readiness levels:
 
 The strict check intentionally fails unless the projection reports
 `ACTIVE_SIMULATION_EXECUTION`. Systemd units for the UI, projection server, scheduled market
-session, and qualified pipeline are under [`ops/systemd`](ops/systemd).
+session, and qualified pipeline are under [`ops/systemd`](ops/systemd). Install them from any
+checkout location with:
+
+```bash
+./scripts/install-user-services.sh
+```
+
+The installer writes the resolved checkout to `~/.config/tasty6/environment`; checked-in units do
+not embed a Desktop, Downloads, username, or repository path.
 
 ### Replay the Wave path
 

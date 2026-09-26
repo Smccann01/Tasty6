@@ -2,7 +2,7 @@
 
 Acceptance gates are recorded here. A later failure or contract change reopens affected gates.
 
-## 2026-09-26 Fast directional and reversal policy V3
+## 2026-09-26 Fast directional and reversal policy V4
 
 - Fast shelves now use separate direction-conditioned ScenarioSets instead of valuing both sides
   through one unconditional forecast. The explicit SIM-learning prior is 65% continuation, 25%
@@ -15,15 +15,23 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
   ordinary −20% stop measures excursion from that baseline with two-mark confirmation and no
   90-second delay; a separate −40% total after-cost circuit breaker remains absolute. Natural-side
   fills, slippage, fees, and reported P&L are unchanged.
-- The entry liquidation guard is restored from −50% to −15%, and the compiled daily order ceiling
-  is restored from 48 to 12. The session launcher supplies the America/Chicago trading date, and a
+- Entry eligibility is now an invariant: immediate-liquidation return must exceed the configured
+  stop plus five return-on-risk points of headroom. With the compiled −20% stop, the effective
+  floor is −15%; changing the stop automatically changes the floor, preventing the policies from
+  drifting apart. The compiled daily order ceiling is restored from 48 to 12. The session launcher
+  supplies the America/Chicago trading date, and a
   bounded atomic daily SIM state preserves selected/filled counts and realized losses across an
   intraday process restart instead of reconstructing the cap from closed trades alone.
+- New trade-ledger rows separately retain entry fees, modeled entry slippage, initial round-trip
+  spread cost, exit fees, closing spread cost, initial liquidation P&L/RoR, and the governing stop.
+  Research output aggregates P&L by exit cause and by initial-friction band. Historical rows that
+  predate these fields remain usable but report an explicit coverage gap rather than inferred data.
 - Audit overflow and operator pause are independent. Successful durable queue drain automatically
   clears only audit backpressure; an operator pause still requires an audited resume command.
 - End-of-day shutdown escalates SIGINT → SIGTERM → SIGKILL within bounded windows before journal
-  verification, learning, and storage compaction. Checked-in user units use `%h` rather than a
-  machine-specific home path.
+  verification, learning, and storage compaction. Checked-in user units load `TASTY6_HOME` from a
+  generated private environment file; `install-user-services.sh` resolves the invoking checkout,
+  so the units contain no username, Desktop, Downloads, or repository-location assumption.
 - Focused position, Wave, and session-engine tests pass. Representative regular-session outcome
   validation remains pending; this release is still SIM-only with broker-write capability `NONE`.
 
