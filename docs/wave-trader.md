@@ -41,8 +41,8 @@ The operating sequence is deliberately split:
 ```text
 WARM WORKER (coalescing 1–5 s)                HOT (each market event)
 Action Hunter focus + cached forecast         250 ms price/flow tape
-  → OI terrain + ScenarioSet + four families    → update 20/5/3 acceleration focus
-  → static consider() preclear                  → 1 s persistence
+  → OI terrain + conditional ScenarioSets        → update 20/5/3 acceleration focus
+  → static consider() preclear                  → 1 s entry / 500 ms reversal
   → STAGED / ARMED / BLOCKED                     → fresh-ticket lookup
   → age-indexed remaining-excursion curve        → cached-veto + bounded dynamic risk
   → immutable 3 s magazine                       → authoritative consider() bind
@@ -51,7 +51,8 @@ Action Hunter focus + cached forecast         250 ms price/flow tape
 
 `StagedCandidate`, `ArmedTicket`, `HotTrigger`, and `FireDecision` have immutable IDs and causal
 lineage. Defaults are a 5,000 ms magazine quote TTL, 330,000 ms provider-Greek TTL, 3,000 ms consider/ticket TTL,
-250 ms feature buckets, 1,000 ms persistence, 500 ms release, a 30-second absolute entry-age cap,
+250 ms feature buckets, 1,000 ms new-entry persistence, 500 ms opposing-position reversal
+persistence, 500 ms release, a 30-second absolute entry-age cap,
 an entry in the first 20% of predicted duration, and at least 60 seconds of predicted remainder.
 Any stale or future timestamp blocks the candidate; the hot loop never waits for a refresh.
 The Greek TTL includes a 30-second buffer over DXLink's observed five-minute authoritative cadence.
@@ -65,7 +66,10 @@ engine. Single calls and puts remain research expressions until they have a firs
 contract. Both directional shelves are built continuously. An ordinary cached TastyCast `ABSTAIN`
 does not close them; a recent forecast is a veto only when it strongly opposes the breakout
 direction. Each warm preclear runs `consider()` against a cloned current SIM state with
-direction-local evidence. The fire tick runs a small dynamic risk check, then the real state binds the
+direction-local evidence. Up and down shelves are valued independently against an explicit
+SIM-learning breakout prior: 65% continuation, 25% failure at 65% of the model-derived magnitude,
+and 10% stall. TastyCast supplies magnitude and keeps its hard veto; this prior is not a served
+forecast. The fire tick runs a small dynamic risk check, then the real state binds the
 breakout-selected family through `consider()`. This preserves pause, overlap, slot, loss,
 defined-risk, cooldown, teacher, liquidity, fill-uncertainty, positive after-cost economics, and
 liquidation-buffer gates without cloning the runtime on the hot path.
@@ -75,6 +79,12 @@ reference range, noise-normalizes the distance outside that range, requires velo
 direction, then blends acceleration and participation as confirmation. Acceleration inside the old
 range cannot fire. The default confirmation remains one second so a single noisy print does not
 become a trade.
+
+When that persistent signal opposes an open Wave, confirmation contracts to 500 ms. Management
+closes the old position before selection; a successfully closed position may be replaced on the
+same tick despite the normal symbol cooldown. No other gate is bypassed. The new trade still needs
+fresh quotes, after-cost positive economics, capacity, loss and defined-risk headroom, and the final
+authoritative `consider()` result.
 
 `<state-dir>/fast-entry.json` publishes the current magazine, Action Hunter focus, blocked rows,
 recent trigger/fire decisions, worker health, shadow/submission counts, deliberate confirmation time,

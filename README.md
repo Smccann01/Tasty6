@@ -31,7 +31,7 @@ tastytrade REST + DXLink
           │                                      │
           │                         immutable ARMED tickets (3 s TTL)
           │                                      ▼
- market ticks → 250 ms hot features → 1 s persistence → last-look consider/risk → SIM
+ market ticks → 250 ms hot features → 1 s entry / 500 ms reversal → last-look risk → SIM
                                                         │
                                                         ▼
                                               position manager → research ledger
@@ -107,14 +107,27 @@ SCAN → DETECT → FOCUS → ATTACK → MANAGE → LEARN
 It combines bounded action scanning, causal flow windows, OI terrain, stateful wave detection,
 short-horizon barrier races, real-contract selection, risk-first management, and post-hoc labels.
 The fast-entry slice keeps up to four exact vertical candidates per symbol and side staged on an
-independent warm worker. The worker owns ScenarioSet construction, four-family spread generation,
-evaluation, and static `consider()` preclear. Ordinary TastyCast abstention no longer blocks a
+independent warm worker. The worker owns direction-conditioned breakout ScenarioSets, four-family
+spread generation, evaluation, and static `consider()` preclear. The conditional 65/25/10
+continuation/failure/stall mixture is an explicit SIM-learning prior; TastyCast supplies its move
+magnitude and retains hard-veto authority. Ordinary TastyCast abstention no longer blocks a
 directional ticket; only a fresh cached forecast that strongly opposes the breakout can veto it.
 The market-event hot path requires an actual break beyond a causal pre-ignition range, aligned
 velocity, and one second of persistence. It never waits for forecast inference, chain crawling,
 structure search, or audit writes. At fire time fresh quotes, remaining excursion, positive
 after-cost economics, and bounded portfolio risk must still pass before the authoritative
 `consider()` binds the exact candidate for SIM submission.
+
+An opposing breakout against an open Wave confirms in 500 ms, requests the conservative SIM exit
+first, and may replace it on the same tick. That reversal may bypass only the symbol cooldown; it
+cannot bypass quote freshness, `consider()`, daily/portfolio loss, capacity, liquidity, or defined
+risk. Normal stops use adverse excursion from the immediate post-fill conservative liquidation
+value, so bid/ask friction cannot stop a trade by itself. Actual P&L remains fully after-cost, and a
+separate −40% total-return circuit breaker remains absolute.
+
+The compiled session limit is 12 selected orders. Its selected/filled counts and realized losses
+are atomically persisted against the America/Chicago trading date, so restarting a process cannot
+reset an intraday limit.
 
 The retired profitability-probability metric is no longer computed, stored, ranked, calibrated,
 or rendered. Directional breakout SIM trades supply the learner with completed-trade evidence,

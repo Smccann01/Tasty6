@@ -6,7 +6,7 @@ readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly REPOSITORY_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 readonly DURATION_SECONDS="${1:-28800}"
 readonly PRIMARY_SYMBOL="${2:-SPY}"
-readonly TRADING_DATE="$(date +%F)"
+readonly TRADING_DATE="$(TZ=America/Chicago date +%F)"
 readonly SAFE_SYMBOL="${PRIMARY_SYMBOL//\//_}"
 readonly SESSION_NAME="read-only-$(date -u +%Y%m%dT%H%M%SZ)-${SAFE_SYMBOL}"
 readonly SESSION_ROOT="${REPOSITORY_DIR}/data/live-read-only/${SESSION_NAME}"
@@ -92,23 +92,38 @@ readonly RECORDER_PID="$!"
 ENGINE_PID=""
 TASTYCAST_PID=""
 TRADE_QUALIFICATION_PID=""
+stop_child_bounded() {
+  local pid="$1"
+  local label="$2"
+  if [[ -z "${pid}" ]] || ! kill -0 "${pid}" 2>/dev/null; then
+    return 0
+  fi
+  kill -INT "${pid}" 2>/dev/null || true
+  for _ in $(seq 1 75); do
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      wait "${pid}" 2>/dev/null || true
+      return 0
+    fi
+    sleep 0.2
+  done
+  printf '%s ignored SIGINT; escalating to SIGTERM\n' "${label}" >&2
+  kill -TERM "${pid}" 2>/dev/null || true
+  for _ in $(seq 1 25); do
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      wait "${pid}" 2>/dev/null || true
+      return 0
+    fi
+    sleep 0.2
+  done
+  printf '%s ignored SIGTERM; forcing bounded shutdown\n' "${label}" >&2
+  kill -KILL "${pid}" 2>/dev/null || true
+  wait "${pid}" 2>/dev/null || true
+}
 cleanup() {
-  if [[ -n "${TRADE_QUALIFICATION_PID}" ]] && kill -0 "${TRADE_QUALIFICATION_PID}" 2>/dev/null; then
-    kill -INT "${TRADE_QUALIFICATION_PID}" 2>/dev/null || true
-    wait "${TRADE_QUALIFICATION_PID}" 2>/dev/null || true
-  fi
-  if [[ -n "${ENGINE_PID}" ]] && kill -0 "${ENGINE_PID}" 2>/dev/null; then
-    kill -INT "${ENGINE_PID}" 2>/dev/null || true
-    wait "${ENGINE_PID}" 2>/dev/null || true
-  fi
-  if [[ -n "${TASTYCAST_PID}" ]] && kill -0 "${TASTYCAST_PID}" 2>/dev/null; then
-    kill -INT "${TASTYCAST_PID}" 2>/dev/null || true
-    wait "${TASTYCAST_PID}" 2>/dev/null || true
-  fi
-  if kill -0 "${RECORDER_PID}" 2>/dev/null; then
-    kill "${RECORDER_PID}" 2>/dev/null || true
-    wait "${RECORDER_PID}" 2>/dev/null || true
-  fi
+  stop_child_bounded "${TRADE_QUALIFICATION_PID}" "trade qualification" || true
+  stop_child_bounded "${ENGINE_PID}" "session engine" || true
+  stop_child_bounded "${TASTYCAST_PID}" "TastyCast" || true
+  stop_child_bounded "${RECORDER_PID}" "recorder" || true
 }
 trap cleanup EXIT INT TERM
 
@@ -261,6 +276,7 @@ fi
 
 "${BIN_DIR}/tasty6-session-engine" \
   "${NORMALIZED_JOURNAL}" \
+  --trading-date "${TRADING_DATE}" \
   --state-dir "${ENGINE_STATE}" \
   --projection-root "${PROJECTION_ROOT}" \
   --projection-socket "${PROJECTION_SOCKET}" \
@@ -310,20 +326,11 @@ if ! wait "${RECORDER_PID}" && [[ "${recorder_forced_stop}" != true ]]; then
   exit 1
 fi
 sleep 2
-if kill -0 "${ENGINE_PID}" 2>/dev/null; then
-  kill -INT "${ENGINE_PID}"
-fi
-wait "${ENGINE_PID}"
+stop_child_bounded "${ENGINE_PID}" "session engine"
 ENGINE_PID=""
-if kill -0 "${TRADE_QUALIFICATION_PID}" 2>/dev/null; then
-  kill -INT "${TRADE_QUALIFICATION_PID}"
-fi
-wait "${TRADE_QUALIFICATION_PID}"
+stop_child_bounded "${TRADE_QUALIFICATION_PID}" "trade qualification"
 TRADE_QUALIFICATION_PID=""
-if kill -0 "${TASTYCAST_PID}" 2>/dev/null; then
-  kill -INT "${TASTYCAST_PID}"
-fi
-wait "${TASTYCAST_PID}"
+stop_child_bounded "${TASTYCAST_PID}" "TastyCast"
 TASTYCAST_PID=""
 trap - EXIT INT TERM
 

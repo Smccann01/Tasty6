@@ -2,6 +2,31 @@
 
 Acceptance gates are recorded here. A later failure or contract change reopens affected gates.
 
+## 2026-09-26 Fast directional and reversal policy V3
+
+- Fast shelves now use separate direction-conditioned ScenarioSets instead of valuing both sides
+  through one unconditional forecast. The explicit SIM-learning prior is 65% continuation, 25%
+  failed breakout at 65% magnitude, and 10% stall; TastyCast supplies magnitude and retains its
+  cached hard veto.
+- Ordinary breakouts still require 1,000 ms persistence. A breakout opposing an open Wave requires
+  500 ms, exits first, and may bypass only the symbol cooldown for a same-tick replacement. All
+  quote, economics, `consider()`, liquidity, capacity, loss, and portfolio gates remain binding.
+- Fast positions now record an exact fixed-point conservative entry-liquidation baseline. The
+  ordinary −20% stop measures excursion from that baseline with two-mark confirmation and no
+  90-second delay; a separate −40% total after-cost circuit breaker remains absolute. Natural-side
+  fills, slippage, fees, and reported P&L are unchanged.
+- The entry liquidation guard is restored from −50% to −15%, and the compiled daily order ceiling
+  is restored from 48 to 12. The session launcher supplies the America/Chicago trading date, and a
+  bounded atomic daily SIM state preserves selected/filled counts and realized losses across an
+  intraday process restart instead of reconstructing the cap from closed trades alone.
+- Audit overflow and operator pause are independent. Successful durable queue drain automatically
+  clears only audit backpressure; an operator pause still requires an audited resume command.
+- End-of-day shutdown escalates SIGINT → SIGTERM → SIGKILL within bounded windows before journal
+  verification, learning, and storage compaction. Checked-in user units use `%h` rather than a
+  machine-specific home path.
+- Focused position, Wave, and session-engine tests pass. Representative regular-session outcome
+  validation remains pending; this release is still SIM-only with broker-write capability `NONE`.
+
 ## 2026-09-26 Directional-breakout SIM admission
 
 - Replaced the fixed profitability-probability admission metric and ranking authority with causal range-breakout direction,

@@ -52,10 +52,27 @@ pub struct PositionPolicy {
     pub policy_version: String,
     pub profit_target_return_on_risk: Option<f64>,
     pub stop_loss_return_on_risk: Option<f64>,
+    /// Selects whether the ordinary stop uses total after-cost return or movement from the
+    /// conservative liquidation value captured immediately after the fill. Profit targets always
+    /// use total after-cost return.
+    #[serde(default)]
+    pub stop_return_reference: ReturnReference,
+    /// Catastrophic total after-cost loss floor. This remains absolute even when ordinary exits
+    /// use the post-fill excursion reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absolute_stop_loss_return_on_risk: Option<f64>,
     pub invalidation: Option<InvalidationRule>,
     pub time_exit_at: Option<DateTime<Utc>>,
     pub expiration_exit_at: Option<DateTime<Utc>>,
     pub maximum_mark_age_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReturnReference {
+    #[default]
+    TotalAfterCost,
+    EntryLiquidation,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -70,6 +87,11 @@ pub struct ManagedPosition {
     pub opened_at: DateTime<Utc>,
     /// Signed cash flow after entry fills and fees. Debits are negative; credits are positive.
     pub entry_cash_flow_micros: i64,
+    /// Conservative after-cost P&L if the filled position were immediately liquidated.
+    /// Stored in fixed-point micros so authoritative position evidence remains exactly comparable.
+    /// New fast-SIM positions require this value; it remains optional for historical journals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_liquidation_pnl_micros: Option<i64>,
     pub maximum_loss_micros: i64,
     pub exit_fees_micros: i64,
     pub prediction_id: PredictionId,
@@ -143,6 +165,12 @@ pub struct PositionDecision {
     pub execution_instruction: ExecutionInstruction,
     pub after_cost_pnl_micros: i64,
     pub return_on_risk: f64,
+    /// Return used by the ordinary stop. For the fast lane this is movement since the post-fill
+    /// liquidation baseline; actual accounting and the profit target remain in `return_on_risk`.
+    #[serde(default)]
+    pub stop_return_on_risk: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_liquidation_return_on_risk: Option<f64>,
     pub mark_age_ms: u64,
     pub policy_version: String,
     pub reason_codes: Vec<String>,
@@ -209,6 +237,7 @@ pub fn simulated_position_from_fill(
         multiplier: candidate.multiplier,
         opened_at,
         entry_cash_flow_micros: execution.signed_cash_flow_micros,
+        entry_liquidation_pnl_micros: None,
         maximum_loss_micros,
         exit_fees_micros: candidate
             .exit_fees_micros
@@ -293,7 +322,7 @@ impl PositionManager {
     }
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn evaluate(
     position: &ManagedPosition,
     policy: &PositionPolicy,
@@ -309,6 +338,15 @@ fn evaluate(
         .ok_or(PositionError::ArithmeticOverflow)?;
     // Validation bounds all monetary integers to the exact-integer range of f64 before this ratio.
     let return_on_risk = pnl as f64 / position.maximum_loss_micros as f64;
+    let stop_return_on_risk = match policy.stop_return_reference {
+        ReturnReference::TotalAfterCost => return_on_risk,
+        ReturnReference::EntryLiquidation => {
+            let reference_pnl = position
+                .entry_liquidation_pnl_micros
+                .ok_or(PositionError::MissingEntryLiquidationReference)?;
+            return_on_risk - reference_pnl as f64 / position.maximum_loss_micros as f64
+        }
+    };
     if position.status == PositionStatus::Closed {
         return Ok(decision(
             position,
@@ -318,6 +356,7 @@ fn evaluate(
             ExecutionInstruction::None,
             pnl,
             return_on_risk,
+            stop_return_on_risk,
             mark_age_ms,
             "POSITION_ALREADY_CLOSED",
         ));
@@ -331,25 +370,34 @@ fn evaluate(
             ExecutionInstruction::AwaitHealthyMark,
             pnl,
             return_on_risk,
+            stop_return_on_risk,
             mark_age_ms,
             "AUTHORITATIVE_MARK_UNHEALTHY",
         ));
     }
     let trigger = if mark.portfolio_risk_exit {
         Some((ExitTrigger::PortfolioRisk, "PORTFOLIO_RISK_EXIT"))
+    } else if policy
+        .absolute_stop_loss_return_on_risk
+        .is_some_and(|threshold| return_on_risk <= threshold)
+    {
+        Some((ExitTrigger::StopLoss, "ABSOLUTE_STOP_LOSS_REACHED"))
     } else if mark.confirm_stop
         && policy
             .stop_loss_return_on_risk
-            .is_some_and(|threshold| return_on_risk <= threshold)
+            .is_some_and(|threshold| stop_return_on_risk <= threshold)
     {
-        Some((ExitTrigger::StopLoss, "STOP_LOSS_REACHED"))
+        Some((ExitTrigger::StopLoss, "REFERENCED_STOP_LOSS_REACHED"))
     } else if mark.signal_valid == Some(false) || invalidated(policy, mark) {
         Some((ExitTrigger::SignalInvalidation, "SIGNAL_INVALIDATED"))
     } else if policy
         .profit_target_return_on_risk
         .is_some_and(|threshold| return_on_risk >= threshold)
     {
-        Some((ExitTrigger::ProfitTarget, "PROFIT_TARGET_REACHED"))
+        Some((
+            ExitTrigger::ProfitTarget,
+            "AFTER_COST_PROFIT_TARGET_REACHED",
+        ))
     } else if policy
         .expiration_exit_at
         .is_some_and(|deadline| mark.marked_at >= deadline)
@@ -375,6 +423,7 @@ fn evaluate(
             },
             pnl,
             return_on_risk,
+            stop_return_on_risk,
             mark_age_ms,
             reason,
         ));
@@ -387,12 +436,13 @@ fn evaluate(
         ExecutionInstruction::None,
         pnl,
         return_on_risk,
+        stop_return_on_risk,
         mark_age_ms,
         "EXIT_THRESHOLDS_NOT_REACHED",
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
 fn decision(
     position: &ManagedPosition,
     mark: &PositionMark,
@@ -401,6 +451,7 @@ fn decision(
     execution_instruction: ExecutionInstruction,
     pnl: i64,
     return_on_risk: f64,
+    stop_return_on_risk: f64,
     mark_age_ms: u64,
     reason: &str,
 ) -> PositionDecision {
@@ -413,6 +464,10 @@ fn decision(
         execution_instruction,
         after_cost_pnl_micros: pnl,
         return_on_risk,
+        stop_return_on_risk,
+        entry_liquidation_return_on_risk: position
+            .entry_liquidation_pnl_micros
+            .map(|pnl| pnl as f64 / position.maximum_loss_micros as f64),
         mark_age_ms,
         policy_version: position.exit_policy_version.clone(),
         reason_codes: vec![reason.to_owned()],
@@ -447,6 +502,9 @@ fn validate_position(position: &ManagedPosition) -> Result<(), PositionError> {
         || position.maximum_loss_micros <= 0
         || position.exit_fees_micros < 0
         || position.entry_cash_flow_micros.unsigned_abs() > MAX_EXACT_F64_INTEGER
+        || position
+            .entry_liquidation_pnl_micros
+            .is_some_and(|value| value.unsigned_abs() > MAX_EXACT_F64_INTEGER)
         || position.maximum_loss_micros.unsigned_abs() > MAX_EXACT_F64_INTEGER
         || position.fill_event_ids.is_empty()
         || position.exit_policy_version.trim().is_empty()
@@ -466,6 +524,17 @@ fn validate_policy(policy: &PositionPolicy) -> Result<(), PositionError> {
         || policy
             .stop_loss_return_on_risk
             .is_some_and(|value| !value.is_finite() || value >= 0.0)
+        || policy
+            .absolute_stop_loss_return_on_risk
+            .is_some_and(|value| {
+                !value.is_finite()
+                    || value >= 0.0
+                    || policy
+                        .stop_loss_return_on_risk
+                        .is_some_and(|ordinary| value >= ordinary)
+            })
+        || (policy.stop_return_reference == ReturnReference::EntryLiquidation
+            && policy.absolute_stop_loss_return_on_risk.is_none())
         || policy
             .invalidation
             .as_ref()
@@ -511,6 +580,8 @@ pub enum PositionError {
     ArithmeticOverflow,
     #[error("simulated execution cannot be handed off as a position")]
     InvalidExecutionHandoff,
+    #[error("entry-liquidation referenced policy has no post-fill reference")]
+    MissingEntryLiquidationReference,
 }
 
 #[cfg(test)]
@@ -547,6 +618,7 @@ mod tests {
             multiplier: 100,
             opened_at: at(0),
             entry_cash_flow_micros: -248_000_000,
+            entry_liquidation_pnl_micros: None,
             maximum_loss_micros: 248_000_000,
             exit_fees_micros: 2_000_000,
             prediction_id: PredictionId::derived("prediction"),
@@ -564,6 +636,8 @@ mod tests {
             policy_version: "exit-v1".to_owned(),
             profit_target_return_on_risk: Some(0.30),
             stop_loss_return_on_risk: Some(-0.20),
+            stop_return_reference: ReturnReference::TotalAfterCost,
+            absolute_stop_loss_return_on_risk: None,
             invalidation: Some(InvalidationRule {
                 direction: InvalidationDirection::UnderlyingBelow,
                 threshold_micros: 183_700_000,
@@ -619,6 +693,60 @@ mod tests {
         let update = manager.apply_mark(first).unwrap();
         assert_eq!(update.decision.action, ManagerAction::Hold);
         assert_eq!(update.position.status, PositionStatus::Open);
+    }
+
+    #[test]
+    fn entry_liquidation_reference_does_not_treat_spread_friction_as_a_stop() {
+        let mut manager = PositionManager::default();
+        let mut position = position(PositionSource::Simulation);
+        position.entry_liquidation_pnl_micros = Some(-34_720_000);
+        let id = position.position_id.clone();
+        let mut policy = policy();
+        policy.stop_return_reference = ReturnReference::EntryLiquidation;
+        policy.absolute_stop_loss_return_on_risk = Some(-0.40);
+        manager.open(position, policy).unwrap();
+
+        // Total after-cost return is already -14%, but excursion from the fill baseline is zero.
+        let update = manager.apply_mark(mark(&id, 215_280_000)).unwrap();
+        assert_eq!(update.decision.action, ManagerAction::Hold);
+        assert!((update.decision.return_on_risk + 0.14).abs() < 1e-9);
+        assert!(update.decision.stop_return_on_risk.abs() < 1e-9);
+    }
+
+    #[test]
+    fn entry_liquidation_reference_exits_on_fast_adverse_excursion() {
+        let mut manager = PositionManager::default();
+        let mut position = position(PositionSource::Simulation);
+        position.entry_liquidation_pnl_micros = Some(-34_720_000);
+        let id = position.position_id.clone();
+        let mut policy = policy();
+        policy.stop_return_reference = ReturnReference::EntryLiquidation;
+        policy.absolute_stop_loss_return_on_risk = Some(-0.40);
+        manager.open(position, policy).unwrap();
+
+        // Total return is -35%; relative to the -14% baseline the trade moved -21%.
+        let update = manager.apply_mark(mark(&id, 163_200_000)).unwrap();
+        assert_eq!(update.decision.action, ManagerAction::ExitRequired);
+        assert_eq!(update.decision.trigger, Some(ExitTrigger::StopLoss));
+        assert!((update.decision.stop_return_on_risk + 0.21).abs() < 1e-9);
+    }
+
+    #[test]
+    fn profit_target_remains_total_after_cost_when_stop_uses_entry_reference() {
+        let mut manager = PositionManager::default();
+        let mut position = position(PositionSource::Simulation);
+        position.entry_liquidation_pnl_micros = Some(-34_720_000);
+        let id = position.position_id.clone();
+        let mut policy = policy();
+        policy.stop_return_reference = ReturnReference::EntryLiquidation;
+        policy.absolute_stop_loss_return_on_risk = Some(-0.40);
+        manager.open(position, policy).unwrap();
+
+        // Excursion from the -14% baseline exceeds +30%, but actual after-cost return is only 20%.
+        let update = manager.apply_mark(mark(&id, 300_000_000)).unwrap();
+        assert_eq!(update.decision.action, ManagerAction::Hold);
+        assert!(update.decision.return_on_risk < 0.30);
+        assert!(update.decision.stop_return_on_risk > 0.30);
     }
 
     #[test]

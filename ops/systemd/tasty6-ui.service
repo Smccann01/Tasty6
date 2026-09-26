@@ -5,7 +5,7 @@ After=network.target tasty6-projection.service
 
 [Service]
 Type=simple
-WorkingDirectory=/home/r2d2/Desktop/Tasty 6/ui
+WorkingDirectory=%h/Desktop/Tasty 6/ui
 ExecStart=/usr/bin/npm run dev
 Restart=on-failure
 RestartSec=2

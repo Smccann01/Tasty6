@@ -1067,9 +1067,12 @@ and `evaluate_spreads` unless the parent forecast is accepted (`HIGH` or `MEDIUM
 generation uses only the advised family plus its alternate. Spread generation or evaluation errors
 leave those contracts attached instead of reverting the symbol to `CHAIN_REFERENCE_ONLY`. Live SIM
 option modeling uses `OptionModelPolicy::live_sim` (20s quotes / 900s Greeks, `allow_stale_research`)
-because DXLink Greeks are sparse; option stream subscriptions are Quote+Greeks only. Scenario exits
-match live marks: 90s grace, two-step stop confirmation, profit-target cash capped at max profit
-(`target30_stop20_grace90_confirm2_v1`). `consider()` ranks target-vs-stop instead of hard-rejecting
+because DXLink Greeks are sparse; option stream subscriptions are Quote+Greeks+Summary, with
+Summary supplying OI terrain. Scenario exits match live marks: the ordinary −20% stop measures
+adverse excursion from the conservative post-fill liquidation baseline, requires two consecutive
+marks, and has no 90-second delay; an absolute −40% total after-cost circuit breaker remains.
+Profit-target cash remains capped at max profit
+(`target30_stop20_entry_ref_abs40_confirm2_v2`). `consider()` ranks target-vs-stop instead of hard-rejecting
 when P(target) is not strictly greater than P(stop); EV, RoR, family, and teacher floors still
 gate new SIM entries. Missing directional event evidence does not skip spread evaluation. This is
 how the system can later compare forecast-aligned trades with rejected/counterfactual populations
@@ -1271,7 +1274,7 @@ independent clocks:
 | Clock | Responsibility | Frozen cadence/budget |
 |---|---|---|
 | Warm | consume prepared causal projections; build option/OI terrain, ScenarioSet, all four vertical families, exact evaluations, static `consider()` preclear, and immutable magazine on a background worker | coalescing publication cadence; never grants freshness beyond each ticket TTL |
-| Hot | update 250 ms price/flow buckets, detect a causal range breakout with aligned velocity, update Action Hunter's 20/5/3 focus, enforce one-second persistence, select a prebuilt ticket, and run bounded quote/risk/remaining-move gates | invoked immediately after market/simulation ingestion and before snapshot, mover, prediction, persistence, UI, or fast-entry journal writes |
+| Hot | update 250 ms price/flow buckets, detect a causal range breakout with aligned velocity, update Action Hunter's 20/5/3 focus, enforce one-second new-entry or 500 ms opposing-position persistence, select a prebuilt ticket, and run bounded quote/risk/remaining-move gates | invoked immediately after market/simulation ingestion and before snapshot, mover, prediction, persistence, UI, or fast-entry journal writes |
 
 The warm path retains up to four candidates for each symbol and direction. Every candidate binds the
 source snapshot/evaluation, exact contract IDs and quantities, bid/ask timestamps, Greek timestamps,
@@ -1281,7 +1284,11 @@ disposition. `arm_candidate` moves a row to `ARMED` only while quote age is at m
 Greeks age at most 330 seconds, and the consider snapshot and ticket are at most 3 seconds old.
 Rotten evidence becomes `BLOCKED`; there is no optimistic reuse.
 
-Fast construction is deliberately two-sided even while TastyCast is `ABSTAIN`. Ordinary abstention
+Fast construction is deliberately two-sided even while TastyCast is `ABSTAIN`. Each shelf uses an
+explicit direction-conditioned SIM valuation prior: 65% continuation, 25% failed breakout at 65%
+of the same model-derived magnitude, and 10% stall. This prior ranks structures; it is not a served
+forecast, cannot grant authority, and remains subject to chronological learner qualification.
+Ordinary abstention
 does not block `ARMED` or `FIRE`; a fresh cached forecast vetoes only a breakout direction that it
 strongly opposes. This makes a veto transition a cheap state change rather than a post-ignition
 chain and structure rebuild.
@@ -1290,7 +1297,8 @@ The hot actor has no TastyCast, V4, GBDT, TimesFM, chain crawl, Pareto search, o
 It emits `FIRE_UP`, `FIRE_DOWN`, or `HOLD` only after price breaks beyond a causal pre-ignition
 range with aligned velocity. Noise-normalized breakout strength dominates the score; acceleration,
 underlying/option participation, delta flow, and optional IV acceleration confirm it. The trigger
-uses 250 ms buckets, one-second persistence, a 500 ms maximum sample gap, and a 500 ms release. A
+uses 250 ms buckets, one-second persistence, a 500 ms opposing-position reversal persistence, a
+500 ms maximum sample gap, and a 500 ms release. A
 fire requires a direction-matched live ticket, no hard cached TastyCast opposition, a two-second live quote last-look for every leg,
 sufficient remaining excursion and time, first-20%-of-wave entry, no prior fire for the WaveId, and
 a bounded dynamic portfolio last-look. The authoritative SIM state then executes the unchanged
@@ -1298,7 +1306,10 @@ a bounded dynamic portfolio last-look. The authoritative SIM state then executes
 and drained by the publication cycle instead of blocking the market-event path.
 
 Fast fills use the attached canonical Wave `WaveId` and `wave_started_at` when a direction-matched
-Wave evaluation is already available, otherwise a deterministic local ignition identity. The
+Wave evaluation is already available, otherwise a deterministic local ignition identity. A
+confirmed opposing breakout exits the old position first and may bypass only the 15-minute symbol
+cooldown for its same-tick replacement. It cannot bypass freshness, economics, `consider()`, loss,
+capacity, liquidity, or portfolio-risk gates. The
 canonical start controls the late-entry gate, so a newly observed local trigger cannot reset an old
 wave's age. Risk exits are processed before the hot signal. Cached WaveForecast health additionally
 drives continuation collapse, remaining-reward collapse, exhaustion, and reversal exits; trigger
@@ -1311,7 +1322,7 @@ freshness, remaining excursion, positive after-cost economics, and portfolio ris
 
 This slice accepts an optional separate qualification input. `--fast-wave-activation` accepts only a governed
 `FastWaveActivation` whose trigger, magazine, and fire-policy versions are exactly
-`FAST_WAVE_DIRECTIONAL_BREAKOUT_TRIGGER_V2`, `FAST_WAVE_MAGAZINE_V2`, and `FAST_WAVE_FIRE_V2`. It can be issued only
+`FAST_WAVE_DIRECTIONAL_BREAKOUT_TRIGGER_V3_FAST_REVERSAL`, `FAST_WAVE_MAGAZINE_V2`, and `FAST_WAVE_FIRE_V2`. It can be issued only
 from a `FastEntryQualificationReport` that separately gates processing latency, early-wave fills,
 capture improvement, false fires, MAE, expectancy, and tail loss. With no matching
 artifact, the complete hot path runs as bounded `SIM_LEARNING_ACTIVE`; a matching artifact marks

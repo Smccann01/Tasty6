@@ -6,12 +6,15 @@ use tasty6_core::{HotTriggerId, SnapshotId};
 
 use crate::{Direction, FAST_WAVE_AUTHORITY};
 
-pub const HOT_TRIGGER_VERSION: &str = "FAST_WAVE_DIRECTIONAL_BREAKOUT_TRIGGER_V2";
+pub const HOT_TRIGGER_VERSION: &str = "FAST_WAVE_DIRECTIONAL_BREAKOUT_TRIGGER_V3_FAST_REVERSAL";
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HotTriggerPolicy {
     pub bucket_ms: i64,
     pub persistence_ms: i64,
+    /// Opposing a live Wave position is a risk-management event, so it may confirm faster than a
+    /// fresh entry while still requiring two independent 250 ms buckets.
+    pub reversal_persistence_ms: i64,
     pub release_ms: i64,
     pub max_sample_gap_ms: i64,
     pub fire_score: f64,
@@ -25,6 +28,7 @@ impl Default for HotTriggerPolicy {
         Self {
             bucket_ms: 250,
             persistence_ms: 1_000,
+            reversal_persistence_ms: 500,
             release_ms: 500,
             max_sample_gap_ms: 500,
             fire_score: 1.0,
@@ -126,6 +130,16 @@ impl HotTriggerEngine {
 
     #[must_use]
     pub fn observe(&mut self, sample: &HotFeatureSample) -> HotTrigger {
+        self.observe_with_position(sample, Direction::None)
+    }
+
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn observe_with_position(
+        &mut self,
+        sample: &HotFeatureSample,
+        active_position_direction: Direction,
+    ) -> HotTrigger {
         let score = sample.directional_score();
         let desired = desired_direction(&self.policy, sample, score);
         let bucket = sample
@@ -195,7 +209,15 @@ impl HotTriggerEngine {
 
         state.weak_since = None;
         let persistence_ms = (sample.observed_at - state.favorable_since).num_milliseconds();
-        if persistence_ms >= self.policy.persistence_ms && !state.fired {
+        let reversing_live_position = active_position_direction != Direction::None
+            && desired != Direction::None
+            && desired != active_position_direction;
+        let required_persistence_ms = if reversing_live_position {
+            self.policy.reversal_persistence_ms
+        } else {
+            self.policy.persistence_ms
+        };
+        if persistence_ms >= required_persistence_ms && !state.fired {
             state.fired = true;
             let action = if desired == Direction::Up {
                 HotTriggerAction::FireUp
@@ -207,7 +229,9 @@ impl HotTriggerEngine {
                 action,
                 score,
                 persistence_ms,
-                if desired == Direction::Up {
+                if reversing_live_position {
+                    "OPPOSITE_BREAKOUT_REVERSAL_PERSISTED"
+                } else if desired == Direction::Up {
                     "BREAKOUT_UP_PERSISTED"
                 } else {
                     "BREAKOUT_DOWN_PERSISTED"
@@ -379,6 +403,30 @@ mod tests {
             released
                 .reason_codes
                 .contains(&"TRIGGER_RELEASED".to_owned())
+        );
+    }
+
+    #[test]
+    fn opposing_live_position_uses_half_second_reversal_confirmation() {
+        let start = Utc.timestamp_opt(1_750_000_000, 0).unwrap();
+        let mut engine = HotTriggerEngine::new(HotTriggerPolicy::default());
+        for tick in 0..2 {
+            let trigger = engine.observe_with_position(
+                &sample(start + chrono::Duration::milliseconds(tick * 250), -2.0),
+                Direction::Up,
+            );
+            assert_eq!(trigger.action, HotTriggerAction::Hold);
+        }
+        let trigger = engine.observe_with_position(
+            &sample(start + chrono::Duration::milliseconds(500), -2.0),
+            Direction::Up,
+        );
+        assert_eq!(trigger.action, HotTriggerAction::FireDown);
+        assert_eq!(trigger.persistence_ms, 500);
+        assert!(
+            trigger
+                .reason_codes
+                .contains(&"OPPOSITE_BREAKOUT_REVERSAL_PERSISTED".to_owned())
         );
     }
 }

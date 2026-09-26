@@ -22,7 +22,7 @@ export function controlPlaneTestView(): ControlPlaneView {
       qualificationVersion: 'TASTY6_TRADE_QUALIFICATION_DIRECTIONAL_EV_V2',
       simExecutionVersion: 'TASTY6_SIM_DIRECTIONAL_BREAKOUT_POLICY_V2',
       fillVersion: 'conservative_natural_side_live_sim_v1',
-      positionVersion: 'TASTY6_POSITION_POLICY_FIXED_CONTROL_V1',
+      positionVersion: 'TASTY6_POSITION_POLICY_ENTRY_REFERENCED_STOP_V2',
       forecastTradeVersion: 'TASTY6_FORECAST_TRADE_POLICY_V2_DIRECTIONAL_BREAKOUT',
       simExecution: {
         minimumReturnOnRisk: 0.05,

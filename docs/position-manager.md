@@ -16,7 +16,8 @@ persisting every quote or allowing session-sized HOLD history to grow without li
 Checks have deterministic precedence:
 
 1. portfolio risk exit;
-2. stop loss, measured as after-cost P&L divided by defined maximum loss;
+2. stop loss, measured either as total after-cost return or (for fast SIM) adverse excursion from
+   the conservative liquidation value captured immediately after entry;
 3. signal or underlying-level invalidation;
 4. profit target;
 5. expiration-risk deadline;
@@ -27,6 +28,12 @@ The policy contains independently optional profit and stop thresholds, an option
 invalidation rule, time and expiration deadlines, maximum mark age, and a required version. Entry
 and close values are signed cash flows, so debit and credit structures use the same accounting.
 Exit fees are included before the thresholds are evaluated.
+
+The current fast directional policy keeps actual accounting fully after-cost while using the
+post-fill liquidation baseline for its ordinary −20% stop. This prevents opening bid/ask friction
+from manufacturing a stop. Two consecutive fresh marks confirm the ordinary stop with no grace
+delay, so genuine adverse movement can exit quickly. A separate −40% total after-cost stop is
+absolute and does not use the baseline.
 
 ## Data-health behavior
 

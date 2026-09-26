@@ -2,7 +2,7 @@
 #![recursion_limit = "256"]
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Duration as ChronoDuration, Timelike, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Timelike, Utc};
 use clap::{Parser, ValueEnum};
 use journal::{JournalReader, JournalRecord, JournalWriter};
 use serde::{Deserialize, Serialize};
@@ -41,7 +41,8 @@ use tasty6_platform::{
 };
 use tasty6_positions::{
     ExecutionInstruction, ExitTrigger, ManagedPosition, ManagerAction, MarkHealth, PositionManager,
-    PositionMark, PositionPolicy, PositionStatus, PositionUpdate, simulated_position_from_fill,
+    PositionMark, PositionPolicy, PositionStatus, PositionUpdate, ReturnReference,
+    simulated_position_from_fill,
 };
 use tasty6_prediction::{
     BaselineModel, BaselinePrediction, PredictionConfig, PriceSample, evaluate_baselines,
@@ -319,6 +320,9 @@ impl From<ModelArgument> for BaselineModel {
 struct Arguments {
     /// Growing normalized journal written by `tasty6-recorder`.
     normalized_journal: PathBuf,
+    /// Authoritative exchange-local trading date supplied by the session launcher.
+    #[arg(long)]
+    trading_date: NaiveDate,
     /// Durable derived journals and status for this engine run.
     #[arg(long)]
     state_dir: PathBuf,
@@ -407,25 +411,32 @@ const LIVE_OPTION_SLIPPAGE_PER_SHARE: f64 = 0.01;
 const LIVE_OPTION_ENTRY_FEE_MICROS: i64 = 1_000_000;
 const LIVE_OPTION_EXIT_FEE_MICROS: i64 = 1_000_000;
 const SIM_POSITION_HISTORY_LIMIT: usize = 72;
+
+fn utc_trading_date() -> NaiveDate {
+    Utc::now().date_naive()
+}
 const SIM_POSITION_MARK_BUCKET_SECONDS: i64 = 5;
 const SIM_ENTRY_COMMISSION_MICROS_PER_CONTRACT: i64 = 650_000;
 const SIM_ENTRY_FIXED_ORDER_FEE_MICROS: i64 = 100_000;
+const MAX_EXACT_MONEY_MICROS: u64 = 9_007_199_254_740_992;
 const LIVE_TAIL_THRESHOLD_SECONDS: i64 = 5;
 const RECOVERY_PREDICTION_WARMUP_SECONDS: i64 = 60;
 const UI_RECOVERY_MOVER_WINDOW_SECONDS: i64 = 600;
 
 const OPERATING_POLICY_BUNDLE_VERSION: &str =
-    "TASTY6_OPERATING_POLICY_BUNDLE_V2_DIRECTIONAL_BREAKOUT";
-const SIM_EXECUTION_POLICY_VERSION: &str = "TASTY6_SIM_DIRECTIONAL_BREAKOUT_POLICY_V2";
-const POSITION_POLICY_VERSION: &str = "TASTY6_POSITION_POLICY_FIXED_CONTROL_V1";
-const FORECAST_TRADE_POLICY_VERSION: &str = "TASTY6_FORECAST_TRADE_POLICY_V2_DIRECTIONAL_BREAKOUT";
+    "TASTY6_OPERATING_POLICY_BUNDLE_V3_FAST_DIRECTIONAL_REVERSAL";
+const SIM_EXECUTION_POLICY_VERSION: &str = "TASTY6_SIM_FAST_DIRECTIONAL_POLICY_V3";
+const POSITION_POLICY_VERSION: &str = "TASTY6_POSITION_POLICY_ENTRY_REFERENCED_STOP_V2";
+const FORECAST_TRADE_POLICY_VERSION: &str =
+    "TASTY6_FORECAST_TRADE_POLICY_V3_ENTRY_REFERENCED_FAST_REVERSAL";
 const FORECAST_HOLD_FLOOR_SECONDS: i64 = 180;
 const FORECAST_HOLD_CEILING_SECONDS: i64 = 900;
 const FORECAST_INVALIDATION_MARKS: u8 = 2;
 const FORECAST_INVALIDATION_GRACE_SECONDS: i64 = 90;
 const FORECAST_PROFIT_TARGET_RETURN_ON_RISK: f64 = 0.30;
 const FORECAST_STOP_LOSS_RETURN_ON_RISK: f64 = -0.20;
-const LIVE_EXIT_POLICY_VERSION: &str = "target30_stop20_grace90_confirm2_v1";
+const FORECAST_ABSOLUTE_STOP_LOSS_RETURN_ON_RISK: f64 = -0.40;
+const LIVE_EXIT_POLICY_VERSION: &str = "target30_stop20_entry_ref_abs40_confirm2_v2";
 const RANKING_WEIGHT_EXPECTED_VALUE: f64 = 0.45;
 const RANKING_WEIGHT_DIRECTIONAL_EDGE: f64 = 0.20;
 const RANKING_WEIGHT_RETURN_ON_RISK: f64 = 0.25;
@@ -460,10 +471,10 @@ impl Default for SimExecutionPolicy {
             maximum_candidate_loss_micros: 500_000_000,
             maximum_total_defined_risk_micros: 2_000_000_000,
             maximum_open_positions: 5,
-            maximum_daily_selected_orders: 48,
+            maximum_daily_selected_orders: 12,
             maximum_daily_loss_micros: 500_000_000,
             symbol_cooldown_seconds: 900,
-            minimum_liquidation_buffer_return_on_risk: -0.50,
+            minimum_liquidation_buffer_return_on_risk: -0.15,
         }
     }
 }
@@ -1393,6 +1404,16 @@ struct ResearchTradeArchive {
     trades: Vec<ResearchTradeProjection>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct DailySimState {
+    schema_version: u32,
+    trading_date: NaiveDate,
+    selected_orders: u64,
+    filled_orders: u64,
+    closed_pnls: Vec<i64>,
+    updated_at: DateTime<Utc>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 struct ResearchDailySummary {
     trading_date: String,
@@ -1543,10 +1564,14 @@ struct SimProposalSnapshot {
 struct LiveSimulationRuntime {
     #[serde(default)]
     execution_policy: SimExecutionPolicy,
+    #[serde(default = "utc_trading_date")]
+    trading_date: NaiveDate,
     #[serde(default)]
     forecast_trade_policy: ForecastTradePolicy,
     #[serde(default)]
     new_entries_paused: bool,
+    #[serde(default)]
+    audit_backpressure_paused: bool,
     #[serde(default)]
     funnel_counts: BTreeMap<String, u64>,
     #[serde(default)]
@@ -1579,6 +1604,10 @@ struct LiveSimulationRuntime {
     forced_wave_id: Option<WaveId>,
     #[serde(default, skip_serializing)]
     forced_trade_learning_context: Option<RuntimeTradeLearningContext>,
+    /// A confirmed opposite Wave may replace a position on the same tick. This only suppresses
+    /// the symbol cooldown; every liquidity, freshness, loss, slot, and portfolio gate remains.
+    #[serde(default, skip_serializing)]
+    forced_reversal: bool,
     #[serde(default, skip_serializing)]
     last_rejection: Option<String>,
     #[serde(default)]
@@ -1592,11 +1621,17 @@ struct LiveSimulationRuntime {
 }
 
 impl LiveSimulationRuntime {
+    fn entries_paused(&self) -> bool {
+        self.new_entries_paused || self.audit_backpressure_paused
+    }
+
     fn new(execution_policy: SimExecutionPolicy) -> Result<Self> {
         Ok(Self {
             execution_policy,
+            trading_date: utc_trading_date(),
             forecast_trade_policy: ForecastTradePolicy::default(),
             new_entries_paused: false,
+            audit_backpressure_paused: false,
             funnel_counts: BTreeMap::new(),
             forced_position_ids: BTreeSet::new(),
             exchange: SimExchange::new(simulation_fill_policy(
@@ -1621,6 +1656,7 @@ impl LiveSimulationRuntime {
             forced_candidate_id: None,
             forced_wave_id: None,
             forced_trade_learning_context: None,
+            forced_reversal: false,
             last_rejection: None,
             selection_rejections: BTreeMap::new(),
             closed_pnls: Vec::new(),
@@ -1746,6 +1782,10 @@ impl LiveSimulationRuntime {
             self.record_selection_rejection("OPERATOR_PAUSED_NEW_ENTRIES");
             return Ok(());
         }
+        if self.audit_backpressure_paused {
+            self.record_selection_rejection("AUDIT_BACKPRESSURE_PAUSED_NEW_ENTRIES");
+            return Ok(());
+        }
         if !forecast_accepted {
             self.increment_funnel("FORECAST_REJECTED", 1);
             self.record_selection_rejection("FORECAST_NOT_ACCEPTED");
@@ -1803,9 +1843,11 @@ impl LiveSimulationRuntime {
             .iter()
             .map(|state| state.position.maximum_loss_micros)
             .sum::<i64>();
-        if self.last_selected_at.get(symbol).is_some_and(|prior| {
-            at - *prior < ChronoDuration::seconds(self.execution_policy.symbol_cooldown_seconds)
-        }) {
+        if !self.forced_reversal
+            && self.last_selected_at.get(symbol).is_some_and(|prior| {
+                at - *prior < ChronoDuration::seconds(self.execution_policy.symbol_cooldown_seconds)
+            })
+        {
             self.record_selection_rejection("SYMBOL_COOLDOWN_ACTIVE");
             return Ok(());
         }
@@ -2072,6 +2114,7 @@ impl LiveSimulationRuntime {
         symbol: &str,
         evaluation: &SpreadEvaluation,
         at: DateTime<Utc>,
+        allow_reversal_cooldown_bypass: bool,
     ) -> (bool, Vec<String>) {
         let open_positions = self
             .positions
@@ -2084,7 +2127,10 @@ impl LiveSimulationRuntime {
             .sum::<i64>();
         let mut reasons = Vec::new();
         if self.new_entries_paused {
-            reasons.push("NEW_SIM_ENTRIES_PAUSED".to_owned());
+            reasons.push("OPERATOR_PAUSED_NEW_ENTRIES".to_owned());
+        }
+        if self.audit_backpressure_paused {
+            reasons.push("AUDIT_BACKPRESSURE_PAUSED_NEW_ENTRIES".to_owned());
         }
         if self.pending_symbols.contains(symbol)
             || open_positions
@@ -2104,9 +2150,11 @@ impl LiveSimulationRuntime {
         {
             reasons.push("DAILY_LOSS_LIMIT_REACHED".to_owned());
         }
-        if self.last_selected_at.get(symbol).is_some_and(|prior| {
-            at - *prior < ChronoDuration::seconds(self.execution_policy.symbol_cooldown_seconds)
-        }) {
+        if !allow_reversal_cooldown_bypass
+            && self.last_selected_at.get(symbol).is_some_and(|prior| {
+                at - *prior < ChronoDuration::seconds(self.execution_policy.symbol_cooldown_seconds)
+            })
+        {
             reasons.push("SYMBOL_COOLDOWN_ACTIVE".to_owned());
         }
         if current_defined_risk.saturating_add(evaluation.candidate.max_loss_micros)
@@ -2312,6 +2360,8 @@ impl LiveSimulationRuntime {
                 policy_version: policy_version.to_owned(),
                 profit_target_return_on_risk: Some(0.30),
                 stop_loss_return_on_risk: Some(-0.20),
+                stop_return_reference: ReturnReference::TotalAfterCost,
+                absolute_stop_loss_return_on_risk: None,
                 invalidation: None,
                 time_exit_at: Some(
                     opened_at
@@ -2812,6 +2862,8 @@ impl LiveSimulationRuntime {
                 policy_version: FORECAST_TRADE_POLICY_VERSION.to_owned(),
                 profit_target_return_on_risk: Some(trade.profit_target_return_on_risk),
                 stop_loss_return_on_risk: Some(trade.stop_loss_return_on_risk),
+                stop_return_reference: ReturnReference::EntryLiquidation,
+                absolute_stop_loss_return_on_risk: Some(FORECAST_ABSOLUTE_STOP_LOSS_RETURN_ON_RISK),
                 invalidation: None,
                 time_exit_at: Some(opened_at + ChronoDuration::seconds(hold)),
                 expiration_exit_at: (hold < trade.hold_ceiling_seconds).then_some(
@@ -2824,12 +2876,20 @@ impl LiveSimulationRuntime {
                 ),
                 maximum_mark_age_ms: 2_000,
             };
-            let position = simulated_position_from_fill(
+            let mut position = simulated_position_from_fill(
                 &execution,
                 &order.candidate,
                 opened_at,
                 &policy.policy_version,
             )?;
+            let (initial_close_cash_flow, _) = position_close_cash_flow(&position, &self.quotes)
+                .context("filled SIM position has no conservative entry-liquidation mark")?;
+            let initial_pnl = position
+                .entry_cash_flow_micros
+                .checked_add(initial_close_cash_flow)
+                .and_then(|value| value.checked_sub(position.exit_fees_micros))
+                .context("entry-liquidation baseline overflowed")?;
+            position.entry_liquidation_pnl_micros = Some(initial_pnl);
             self.manager.open(position.clone(), policy.clone())?;
             self.total_fees_micros = self
                 .total_fees_micros
@@ -2946,13 +3006,25 @@ impl LiveSimulationRuntime {
                         Some(true)
                     }
                 };
-                let confirm_stop = if in_invalidation_grace {
-                    state.stop_loss_marks = 0;
-                    false
-                } else if state
+                let stop_return_on_risk = match state.policy.stop_return_reference {
+                    ReturnReference::TotalAfterCost => Some(return_on_risk),
+                    ReturnReference::EntryLiquidation => state
+                        .position
+                        .entry_liquidation_pnl_micros
+                        .map(|reference_pnl| {
+                            return_on_risk
+                                - reference_pnl as f64
+                                    / state.position.maximum_loss_micros.max(1) as f64
+                        }),
+                };
+                // Entry friction is captured in the immutable post-fill baseline, so ordinary
+                // adverse movement no longer needs the 90-second forecast-invalidation grace.
+                // Two consecutive one-second marks still suppress single-tick quote noise.
+                let confirm_stop = if state
                     .policy
                     .stop_loss_return_on_risk
-                    .is_some_and(|threshold| return_on_risk <= threshold)
+                    .zip(stop_return_on_risk)
+                    .is_some_and(|(threshold, observed)| observed <= threshold)
                 {
                     state.stop_loss_marks = state.stop_loss_marks.saturating_add(1);
                     state.stop_loss_marks >= 2
@@ -3136,7 +3208,7 @@ impl LiveSimulationRuntime {
                 );
                 Ok(ResearchTradeProjection {
                     trade_id: position.position_id.clone(),
-                    trading_date: position.opened_at.date_naive().to_string(),
+                    trading_date: self.trading_date.to_string(),
                     symbol: position.symbol.clone(),
                     structure,
                     status: position_status_label(position.status).to_owned(),
@@ -3329,7 +3401,7 @@ impl LiveSimulationRuntime {
         let source_hash =
             hash_config(&json!({"run_id": run_id, "selected": self.selected_orders}))?;
         let config_hash = hash_config(&json!({
-            "selector": "positive_ev_pop55_ror5_liquidity40_entry_liquidation_guard_v2",
+            "selector": "positive_ev_directional_ror5_liquidity40_entry_liquidation15_v3",
             "fill": "conservative_natural_side_live_sim_v1",
             "position": "target30_stop20_time15_live_sim_v1"
         }))?;
@@ -3702,9 +3774,48 @@ impl LiveOptionSurfaces {
         } else {
             Vec::new()
         };
-        let fast_spread_evaluations =
-            evaluate_spreads(&fast_candidates_to_evaluate, &scenario_set, &exit_policy)
-                .unwrap_or_default();
+        // The warm magazine prices each side against the event it is intended to trade: a
+        // confirmed directional breakout. It must not reuse a neutral unconditional TastyCast
+        // distribution for both shelves, because that structurally makes one side look bad before
+        // the hot trigger exists. TastyCast still supplies magnitude and remains the cached hard
+        // veto; these conditional sets only rank SIM expressions inside each directional shelf.
+        let fast_up_scenario_set = directional_breakout_scenario_set(
+            projection,
+            prediction_id,
+            snapshot_id,
+            &snapshots,
+            WaveDirection::Up,
+        )?;
+        let fast_down_scenario_set = directional_breakout_scenario_set(
+            projection,
+            prediction_id,
+            snapshot_id,
+            &snapshots,
+            WaveDirection::Down,
+        )?;
+        let fast_up_candidates = fast_candidates_to_evaluate
+            .iter()
+            .filter(|candidate| spread_wave_direction(candidate.kind) == WaveDirection::Up)
+            .cloned()
+            .collect::<Vec<_>>();
+        let fast_down_candidates = fast_candidates_to_evaluate
+            .iter()
+            .filter(|candidate| spread_wave_direction(candidate.kind) == WaveDirection::Down)
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut fast_spread_evaluations =
+            evaluate_spreads(&fast_up_candidates, &fast_up_scenario_set, &exit_policy)
+                .unwrap_or_else(|error| {
+                    eprintln!("FAST_UP_SPREAD_EVALUATION_FAILED: {error}");
+                    Vec::new()
+                });
+        fast_spread_evaluations.extend(
+            evaluate_spreads(&fast_down_candidates, &fast_down_scenario_set, &exit_policy)
+                .unwrap_or_else(|error| {
+                    eprintln!("FAST_DOWN_SPREAD_EVALUATION_FAILED: {error}");
+                    Vec::new()
+                }),
+        );
         let separately_evaluated_counterfactuals =
             if forecast_accepted && compatibility_policy.mode == CompatibilityGateMode::Hard {
                 let candidates = generated
@@ -3995,6 +4106,8 @@ struct SessionEngine {
     skill_matrix: Option<SkillMatrixArtifact>,
     v4_campaign_state: Option<V4CampaignState>,
     archived_research_trades: BTreeMap<String, ResearchTradeProjection>,
+    daily_sim_state_file: Option<PathBuf>,
+    last_daily_sim_state_hash: Option<ConfigHash>,
     compatibility_policy: ForecastCompatibilityPolicy,
     compatibility_activation: Option<ForecastCompatibilityActivation>,
     last_compatibility_forecasts: BTreeMap<String, String>,
@@ -4152,9 +4265,33 @@ impl SessionEngine {
                 path.parent()
                     .map(|parent| parent.join("sim-teacher-lessons.json"))
             });
+        let daily_sim_state_file = arguments
+            .research_trade_ledger_file
+            .as_ref()
+            .and_then(|path| {
+                path.parent()
+                    .map(|parent| parent.join("daily-sim-state.json"))
+            });
         let mut simulation = LiveSimulationRuntime::new(policy_bundle.sim_execution.clone())?;
+        simulation.trading_date = arguments.trading_date;
         simulation.trade_learner_activation = trade_learner_activation;
-        seed_daily_sim_caps(&mut simulation, &archived_research_trades);
+        seed_daily_sim_caps(
+            &mut simulation,
+            &archived_research_trades,
+            arguments.trading_date,
+        );
+        if let Some(state) = daily_sim_state_file
+            .as_deref()
+            .map(|path| load_daily_sim_state(path, arguments.trading_date))
+            .transpose()?
+            .flatten()
+        {
+            simulation.selected_orders = simulation.selected_orders.max(state.selected_orders);
+            simulation.filled_orders = simulation.filled_orders.max(state.filled_orders);
+            if state.closed_pnls.len() >= simulation.closed_pnls.len() {
+                simulation.closed_pnls = state.closed_pnls;
+            }
+        }
         if let Some(path) = teacher_lessons_path.as_deref() {
             simulation.teacher = load_teacher_state(path);
         }
@@ -4193,6 +4330,8 @@ impl SessionEngine {
             skill_matrix,
             v4_campaign_state,
             archived_research_trades,
+            daily_sim_state_file,
+            last_daily_sim_state_hash: None,
             compatibility_policy,
             compatibility_activation,
             last_compatibility_forecasts: BTreeMap::new(),
@@ -4545,7 +4684,7 @@ impl SessionEngine {
         self.fast_entry.record(decision.clone());
         if self.fast_entry.pending_decisions.len() >= FAST_WAVE_PENDING_AUDIT_LIMIT {
             self.fast_entry.audit_overflows = self.fast_entry.audit_overflows.saturating_add(1);
-            self.simulation.new_entries_paused = true;
+            self.simulation.audit_backpressure_paused = true;
             self.performance.increment("fast_audit_queue_overflow", 1);
             return;
         }
@@ -4593,7 +4732,8 @@ impl SessionEngine {
             }
             self.fast_entry.warm_audit_pending = false;
         }
-        while let Some((session_id, decision)) = self.fast_entry.pending_decisions.pop_front() {
+        while let Some((session_id, decision)) = self.fast_entry.pending_decisions.front().cloned()
+        {
             let envelope = self.derived_event(
                 session_id,
                 "FAST_WAVE_DECISION",
@@ -4603,7 +4743,15 @@ impl SessionEngine {
             )?;
             self.fast_entry_journal
                 .append(&JournalRecord::from_event(&envelope)?)?;
+            let _ = self.fast_entry.pending_decisions.pop_front();
             self.fast_entry_events = self.fast_entry_events.saturating_add(1);
+        }
+        if self.simulation.audit_backpressure_paused
+            && self.fast_entry.pending_decisions.len() < FAST_WAVE_PENDING_AUDIT_LIMIT / 4
+        {
+            self.simulation.audit_backpressure_paused = false;
+            self.performance
+                .increment("fast_audit_backpressure_recovered", 1);
         }
         while let Some((session_id, trace)) = self.fast_entry.pending_trace_audits.pop_front() {
             let envelope = self.derived_event(
@@ -4752,8 +4900,22 @@ impl SessionEngine {
         }) {
             return Ok(());
         }
+        let active_position_direction = self
+            .simulation
+            .positions
+            .values()
+            .find(|state| {
+                state.position.status != PositionStatus::Closed
+                    && state.position.symbol == symbol
+                    && state.wave_id.is_some()
+            })
+            .and_then(|state| state.structure_kind)
+            .map_or(WaveDirection::None, spread_wave_direction);
         let trigger_started = Instant::now();
-        let trigger = self.fast_entry.trigger.observe(&sample);
+        let trigger = self
+            .fast_entry
+            .trigger
+            .observe_with_position(&sample, active_position_direction);
         self.fast_entry
             .latest_triggers
             .insert(symbol.clone(), trigger.clone());
@@ -4778,6 +4940,10 @@ impl SessionEngine {
         let managed_positions = self
             .simulation
             .apply_fast_wave_management(&trigger, wave_forecast.as_ref())?;
+        let reversal_ready = !managed_positions.is_empty()
+            && !self.simulation.positions.values().any(|state| {
+                state.position.status != PositionStatus::Closed && state.position.symbol == symbol
+            });
         let direction = trigger.action.direction();
         if direction == WaveDirection::None {
             if !managed_positions.is_empty() {
@@ -4841,6 +5007,7 @@ impl SessionEngine {
             &symbol,
             &entry.evaluation,
             event.decision_timestamp,
+            reversal_ready,
         );
         let matching_wave = wave_evaluation
             .as_ref()
@@ -4917,6 +5084,9 @@ impl SessionEngine {
                 managed_positions.len()
             ));
         }
+        if reversal_ready {
+            runtime_reasons.push("FAST_REVERSAL_COOLDOWN_BYPASS_READY".to_owned());
+        }
         if decision.disposition == FireDisposition::FireSim {
             let submit_started = Instant::now();
             let selected_before = self.simulation.selected_orders;
@@ -4932,6 +5102,7 @@ impl SessionEngine {
                 remaining_move_bps: remaining.conservative_move_bps,
                 decision_latency_ms: decision.decision_latency_ms.max(0),
             });
+            self.simulation.forced_reversal = reversal_ready;
             let breakout_family = [entry.evaluation.candidate.kind];
             let submission = self.simulation.consider_with_wave(
                 &symbol,
@@ -4947,6 +5118,7 @@ impl SessionEngine {
             self.simulation.forced_candidate_id = None;
             self.simulation.forced_wave_id = None;
             self.simulation.forced_trade_learning_context = None;
+            self.simulation.forced_reversal = false;
             submission?;
             submitted = self.simulation.selected_orders > selected_before;
             if submitted {
@@ -5087,6 +5259,7 @@ impl SessionEngine {
         self.run_fast_hot_path(event)?;
         let simulation_commit_started = Instant::now();
         self.persist_simulation_evidence(event.session_id)?;
+        self.persist_daily_sim_state()?;
         self.performance.record(
             "simulation_evidence_commit",
             simulation_commit_started.elapsed(),
@@ -5533,6 +5706,34 @@ impl SessionEngine {
         Ok(())
     }
 
+    fn persist_daily_sim_state(&mut self) -> Result<()> {
+        let Some(path) = self.daily_sim_state_file.clone() else {
+            return Ok(());
+        };
+        let state_hash = hash_config(&json!({
+            "trading_date": self.simulation.trading_date,
+            "selected_orders": self.simulation.selected_orders,
+            "filled_orders": self.simulation.filled_orders,
+            "closed_pnls": self.simulation.closed_pnls,
+        }))?;
+        if self.last_daily_sim_state_hash.as_ref() == Some(&state_hash) {
+            return Ok(());
+        }
+        self.projection_writer.write_json(
+            &path,
+            &DailySimState {
+                schema_version: 1,
+                trading_date: self.simulation.trading_date,
+                selected_orders: self.simulation.selected_orders,
+                filled_orders: self.simulation.filled_orders,
+                closed_pnls: self.simulation.closed_pnls.clone(),
+                updated_at: Utc::now(),
+            },
+        )?;
+        self.last_daily_sim_state_hash = Some(state_hash);
+        Ok(())
+    }
+
     fn publish(
         &mut self,
         projection_root: &Path,
@@ -5895,7 +6096,9 @@ impl SessionEngine {
                 "position_updates": self.position_updates,
                 "compatibility_observations": self.compatibility_observations,
                 "operator_commands": self.operator_commands,
-                "new_sim_entries_paused": self.simulation.new_entries_paused,
+                "new_sim_entries_paused": self.simulation.entries_paused(),
+                "operator_entries_paused": self.simulation.new_entries_paused,
+                "audit_backpressure_paused": self.simulation.audit_backpressure_paused,
                 "compatibility_gate_mode": self.compatibility_policy.mode,
                 "compatibility_policy_version": self.compatibility_policy.policy_version,
                 "recovering_from_source_history": self.recovering_from_source_history,
@@ -6668,7 +6871,7 @@ impl SessionEngine {
                 "SESSION_SOURCE_HEALTH_V1",
             ));
         }
-        if self.simulation.new_entries_paused && !open_symbol {
+        if self.simulation.entries_paused() && !open_symbol {
             blockers.push(decision_blocker(
                 "NEW_SIM_ENTRIES_PAUSED",
                 DecisionTraceLane::System,
@@ -7029,11 +7232,13 @@ impl SessionEngine {
             "runId": self.run_id,
             "generatedAt": now,
             "engine": {
-                "state": if !self.running { "STOPPED" } else if self.recovering_from_source_history { "RECOVERING" } else if self.simulation.new_entries_paused { "PAUSED" } else { "ACTIVE" },
+                "state": if !self.running { "STOPPED" } else if self.recovering_from_source_history { "RECOVERING" } else if self.simulation.entries_paused() { "PAUSED" } else { "ACTIVE" },
                 "sourceLagMs": freshness_ms,
                 "recovery": self.recovering_from_source_history,
                 "performanceMode": match performance_mode { PerformanceMode::Normal => "NORMAL", PerformanceMode::Degraded => "DEGRADED", PerformanceMode::Overload => "OVERLOAD" },
-                "newEntriesPaused": self.simulation.new_entries_paused,
+                "newEntriesPaused": self.simulation.entries_paused(),
+                "operatorPaused": self.simulation.new_entries_paused,
+                "auditBackpressurePaused": self.simulation.audit_backpressure_paused,
                 "brokerWriteCapability": "NONE",
             },
             "policy": {
@@ -7894,6 +8099,137 @@ fn live_scenario_set(
     })
 }
 
+/// Builds an explicitly conditional valuation surface for the prebuilt fast shelves. The 65/25/10
+/// mixture is a conservative SIM-learning prior, not a served probability forecast: 65% continue
+/// in the breakout direction, 25% fail at 65% of the same model-derived magnitude, and 10% stall.
+/// The learner can replace this prior only through the existing chronological promotion process.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn directional_breakout_scenario_set(
+    projection: &ReplayUiProjection,
+    prediction_id: PredictionId,
+    snapshot_id: SnapshotId,
+    snapshots: &BTreeMap<String, OptionAnalyticsSnapshot>,
+    direction: WaveDirection,
+) -> Result<ScenarioSet> {
+    const STRATIFIED_PATHS: u32 = 20;
+    const CONTINUATION_PATHS: u32 = 13;
+    const FAILURE_PATHS: u32 = 5;
+    const FAILURE_MAGNITUDE: f64 = 0.65;
+    if direction == WaveDirection::None {
+        bail!("directional breakout scenario requires UP or DOWN")
+    }
+    let direction_sign = direction.sign();
+    let mut paths = Vec::with_capacity(STRATIFIED_PATHS as usize);
+    for index in 0..STRATIFIED_PATHS {
+        let quantile = (f64::from(index) + 0.5) / f64::from(STRATIFIED_PATHS);
+        let (path_sign, magnitude_scale, disposition) = if index < CONTINUATION_PATHS {
+            (direction_sign, 1.0, "CONTINUE")
+        } else if index < CONTINUATION_PATHS + FAILURE_PATHS {
+            (-direction_sign, FAILURE_MAGNITUDE, "FAIL")
+        } else {
+            (0.0, 0.0, "STALL")
+        };
+        let mut steps = Vec::new();
+        for point in &projection.forecast {
+            let Some(raw_minute) = point.get("minute").and_then(Value::as_f64) else {
+                continue;
+            };
+            if raw_minute <= 0.0 {
+                continue;
+            }
+            let minute = raw_minute.round().clamp(1.0, f64::from(u32::MAX)) as u32;
+            let model_price = interpolated_forecast_price(point, quantile)?;
+            let magnitude = (model_price - projection.underlying_price).abs();
+            let underlying_move = path_sign * magnitude_scale * magnitude;
+            let underlying_price =
+                (projection.underlying_price + underlying_move).max(f64::EPSILON);
+            let elapsed_seconds = minute.saturating_mul(60);
+            let mut sell_fills = BTreeMap::new();
+            let mut buy_fills = BTreeMap::new();
+            for (symbol, snapshot) in snapshots {
+                let delta_change = snapshot.delta * underlying_move;
+                let gamma_change = 0.5 * snapshot.gamma * underlying_move.powi(2);
+                let theta_change = snapshot.theta_per_day * f64::from(elapsed_seconds) / 86_400.0;
+                let modeled_change = delta_change + gamma_change + theta_change;
+                let sell =
+                    (snapshot.bid + modeled_change - LIVE_OPTION_SLIPPAGE_PER_SHARE).max(0.0);
+                let buy = (snapshot.ask + modeled_change + LIVE_OPTION_SLIPPAGE_PER_SHARE).max(0.0);
+                sell_fills.insert(symbol.clone(), dollars_to_micros(sell)?);
+                buy_fills.insert(symbol.clone(), dollars_to_micros(buy)?);
+            }
+            steps.push(ScenarioStep {
+                elapsed_minutes: minute,
+                underlying_price_micros: dollars_to_micros(underlying_price)?,
+                iv_change: 0.0,
+                skew_change: 0.0,
+                liquidity_regime: "DIRECTIONAL_BREAKOUT_CONDITIONAL_SIM_PRIOR".to_owned(),
+                leg_sell_fill_micros: sell_fills,
+                leg_buy_fill_micros: buy_fills,
+            });
+        }
+        if steps.is_empty() {
+            bail!("TastyCast forecast has no future scenario steps")
+        }
+        paths.push(ScenarioPath {
+            scenario_id: format!(
+                "breakout-{}-{disposition}-q{:04}",
+                if direction == WaveDirection::Up {
+                    "up"
+                } else {
+                    "down"
+                },
+                (quantile * 10_000.0).round()
+            ),
+            probability: 1.0 / f64::from(STRATIFIED_PATHS),
+            steps,
+        });
+    }
+    let underlying_model_version = projection
+        .model_version
+        .clone()
+        .unwrap_or_else(|| "UNKNOWN_UNDERLYING_MODEL".to_owned());
+    let volatility_model_version = "tastycast_quantile_magnitude_v1".to_owned();
+    let repricer_version = "anchored_delta_gamma_theta_v1".to_owned();
+    let fill_model_version = "side_aware_bid_ask_slippage_v1".to_owned();
+    let scenario_set_version = "directional_breakout_conditional_sim_prior_v1".to_owned();
+    let config_hash = hash_config(&json!({
+        "symbol": projection.symbol,
+        "decision_timestamp": projection.decision_timestamp,
+        "prediction_id": prediction_id,
+        "snapshot_id": snapshot_id,
+        "direction": direction,
+        "continuation_paths": CONTINUATION_PATHS,
+        "failure_paths": FAILURE_PATHS,
+        "failure_magnitude": FAILURE_MAGNITUDE,
+        "underlying_model_version": underlying_model_version,
+        "volatility_model_version": volatility_model_version,
+        "repricer_version": repricer_version,
+        "fill_model_version": fill_model_version,
+        "scenario_set_version": scenario_set_version,
+        "paths": paths,
+    }))?;
+    let scenario_set_id = ScenarioSetId::derived(&format!(
+        "scenario-set/{prediction_id}/{snapshot_id}/{}",
+        config_hash.0
+    ));
+    Ok(ScenarioSet {
+        scenario_set_id,
+        prediction_id,
+        snapshot_id,
+        underlying_symbol: projection.symbol.clone(),
+        decision_timestamp: projection.decision_timestamp,
+        horizon_seconds: projection.horizon_minutes.unwrap_or(5).saturating_mul(60),
+        config_hash,
+        generated_at: projection.decision_timestamp,
+        underlying_model_version,
+        volatility_model_version,
+        repricer_version,
+        fill_model_version,
+        scenario_set_version,
+        paths,
+    })
+}
+
 fn interpolated_forecast_price(point: &Value, quantile: f64) -> Result<f64> {
     const KNOTS: [(f64, &str); 5] = [
         (0.10, "p10"),
@@ -8328,10 +8664,16 @@ fn runtime_position_ui(state: &RuntimePositionEvidence) -> Option<UiPosition> {
         .policy
         .profit_target_return_on_risk
         .map(|threshold| threshold * maximum_loss);
-    let stop_value = state
-        .policy
-        .stop_loss_return_on_risk
-        .map(|threshold| threshold * maximum_loss);
+    let stop_value = state.policy.stop_loss_return_on_risk.map(|threshold| {
+        let reference = match state.policy.stop_return_reference {
+            ReturnReference::TotalAfterCost => 0.0,
+            ReturnReference::EntryLiquidation => update
+                .position
+                .entry_liquidation_pnl_micros
+                .map_or(0.0, |pnl| pnl as f64 / 1_000_000.0),
+        };
+        reference + threshold * maximum_loss
+    });
     Some(UiPosition {
         position_id: update.position.position_id.clone(),
         source: "SIM".to_owned(),
@@ -10377,8 +10719,9 @@ fn load_research_trade_archive(path: &Path) -> Result<BTreeMap<String, ResearchT
 fn seed_daily_sim_caps(
     simulation: &mut LiveSimulationRuntime,
     trades: &BTreeMap<String, ResearchTradeProjection>,
+    trading_date: NaiveDate,
 ) {
-    let today = Utc::now().date_naive().to_string();
+    let today = trading_date.to_string();
     let todays = trades
         .values()
         .filter(|trade| trade.trading_date == today && trade.status == "CLOSED")
@@ -10387,6 +10730,31 @@ fn seed_daily_sim_caps(
     let count = u64::try_from(todays.len()).unwrap_or(0);
     simulation.selected_orders = count;
     simulation.filled_orders = count;
+}
+
+fn load_daily_sim_state(path: &Path, trading_date: NaiveDate) -> Result<Option<DailySimState>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let state = serde_json::from_slice::<DailySimState>(&bytes)
+        .with_context(|| format!("invalid daily SIM state {}", path.display()))?;
+    if state.schema_version != 1
+        || state.selected_orders > 10_000
+        || state.filled_orders > state.selected_orders
+        || state.closed_pnls.len() > usize::try_from(state.selected_orders).unwrap_or(usize::MAX)
+        || state
+            .closed_pnls
+            .iter()
+            .any(|pnl| pnl.unsigned_abs() > MAX_EXACT_MONEY_MICROS)
+    {
+        bail!("daily SIM state {} violates bounds", path.display())
+    }
+    if state.trading_date != trading_date {
+        return Ok(None);
+    }
+    Ok(Some(state))
 }
 
 fn load_teacher_state(path: &Path) -> SimTeacherState {
@@ -11144,8 +11512,8 @@ mod tests {
     fn control_plane_publishes_runtime_execution_and_forecast_trade_knobs() {
         let policy = SimExecutionPolicy::default();
         let execution = sim_execution_control_view(&policy);
-        assert_eq!(execution["minimumLiquidationBufferReturnOnRisk"], -0.50);
-        assert_eq!(execution["maximumDailySelectedOrders"], 48);
+        assert_eq!(execution["minimumLiquidationBufferReturnOnRisk"], -0.15);
+        assert_eq!(execution["maximumDailySelectedOrders"], 12);
         let trade = forecast_trade_control_view(&ForecastTradePolicy::default());
         assert_eq!(trade["version"], FORECAST_TRADE_POLICY_VERSION);
         assert_eq!(trade["holdFloorSeconds"], FORECAST_HOLD_FLOOR_SECONDS);
@@ -11551,7 +11919,7 @@ mod tests {
             Some(&1)
         );
         assert!(runtime.orders.is_empty());
-        let (allowed, reasons) = runtime.dynamic_candidate_gate("AMD", &evaluation, at);
+        let (allowed, reasons) = runtime.dynamic_candidate_gate("AMD", &evaluation, at, false);
         assert!(!allowed);
         assert!(
             reasons
@@ -11786,6 +12154,38 @@ mod tests {
             runtime.orders.values().next().unwrap().teacher_seek_bonus,
             0.0
         );
+    }
+
+    #[test]
+    fn confirmed_reversal_bypasses_only_symbol_cooldown() {
+        let at = Utc.with_ymd_and_hms(2026, 9, 18, 15, 0, 0).unwrap();
+        let mut runtime = LiveSimulationRuntime::new(SimExecutionPolicy::default()).unwrap();
+        runtime.last_market_at = Some(at);
+        runtime.last_selected_at.insert("AMD".to_owned(), at);
+        let evaluation = directional_evaluation();
+        arm_consider_quotes(&mut runtime, &evaluation.candidate, at);
+
+        let (ordinary_allowed, ordinary_reasons) =
+            runtime.dynamic_candidate_gate("AMD", &evaluation, at, false);
+        assert!(!ordinary_allowed);
+        assert!(ordinary_reasons.contains(&"SYMBOL_COOLDOWN_ACTIVE".to_owned()));
+        let (reversal_allowed, reversal_reasons) =
+            runtime.dynamic_candidate_gate("AMD", &evaluation, at, true);
+        assert!(reversal_allowed, "{reversal_reasons:?}");
+
+        runtime.forced_reversal = true;
+        runtime
+            .consider(
+                "AMD",
+                Some(0.62),
+                &[evaluation],
+                true,
+                &[SpreadKind::BullCallDebit],
+                300,
+                RunDirection::None,
+            )
+            .unwrap();
+        assert_eq!(runtime.selected_orders, 1);
     }
 
     #[test]
@@ -12352,6 +12752,7 @@ mod tests {
         let projection_root = directory.path().join("projection");
         let arguments = Arguments {
             normalized_journal: journal_path.clone(),
+            trading_date: NaiveDate::from_ymd_opt(2026, 9, 18).unwrap(),
             state_dir: state_dir.clone(),
             projection_root,
             projection_socket: None,
@@ -12431,6 +12832,7 @@ mod tests {
         let inbox = directory.path().join("operator-inbox");
         let arguments = Arguments {
             normalized_journal: journal_path,
+            trading_date: NaiveDate::from_ymd_opt(2026, 9, 18).unwrap(),
             state_dir: directory.path().join("state"),
             projection_root: directory.path().join("projection"),
             projection_socket: None,
@@ -12487,6 +12889,17 @@ mod tests {
         };
         assert!(engine.apply_operator_command(&wrong_run, now).is_err());
         assert!(engine.simulation.new_entries_paused);
+        engine.simulation.audit_backpressure_paused = true;
+        let resume = OperatorCommand {
+            command_id: "resume-1".to_owned(),
+            command: "RESUME_NEW_ENTRIES".to_owned(),
+            ..command.clone()
+        };
+        engine.apply_operator_command(&resume, now).unwrap();
+        assert!(!engine.simulation.new_entries_paused);
+        assert!(engine.simulation.entries_paused());
+        engine.flush_fast_warm_evidence().unwrap();
+        assert!(!engine.simulation.entries_paused());
 
         let overlay = OperatorCommand {
             command_id: "overlay-1".to_owned(),
@@ -12555,7 +12968,7 @@ mod tests {
                 .simulation
                 .execution_policy
                 .maximum_daily_selected_orders,
-            48
+            12
         );
         let clear = OperatorCommand {
             command_id: "overlay-clear".to_owned(),
@@ -12868,6 +13281,36 @@ mod tests {
         assert_eq!(metric["wins"], 1);
         assert_eq!(metric["losses"], 1);
         assert_eq!(metric["total_pnl_micros"], 30_000_000);
+    }
+
+    #[test]
+    fn daily_sim_state_preserves_intraday_order_and_loss_caps_across_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("daily-sim-state.json");
+        let date = NaiveDate::from_ymd_opt(2026, 9, 18).unwrap();
+        let mut writer = ProjectionWriter::default();
+        writer
+            .write_json(
+                &path,
+                &DailySimState {
+                    schema_version: 1,
+                    trading_date: date,
+                    selected_orders: 7,
+                    filled_orders: 6,
+                    closed_pnls: vec![-20_000_000, 8_000_000],
+                    updated_at: Utc::now(),
+                },
+            )
+            .unwrap();
+
+        let restored = load_daily_sim_state(&path, date).unwrap().unwrap();
+        assert_eq!(restored.selected_orders, 7);
+        assert_eq!(restored.closed_pnls.iter().sum::<i64>(), -12_000_000);
+        assert!(
+            load_daily_sim_state(&path, NaiveDate::from_ymd_opt(2026, 9, 19).unwrap())
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
