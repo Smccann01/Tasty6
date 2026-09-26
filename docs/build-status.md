@@ -2,6 +2,31 @@
 
 Acceptance gates are recorded here. A later failure or contract change reopens affected gates.
 
+## 2026-09-26 SIM exit-cost repair
+
+- Recorded SIM results were 191/191 losses (about -$10.54/trade): a two-leg vertical's conservative
+  round trip costs roughly 20–30% of defined risk, so with a -20% stop most trades opened at or past
+  their stop. Fills stay conservative (buy ask, sell bid, $0.01/share slippage, fees).
+- Entry guard (`TASTY6_SIM_DIRECTIONAL_BREAKOUT_POLICY_V3_EXIT_COST_GUARD`): the immediate
+  conservative liquidation return must exceed the -15% buffer (restored from -50%)
+  (`ENTRY_LIQUIDATION_TOO_CLOSE_TO_STOP`) and sit at least 5 return-on-risk points above the stop
+  even under an overlay (`ENTRY_EXIT_VALUE_WITHIN_STOP_MARGIN`). Both count in engine status and
+  the Why no trade? trace.
+- Stop (`TASTY6_FORECAST_TRADE_POLICY_V3_POST_ENTRY_STOP`): the -20% stop is measured from the
+  position's after-cost liquidation value right after the fill, so the bid/ask cost alone cannot
+  trigger it. The cost allowance is capped at the stop size. The 90 s grace and two confirming
+  marks are unchanged. P&L, the ledger, and the +30% target stay on true after-cost P&L.
+- SIM time exit defaults to 900 s (was the 300 s horizon), set by `TASTY6_TIME_EXIT_SECONDS` and
+  clamped to 180–1800 s. Fast wave entries keep their 600 s ceiling. Forecast-invalidation exits
+  are unchanged.
+- A fast-path audit-overflow pause now lifts automatically when the decision-audit queue drains
+  to half its capacity (`FAST_AUDIT_OVERFLOW_AUTO_RESUMED`). It never clears an operator pause, and
+  `RESUME_NEW_ENTRIES` still works.
+- Daily SIM caps and Daily P&L trading dates use the US market (America/New_York) date, so a restart
+  after 7pm CT no longer resets the daily caps.
+- None of this changes profitability by itself. Judge it on five or more sessions of Daily P&L
+  expectancy.
+
 ## 2026-09-26 Directional-breakout SIM admission
 
 - Replaced the fixed profitability-probability admission metric and ranking authority with causal range-breakout direction,
@@ -371,7 +396,8 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
   `ACCEPTED_UNCALIBRATED` and carry `INTERVAL_CALIBRATED_DIRECTION_UNCALIBRATED` when applicable.
 - Added conservative pre-entry liquidation eligibility. The selector models an immediate exit at
   natural-side quotes after entry commissions and exit fees, and rejects candidates already at or
-  within five return-on-risk points of the configured stop. Fill uncertainty is capped at 15% of
+  within five return-on-risk points of the configured stop (later loosened to a -50% buffer, restored
+  to -15% with a stop-margin guard on 2026-09-26). Fill uncertainty is capped at 15% of
   defined risk. The runtime also enforces twelve selected orders and $500 maximum realized loss per
   session, in addition to existing symbol cooldown, overlap, open-position, and portfolio-risk
   limits. Rejection reasons are counted in engine status.

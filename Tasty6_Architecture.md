@@ -337,7 +337,7 @@ block recording. `GRADIENT_BOOSTED` is a causal residual-stump booster
 (`TASTYCAST_CAUSAL_HOLT_TEMPORAL_V1`); both use only samples at or before the decision timestamp.
 Direction agreement is a **weighted** vote that excludes Prior and near-zero expected returns.
 HIGH quality additionally requires at least three directional voters and is never assigned in
-US after-hours **CHOP**. Quality is scored on the 300-second trade horizon (SIM hold 180–900s),
+US after-hours **CHOP**. Quality is scored on the 300-second trade horizon (SIM time exit 900s by default, `TASTY6_TIME_EXIT_SECONDS` 180–1800s),
 not the mean of 60s–30m. The sidecar and lookback skip the 8-member ensemble when
 `after_hours_chop_skip` is true; prices and matured-outcome resolution still run. Trailing
 per-model Brier (`TASTYCAST_MODEL_SKILL_V1`) blends 70% skill / 30% regime weights after 30
@@ -1355,7 +1355,9 @@ Greek, and consider ages plus all static gate failures.
 Trace changes are hashed without publication timestamps and appended as
 `FAST_WAVE_DECISION_TRACE` records to `fast-entry.t6j` on the warm publication path. Repeated
 unchanged screens do not amplify the journal. Diagnostic audit overflow is visible and does not
-delay or authorize a fire; the existing authority-bearing fire audit retains its fail-closed queue.
+delay or authorize a fire. The authority-bearing fire audit keeps its fail-closed queue: an
+overflow pauses new SIM entries, and that pause lifts automatically once the queue drains to half
+its capacity. An operator pause is never auto-cleared.
 The cockpit publishes the per-symbol parallel funnel, exact primary blocker, next condition,
 candidate shelves, freshness, lineage, and bounded transition history. The projection retains at
 most 32 symbols, prioritizing open positions, the primary symbol, and current focus lanes; reducer
@@ -1560,6 +1562,12 @@ Exit precedence is:
 5. expiration risk;
 6. time exit;
 7. hold.
+
+SIM forecast positions measure the stop from their post-entry baseline. That baseline is the
+conservative after-cost liquidation return right after the fill, and the cost allowance is capped at
+the stop size. The attached policy therefore records `stop + baseline`, while P&L and the profit
+target stay on true after-cost P&L. Entries whose immediate liquidation return is at or below the
+-15% buffer, or within 5 points of the stop, are rejected before an order exists.
 
 Stale, disconnected, unavailable, future, or over-age marks produce `MANAGEMENT_BLOCKED`; they do not invent a fill. SIM exits close automatically at the conservative mark. LIVE exits become `EXIT_PENDING` with `PROPOSE_LIVE_EXIT_REQUIRES_ARM`; the position component cannot route them.
 
