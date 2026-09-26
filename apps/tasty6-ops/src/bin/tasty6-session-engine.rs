@@ -62,7 +62,7 @@ use tasty6_tastycast::v4_skill::{
 };
 use tasty6_tastycast::{
     BarrierSide, ForecastAcceptance, RunDirection, RunState, TastyCastForecast, assess_forecast,
-    detect_run,
+    detect_run, us_eastern_market_date,
 };
 use tasty6_wave::{
     ActionHunterPolicy, ActionScore, ActionSnapshot, ArmBlockReason, ArmResult, ArmedTicket,
@@ -109,6 +109,8 @@ const FAST_WAVE_RUNTIME_VERSION: &str = "FAST_WAVE_RUNTIME_V3_DIRECTIONAL_BREAKO
 const FAST_WAVE_DECISION_HISTORY_LIMIT: usize = 256;
 const FAST_BREAKOUT_HARD_OPPOSITION_PROBABILITY: f64 = 0.65;
 const FAST_WAVE_PENDING_AUDIT_LIMIT: usize = 4_096;
+/// An audit-overflow pause clears itself once the pending decision queue drains to this depth.
+const FAST_WAVE_AUDIT_RESUME_THRESHOLD: usize = FAST_WAVE_PENDING_AUDIT_LIMIT / 2;
 const FAST_WAVE_TRACE_SYMBOL_LIMIT: usize = 32;
 
 fn cached_breakout_veto_accepts(probability_up: Option<f64>, direction: WaveDirection) -> bool {
@@ -416,15 +418,27 @@ const UI_RECOVERY_MOVER_WINDOW_SECONDS: i64 = 600;
 
 const OPERATING_POLICY_BUNDLE_VERSION: &str =
     "TASTY6_OPERATING_POLICY_BUNDLE_V2_DIRECTIONAL_BREAKOUT";
-const SIM_EXECUTION_POLICY_VERSION: &str = "TASTY6_SIM_DIRECTIONAL_BREAKOUT_POLICY_V2";
+const SIM_EXECUTION_POLICY_VERSION: &str =
+    "TASTY6_SIM_DIRECTIONAL_BREAKOUT_POLICY_V3_EXIT_COST_GUARD";
 const POSITION_POLICY_VERSION: &str = "TASTY6_POSITION_POLICY_FIXED_CONTROL_V1";
-const FORECAST_TRADE_POLICY_VERSION: &str = "TASTY6_FORECAST_TRADE_POLICY_V2_DIRECTIONAL_BREAKOUT";
+const FORECAST_TRADE_POLICY_VERSION: &str = "TASTY6_FORECAST_TRADE_POLICY_V3_POST_ENTRY_STOP";
 const FORECAST_HOLD_FLOOR_SECONDS: i64 = 180;
 const FORECAST_HOLD_CEILING_SECONDS: i64 = 900;
 const FORECAST_INVALIDATION_MARKS: u8 = 2;
 const FORECAST_INVALIDATION_GRACE_SECONDS: i64 = 90;
 const FORECAST_PROFIT_TARGET_RETURN_ON_RISK: f64 = 0.30;
 const FORECAST_STOP_LOSS_RETURN_ON_RISK: f64 = -0.20;
+/// A new entry's immediate conservative liquidation value must sit at least this far (as a
+/// fraction of defined risk) above the stop threshold. A spread whose round-trip cost already
+/// consumes the stop has no room to be right before it is stopped out.
+const ENTRY_STOP_MARGIN_RETURN_ON_RISK: f64 = 0.05;
+/// Default SIM time exit for forecast positions. Configurable with `TASTY6_TIME_EXIT_SECONDS`.
+const SIM_TIME_EXIT_DEFAULT_SECONDS: i64 = 900;
+const SIM_TIME_EXIT_MINIMUM_SECONDS: i64 = 180;
+const SIM_TIME_EXIT_MAXIMUM_SECONDS: i64 = 1_800;
+const SIM_TIME_EXIT_ENV: &str = "TASTY6_TIME_EXIT_SECONDS";
+/// Fast wave entries keep their shorter qualified hold ceiling.
+const FAST_WAVE_HOLD_CEILING_SECONDS: i64 = 600;
 const LIVE_EXIT_POLICY_VERSION: &str = "target30_stop20_grace90_confirm2_v1";
 const RANKING_WEIGHT_EXPECTED_VALUE: f64 = 0.45;
 const RANKING_WEIGHT_DIRECTIONAL_EDGE: f64 = 0.20;
@@ -463,7 +477,9 @@ impl Default for SimExecutionPolicy {
             maximum_daily_selected_orders: 48,
             maximum_daily_loss_micros: 500_000_000,
             symbol_cooldown_seconds: 900,
-            minimum_liquidation_buffer_return_on_risk: -0.50,
+            // Restored from -0.50 (6d855c6): with the -20% stop, a -50% buffer admitted spreads
+            // whose bid/ask round trip alone was already past the stop.
+            minimum_liquidation_buffer_return_on_risk: -0.15,
         }
     }
 }
@@ -478,6 +494,9 @@ struct ForecastTradePolicy {
     invalidation_marks: u8,
     #[serde(default = "default_forecast_invalidation_grace_seconds")]
     invalidation_grace_seconds: i64,
+    /// SIM time exit measured from the fill. Resolved from `TASTY6_TIME_EXIT_SECONDS` at startup.
+    #[serde(default = "default_sim_time_exit_seconds")]
+    time_exit_seconds: i64,
     ranking_expected_value: f64,
     ranking_directional_edge: f64,
     ranking_return_on_risk: f64,
@@ -486,6 +505,75 @@ struct ForecastTradePolicy {
 
 const fn default_forecast_invalidation_grace_seconds() -> i64 {
     FORECAST_INVALIDATION_GRACE_SECONDS
+}
+
+const fn default_sim_time_exit_seconds() -> i64 {
+    SIM_TIME_EXIT_DEFAULT_SECONDS
+}
+
+/// Resolves the SIM time exit from the raw `TASTY6_TIME_EXIT_SECONDS` value. Unset or blank uses
+/// the default; a non-integer is a startup error; integers are clamped into the sane window so a
+/// typo cannot create a 5-second or multi-hour hold.
+fn resolve_sim_time_exit_seconds(raw: Option<&str>) -> Result<i64> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(SIM_TIME_EXIT_DEFAULT_SECONDS);
+    };
+    let parsed = raw
+        .parse::<i64>()
+        .with_context(|| format!("{SIM_TIME_EXIT_ENV} must be an integer number of seconds"))?;
+    let bounded = parsed.clamp(SIM_TIME_EXIT_MINIMUM_SECONDS, SIM_TIME_EXIT_MAXIMUM_SECONDS);
+    if bounded != parsed {
+        eprintln!(
+            "SIM_TIME_EXIT_CLAMPED: {SIM_TIME_EXIT_ENV}={parsed} is outside \
+             {SIM_TIME_EXIT_MINIMUM_SECONDS}..={SIM_TIME_EXIT_MAXIMUM_SECONDS}; using {bounded}"
+        );
+    }
+    Ok(bounded)
+}
+
+/// Time exit for a newly filled SIM position. Fast wave entries keep their 600-second ceiling.
+fn sim_time_exit_seconds(policy: &ForecastTradePolicy, fast_wave: bool) -> i64 {
+    let hold = policy
+        .time_exit_seconds
+        .clamp(SIM_TIME_EXIT_MINIMUM_SECONDS, SIM_TIME_EXIT_MAXIMUM_SECONDS);
+    if fast_wave {
+        hold.min(FAST_WAVE_HOLD_CEILING_SECONDS)
+    } else {
+        hold
+    }
+}
+
+/// Rejects an entry whose immediate conservative liquidation return (mark-to-bid/ask right after
+/// the fill, including entry commissions and modeled exit fees) leaves no room above the stop.
+fn entry_exit_cost_rejection(
+    immediate_return_on_risk: f64,
+    execution: &SimExecutionPolicy,
+    trade: &ForecastTradePolicy,
+) -> Option<&'static str> {
+    if immediate_return_on_risk <= execution.minimum_liquidation_buffer_return_on_risk {
+        Some("ENTRY_LIQUIDATION_TOO_CLOSE_TO_STOP")
+    } else if immediate_return_on_risk
+        < trade.stop_loss_return_on_risk + ENTRY_STOP_MARGIN_RETURN_ON_RISK
+    {
+        Some("ENTRY_EXIT_VALUE_WITHIN_STOP_MARGIN")
+    } else {
+        None
+    }
+}
+
+/// Converts the policy stop (a loss fraction of defined risk) into the absolute after-cost
+/// return threshold for one position, measured from its post-entry liquidation baseline. The
+/// bid/ask and fee cost already embedded at entry therefore cannot trigger the stop by itself.
+/// A favorable baseline never tightens the stop, and the cost allowance is capped at the size of
+/// the stop so a pathological fill cannot silently disable it. Profit targets and all P&L remain
+/// measured on true after-cost P&L.
+fn post_entry_stop_return_on_risk(stop_loss_return_on_risk: f64, baseline: Option<f64>) -> f64 {
+    let allowance = baseline
+        .filter(|value| value.is_finite())
+        .map_or(0.0, |value| {
+            (-value).clamp(0.0, stop_loss_return_on_risk.abs())
+        });
+    stop_loss_return_on_risk - allowance
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -623,6 +711,7 @@ impl Default for ForecastTradePolicy {
             hold_ceiling_seconds: FORECAST_HOLD_CEILING_SECONDS,
             invalidation_marks: FORECAST_INVALIDATION_MARKS,
             invalidation_grace_seconds: FORECAST_INVALIDATION_GRACE_SECONDS,
+            time_exit_seconds: SIM_TIME_EXIT_DEFAULT_SECONDS,
             ranking_expected_value: RANKING_WEIGHT_EXPECTED_VALUE,
             ranking_directional_edge: RANKING_WEIGHT_DIRECTIONAL_EDGE,
             ranking_return_on_risk: RANKING_WEIGHT_RETURN_ON_RISK,
@@ -639,6 +728,7 @@ struct OperatingPolicyBundle {
     compatibility_version: String,
     qualification_version: &'static str,
     sim_execution: SimExecutionPolicy,
+    forecast_trade: ForecastTradePolicy,
     fill_version: &'static str,
     position_version: &'static str,
 }
@@ -1087,6 +1177,8 @@ struct FastEntryRuntime {
     decision_trace_signatures: BTreeMap<String, [u8; 32]>,
     pending_trace_audits: VecDeque<(SessionId, DecisionTraceView)>,
     trace_audit_overflows: u64,
+    audit_auto_resumes: u64,
+    last_audit_auto_resume_at: Option<DateTime<Utc>>,
 }
 
 impl Default for FastEntryRuntime {
@@ -1122,6 +1214,8 @@ impl Default for FastEntryRuntime {
             decision_trace_signatures: BTreeMap::new(),
             pending_trace_audits: VecDeque::new(),
             trace_audit_overflows: 0,
+            audit_auto_resumes: 0,
+            last_audit_auto_resume_at: None,
         }
     }
 }
@@ -1287,6 +1381,10 @@ struct RuntimeOrderEvidence {
     wave_id: Option<WaveId>,
     #[serde(default)]
     trade_learning_context: Option<RuntimeTradeLearningContext>,
+    /// Selection-time conservative liquidation return at the limit price. Fallback stop baseline
+    /// when no fresh quote exists at the fill.
+    #[serde(default)]
+    entry_liquidation_return_on_risk: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1319,6 +1417,10 @@ struct RuntimePositionEvidence {
     stop_loss_marks: u8,
     #[serde(default)]
     wave_id: Option<WaveId>,
+    /// After-cost return on risk if liquidated immediately after the fill. The stop threshold in
+    /// `policy` is measured from this baseline; P&L and the profit target are not.
+    #[serde(default)]
+    stop_baseline_return_on_risk: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1547,6 +1649,10 @@ struct LiveSimulationRuntime {
     forecast_trade_policy: ForecastTradePolicy,
     #[serde(default)]
     new_entries_paused: bool,
+    /// True only while the current pause was caused by a fast-path audit-queue overflow. An
+    /// operator pause clears it so an automatic resume can never undo an operator decision.
+    #[serde(default)]
+    audit_overflow_pause: bool,
     #[serde(default)]
     funnel_counts: BTreeMap<String, u64>,
     #[serde(default)]
@@ -1597,6 +1703,7 @@ impl LiveSimulationRuntime {
             execution_policy,
             forecast_trade_policy: ForecastTradePolicy::default(),
             new_entries_paused: false,
+            audit_overflow_pause: false,
             funnel_counts: BTreeMap::new(),
             forced_position_ids: BTreeSet::new(),
             exchange: SimExchange::new(simulation_fill_policy(
@@ -1629,6 +1736,30 @@ impl LiveSimulationRuntime {
             pending_position_updates: Vec::new(),
             counterfactual: default_counterfactual_runtime(),
         })
+    }
+
+    /// Pauses new entries because the fast-path audit queue overflowed. Returns true when this
+    /// call created the pause; an existing operator pause stays operator-owned.
+    fn pause_for_audit_overflow(&mut self) -> bool {
+        if self.new_entries_paused {
+            return false;
+        }
+        self.new_entries_paused = true;
+        self.audit_overflow_pause = true;
+        true
+    }
+
+    /// Clears an audit-overflow pause once the pending audit queue has drained to the resume
+    /// threshold. Operator pauses are never cleared here. Returns true when entries resumed.
+    fn resume_after_audit_drain(&mut self, pending_audits: usize) -> bool {
+        if !(self.audit_overflow_pause && self.new_entries_paused)
+            || pending_audits > FAST_WAVE_AUDIT_RESUME_THRESHOLD
+        {
+            return false;
+        }
+        self.new_entries_paused = false;
+        self.audit_overflow_pause = false;
+        true
     }
 
     fn observe_market_event(&mut self, event: &EventEnvelope) -> Result<()> {
@@ -1973,12 +2104,12 @@ impl LiveSimulationRuntime {
             self.record_selection_rejection("ENTRY_LIQUIDATION_MARK_UNAVAILABLE");
             return Ok(());
         };
-        if immediate_return_on_risk
-            <= self
-                .execution_policy
-                .minimum_liquidation_buffer_return_on_risk
-        {
-            self.record_selection_rejection("ENTRY_LIQUIDATION_TOO_CLOSE_TO_STOP");
+        if let Some(reason) = entry_exit_cost_rejection(
+            immediate_return_on_risk,
+            &self.execution_policy,
+            &self.forecast_trade_policy,
+        ) {
+            self.record_selection_rejection(reason);
             return Ok(());
         }
         let request = spread_order_request(
@@ -2003,6 +2134,7 @@ impl LiveSimulationRuntime {
                 teacher_seek_bonus: seek_bonus,
                 wave_id: self.forced_wave_id,
                 trade_learning_context: self.forced_trade_learning_context.clone(),
+                entry_liquidation_return_on_risk: Some(immediate_return_on_risk),
             },
         );
         self.pending_symbols.insert(symbol.to_owned());
@@ -2803,33 +2935,39 @@ impl LiveSimulationRuntime {
                 .last()
                 .map_or_else(Utc::now, |event| event.occurred_at);
             let trade = &self.forecast_trade_policy;
-            let hold = if order.wave_id.is_some() {
-                forecast_hold_seconds(order.horizon_seconds, trade).min(600)
+            let fast_wave = order.wave_id.is_some();
+            let hold = sim_time_exit_seconds(trade, fast_wave);
+            // The expiration backstop only exists when it is later than the time exit; otherwise
+            // a same-instant backstop would mislabel ordinary time exits as expiration risk.
+            let backstop = if fast_wave {
+                FAST_WAVE_HOLD_CEILING_SECONDS
             } else {
-                forecast_hold_seconds(order.horizon_seconds, trade)
-            };
-            let policy = PositionPolicy {
-                policy_version: FORECAST_TRADE_POLICY_VERSION.to_owned(),
-                profit_target_return_on_risk: Some(trade.profit_target_return_on_risk),
-                stop_loss_return_on_risk: Some(trade.stop_loss_return_on_risk),
-                invalidation: None,
-                time_exit_at: Some(opened_at + ChronoDuration::seconds(hold)),
-                expiration_exit_at: (hold < trade.hold_ceiling_seconds).then_some(
-                    opened_at
-                        + ChronoDuration::seconds(if order.wave_id.is_some() {
-                            600
-                        } else {
-                            trade.hold_ceiling_seconds
-                        }),
-                ),
-                maximum_mark_age_ms: 2_000,
+                trade.hold_ceiling_seconds
             };
             let position = simulated_position_from_fill(
                 &execution,
                 &order.candidate,
                 opened_at,
-                &policy.policy_version,
+                FORECAST_TRADE_POLICY_VERSION,
             )?;
+            // Stop baseline: the conservative after-cost liquidation value right after the fill,
+            // falling back to the selection-time estimate when the fill-time quote is not fresh.
+            let stop_baseline =
+                post_entry_liquidation_return_on_risk(&position, &self.quotes, opened_at)
+                    .or(order.entry_liquidation_return_on_risk);
+            let policy = PositionPolicy {
+                policy_version: FORECAST_TRADE_POLICY_VERSION.to_owned(),
+                profit_target_return_on_risk: Some(trade.profit_target_return_on_risk),
+                stop_loss_return_on_risk: Some(post_entry_stop_return_on_risk(
+                    trade.stop_loss_return_on_risk,
+                    stop_baseline,
+                )),
+                invalidation: None,
+                time_exit_at: Some(opened_at + ChronoDuration::seconds(hold)),
+                expiration_exit_at: (hold < backstop)
+                    .then_some(opened_at + ChronoDuration::seconds(backstop)),
+                maximum_mark_age_ms: 2_000,
+            };
             self.manager.open(position.clone(), policy.clone())?;
             self.total_fees_micros = self
                 .total_fees_micros
@@ -2851,6 +2989,7 @@ impl LiveSimulationRuntime {
                     forecast_valid_seen: false,
                     stop_loss_marks: 0,
                     wave_id: order.wave_id,
+                    stop_baseline_return_on_risk: stop_baseline,
                 },
             );
             self.pending_symbols.remove(&order.symbol);
@@ -3136,7 +3275,7 @@ impl LiveSimulationRuntime {
                 );
                 Ok(ResearchTradeProjection {
                     trade_id: position.position_id.clone(),
-                    trading_date: position.opened_at.date_naive().to_string(),
+                    trading_date: sim_market_date(position.opened_at),
                     symbol: position.symbol.clone(),
                     structure,
                     status: position_status_label(position.status).to_owned(),
@@ -4101,6 +4240,12 @@ impl SessionEngine {
             compatibility_version: compatibility_policy.policy_version.to_owned(),
             qualification_version: "TASTY6_TRADE_QUALIFICATION_SHADOW_V1",
             sim_execution: SimExecutionPolicy::default(),
+            forecast_trade: ForecastTradePolicy {
+                time_exit_seconds: resolve_sim_time_exit_seconds(
+                    std::env::var(SIM_TIME_EXIT_ENV).ok().as_deref(),
+                )?,
+                ..ForecastTradePolicy::default()
+            },
             fill_version: "conservative_natural_side_live_sim_v1",
             position_version: POSITION_POLICY_VERSION,
         };
@@ -4153,8 +4298,9 @@ impl SessionEngine {
                     .map(|parent| parent.join("sim-teacher-lessons.json"))
             });
         let mut simulation = LiveSimulationRuntime::new(policy_bundle.sim_execution.clone())?;
+        simulation.forecast_trade_policy = policy_bundle.forecast_trade.clone();
         simulation.trade_learner_activation = trade_learner_activation;
-        seed_daily_sim_caps(&mut simulation, &archived_research_trades);
+        seed_daily_sim_caps(&mut simulation, &archived_research_trades, Utc::now());
         if let Some(path) = teacher_lessons_path.as_deref() {
             simulation.teacher = load_teacher_state(path);
         }
@@ -4545,7 +4691,13 @@ impl SessionEngine {
         self.fast_entry.record(decision.clone());
         if self.fast_entry.pending_decisions.len() >= FAST_WAVE_PENDING_AUDIT_LIMIT {
             self.fast_entry.audit_overflows = self.fast_entry.audit_overflows.saturating_add(1);
-            self.simulation.new_entries_paused = true;
+            if self.simulation.pause_for_audit_overflow() {
+                eprintln!(
+                    "FAST_AUDIT_OVERFLOW_PAUSED: pending={} limit={FAST_WAVE_PENDING_AUDIT_LIMIT}; \
+                     new SIM entries resume automatically at <= {FAST_WAVE_AUDIT_RESUME_THRESHOLD}",
+                    self.fast_entry.pending_decisions.len()
+                );
+            }
             self.performance.increment("fast_audit_queue_overflow", 1);
             return;
         }
@@ -4617,7 +4769,26 @@ impl SessionEngine {
                 .append(&JournalRecord::from_event(&envelope)?)?;
             self.fast_entry_events = self.fast_entry_events.saturating_add(1);
         }
+        self.auto_resume_after_audit_drain(Utc::now());
         Ok(())
+    }
+
+    /// Lifts an audit-overflow pause once the decision audit queue has drained below half its
+    /// capacity. `RESUME_NEW_ENTRIES` still works at any time; operator pauses are untouched.
+    fn auto_resume_after_audit_drain(&mut self, at: DateTime<Utc>) -> bool {
+        let pending = self.fast_entry.pending_decisions.len();
+        if !self.simulation.resume_after_audit_drain(pending) {
+            return false;
+        }
+        self.fast_entry.audit_auto_resumes = self.fast_entry.audit_auto_resumes.saturating_add(1);
+        self.fast_entry.last_audit_auto_resume_at = Some(at);
+        self.performance
+            .increment("fast_audit_overflow_auto_resumed", 1);
+        self.dirty = true;
+        eprintln!(
+            "FAST_AUDIT_OVERFLOW_AUTO_RESUMED: pending={pending} threshold={FAST_WAVE_AUDIT_RESUME_THRESHOLD} at={at}"
+        );
+        true
     }
 
     fn rebuild_fast_magazine(
@@ -5868,6 +6039,9 @@ impl SessionEngine {
                 "warmAuditPending": self.fast_entry.warm_audit_pending,
                 "pendingDecisionJournals": self.fast_entry.pending_decisions.len(),
                 "auditOverflows": self.fast_entry.audit_overflows,
+                "auditOverflowPaused": self.simulation.audit_overflow_pause,
+                "auditAutoResumes": self.fast_entry.audit_auto_resumes,
+                "lastAuditAutoResumeAt": self.fast_entry.last_audit_auto_resume_at,
                 "pendingTraceAudits": self.fast_entry.pending_trace_audits.len(),
                 "traceAuditOverflows": self.fast_entry.trace_audit_overflows,
                 "generatedAt": now,
@@ -5896,6 +6070,8 @@ impl SessionEngine {
                 "compatibility_observations": self.compatibility_observations,
                 "operator_commands": self.operator_commands,
                 "new_sim_entries_paused": self.simulation.new_entries_paused,
+                "new_sim_entries_pause_cause": if !self.simulation.new_entries_paused { None } else if self.simulation.audit_overflow_pause { Some("FAST_AUDIT_OVERFLOW") } else { Some("OPERATOR") },
+                "fast_audit_auto_resumes": self.fast_entry.audit_auto_resumes,
                 "compatibility_gate_mode": self.compatibility_policy.mode,
                 "compatibility_policy_version": self.compatibility_policy.policy_version,
                 "recovering_from_source_history": self.recovering_from_source_history,
@@ -7050,7 +7226,7 @@ impl SessionEngine {
                 "simExecution": sim_execution_control_view(&self.simulation.execution_policy),
                 "compiledSimExecution": sim_execution_control_view(&self.policy_bundle.sim_execution),
                 "forecastTrade": forecast_trade_control_view(&self.simulation.forecast_trade_policy),
-                "compiledForecastTrade": forecast_trade_control_view(&ForecastTradePolicy::default()),
+                "compiledForecastTrade": forecast_trade_control_view(&self.policy_bundle.forecast_trade),
                 "overlay": overlay_control_view(self.simulation.execution_overlay.as_ref()),
                 "tradeLearner": self.simulation.trade_learner_activation.as_ref().map(|activation| json!({
                     "activationId": activation.activation_id,
@@ -7119,6 +7295,9 @@ impl SessionEngine {
                 "warmBuildFailures": self.fast_entry.warm_failures,
                 "pendingDecisionJournals": self.fast_entry.pending_decisions.len(),
                 "auditOverflows": self.fast_entry.audit_overflows,
+                "auditOverflowPaused": self.simulation.audit_overflow_pause,
+                "auditAutoResumes": self.fast_entry.audit_auto_resumes,
+                "lastAuditAutoResumeAt": self.fast_entry.last_audit_auto_resume_at,
                 "pendingTraceAudits": self.fast_entry.pending_trace_audits.len(),
                 "traceAuditOverflows": self.fast_entry.trace_audit_overflows,
                 "medianRawCrossingToQualifiedMs": self.fast_entry.latency.median_raw_crossing_to_qualified_ms(),
@@ -7243,10 +7422,13 @@ impl SessionEngine {
         match command.command.as_str() {
             "PAUSE_NEW_ENTRIES" => {
                 self.simulation.new_entries_paused = true;
+                // The operator now owns this pause; auto-resume must not clear it.
+                self.simulation.audit_overflow_pause = false;
                 Ok("new SIM entries paused; marking and exits remain active".to_owned())
             }
             "RESUME_NEW_ENTRIES" => {
                 self.simulation.new_entries_paused = false;
+                self.simulation.audit_overflow_pause = false;
                 Ok("new SIM entries resumed under the published policy bundle".to_owned())
             }
             "CANCEL_PENDING_ORDER" => self.simulation.cancel_pending_order(
@@ -7286,7 +7468,7 @@ impl SessionEngine {
                     .context("SET_SIM_OVERLAY requires a payload")?;
                 let (execution, trade, fields) = merge_session_overlay(
                     &self.policy_bundle.sim_execution,
-                    &ForecastTradePolicy::default(),
+                    &self.policy_bundle.forecast_trade,
                     payload,
                 )?;
                 let field_count = fields.as_object().map_or(0, serde_json::Map::len);
@@ -7304,7 +7486,7 @@ impl SessionEngine {
             }
             "CLEAR_SIM_OVERLAY" => {
                 self.simulation.execution_policy = self.policy_bundle.sim_execution.clone();
-                self.simulation.forecast_trade_policy = ForecastTradePolicy::default();
+                self.simulation.forecast_trade_policy = self.policy_bundle.forecast_trade.clone();
                 self.simulation.execution_overlay = None;
                 Ok("session SIM overlay cleared; compiled execution and forecast-trade policy restored for new entries".to_owned())
             }
@@ -8260,6 +8442,25 @@ fn position_close_cash_flow(
             .checked_mul(quantity)?,
         source_timestamp?,
     ))
+}
+
+/// After-cost return on risk if `position` were liquidated at the current conservative
+/// natural-side quotes. `None` unless every leg quote is fresh (at most two seconds old).
+#[allow(clippy::cast_precision_loss)]
+fn post_entry_liquidation_return_on_risk(
+    position: &ManagedPosition,
+    quotes: &BTreeMap<String, SimMarketQuote>,
+    at: DateTime<Utc>,
+) -> Option<f64> {
+    let (close_cash_flow_micros, source_timestamp) = position_close_cash_flow(position, quotes)?;
+    if !(0..=2_000).contains(&(at - source_timestamp).num_milliseconds()) {
+        return None;
+    }
+    let pnl = position
+        .entry_cash_flow_micros
+        .checked_add(close_cash_flow_micros)?
+        .checked_sub(position.exit_fees_micros)?;
+    Some(pnl as f64 / position.maximum_loss_micros.max(1) as f64)
 }
 
 /// Estimates the return that would be realized if a newly selected spread filled at its limit and
@@ -9680,10 +9881,6 @@ fn forecast_horizon_seconds(projection: &ReplayUiProjection) -> u32 {
         .unwrap_or(300)
 }
 
-fn forecast_hold_seconds(horizon_seconds: u32, policy: &ForecastTradePolicy) -> i64 {
-    i64::from(horizon_seconds).clamp(policy.hold_floor_seconds, policy.hold_ceiling_seconds)
-}
-
 fn teacher_selection_score(
     policy: &ForecastTradePolicy,
     teacher: &SimTeacherState,
@@ -9742,6 +9939,10 @@ fn forecast_trade_control_view(policy: &ForecastTradePolicy) -> Value {
         "holdCeilingSeconds": policy.hold_ceiling_seconds,
         "invalidationMarks": policy.invalidation_marks,
         "invalidationGraceSeconds": policy.invalidation_grace_seconds,
+        "timeExitSeconds": policy.time_exit_seconds,
+        "timeExitEnv": SIM_TIME_EXIT_ENV,
+        "stopBasis": "POST_ENTRY_LIQUIDATION_BASELINE",
+        "entryStopMarginReturnOnRisk": ENTRY_STOP_MARGIN_RETURN_ON_RISK,
         "ranking": {
             "expectedValue": policy.ranking_expected_value,
             "directionalEdge": policy.ranking_directional_edge,
@@ -9956,6 +10157,17 @@ fn merge_forecast_trade_overlay(
                 let next = overlay_integer(value, key)?;
                 overlay_integer_range(key, next, 0, 300)?;
                 policy.invalidation_grace_seconds = next;
+                fields.insert(key.clone(), json!(next));
+            }
+            "timeExitSeconds" => {
+                let next = overlay_integer(value, key)?;
+                overlay_integer_range(
+                    key,
+                    next,
+                    SIM_TIME_EXIT_MINIMUM_SECONDS,
+                    SIM_TIME_EXIT_MAXIMUM_SECONDS,
+                )?;
+                policy.time_exit_seconds = next;
                 fields.insert(key.clone(), json!(next));
             }
             "ranking" => {
@@ -10374,11 +10586,19 @@ fn load_research_trade_archive(path: &Path) -> Result<BTreeMap<String, ResearchT
     Ok(trades)
 }
 
+/// SIM trading date: the US equity market (`America/New_York`) calendar date. Daily caps and the
+/// Daily P&L summaries key on it, so an evening restart (7pm CT is already the next UTC day) no
+/// longer resets the daily order and loss caps.
+fn sim_market_date(at: DateTime<Utc>) -> String {
+    us_eastern_market_date(at).to_string()
+}
+
 fn seed_daily_sim_caps(
     simulation: &mut LiveSimulationRuntime,
     trades: &BTreeMap<String, ResearchTradeProjection>,
+    now: DateTime<Utc>,
 ) {
-    let today = Utc::now().date_naive().to_string();
+    let today = sim_market_date(now);
     let todays = trades
         .values()
         .filter(|trade| trade.trading_date == today && trade.status == "CLOSED")
@@ -10995,22 +11215,45 @@ mod tests {
     }
 
     #[test]
-    fn forecast_hold_seconds_clamps_horizon_to_policy_window() {
+    fn time_exit_env_parses_defaults_and_bounds() {
+        assert_eq!(resolve_sim_time_exit_seconds(None).unwrap(), 900);
+        assert_eq!(resolve_sim_time_exit_seconds(Some("")).unwrap(), 900);
+        assert_eq!(resolve_sim_time_exit_seconds(Some("  ")).unwrap(), 900);
+        assert_eq!(resolve_sim_time_exit_seconds(Some("600")).unwrap(), 600);
+        assert_eq!(
+            resolve_sim_time_exit_seconds(Some(" 1200 ")).unwrap(),
+            1_200
+        );
+        assert_eq!(resolve_sim_time_exit_seconds(Some("180")).unwrap(), 180);
+        assert_eq!(resolve_sim_time_exit_seconds(Some("1800")).unwrap(), 1_800);
+        assert_eq!(resolve_sim_time_exit_seconds(Some("5")).unwrap(), 180);
+        assert_eq!(resolve_sim_time_exit_seconds(Some("-30")).unwrap(), 180);
+        assert_eq!(resolve_sim_time_exit_seconds(Some("86400")).unwrap(), 1_800);
+        assert!(resolve_sim_time_exit_seconds(Some("15m")).is_err());
+        assert!(resolve_sim_time_exit_seconds(Some("900.5")).is_err());
+    }
+
+    #[test]
+    fn sim_time_exit_defaults_to_900_and_keeps_fast_wave_ceiling() {
         let policy = ForecastTradePolicy::default();
-        assert_eq!(
-            forecast_hold_seconds(0, &policy),
-            FORECAST_HOLD_FLOOR_SECONDS
-        );
-        assert_eq!(forecast_hold_seconds(300, &policy), 300);
-        assert_eq!(
-            forecast_hold_seconds(1_800, &policy),
-            FORECAST_HOLD_CEILING_SECONDS
-        );
-        let mut tight = policy.clone();
-        tight.hold_floor_seconds = 120;
-        tight.hold_ceiling_seconds = 300;
-        assert_eq!(forecast_hold_seconds(60, &tight), 120);
-        assert_eq!(forecast_hold_seconds(900, &tight), 300);
+        assert_eq!(policy.time_exit_seconds, 900);
+        assert_eq!(sim_time_exit_seconds(&policy, false), 900);
+        assert_eq!(sim_time_exit_seconds(&policy, true), 600);
+        let mut short = policy.clone();
+        short.time_exit_seconds = 300;
+        assert_eq!(sim_time_exit_seconds(&short, false), 300);
+        assert_eq!(sim_time_exit_seconds(&short, true), 300);
+        let mut long = policy;
+        long.time_exit_seconds = 1_800;
+        assert_eq!(sim_time_exit_seconds(&long, false), 1_800);
+        assert_eq!(sim_time_exit_seconds(&long, true), 600);
+        let legacy: ForecastTradePolicy = serde_json::from_value({
+            let mut value = serde_json::to_value(ForecastTradePolicy::default()).unwrap();
+            value.as_object_mut().unwrap().remove("time_exit_seconds");
+            value
+        })
+        .unwrap();
+        assert_eq!(legacy.time_exit_seconds, SIM_TIME_EXIT_DEFAULT_SECONDS);
     }
 
     #[test]
@@ -11144,10 +11387,12 @@ mod tests {
     fn control_plane_publishes_runtime_execution_and_forecast_trade_knobs() {
         let policy = SimExecutionPolicy::default();
         let execution = sim_execution_control_view(&policy);
-        assert_eq!(execution["minimumLiquidationBufferReturnOnRisk"], -0.50);
+        assert_eq!(execution["minimumLiquidationBufferReturnOnRisk"], -0.15);
         assert_eq!(execution["maximumDailySelectedOrders"], 48);
         let trade = forecast_trade_control_view(&ForecastTradePolicy::default());
         assert_eq!(trade["version"], FORECAST_TRADE_POLICY_VERSION);
+        assert_eq!(trade["timeExitSeconds"], SIM_TIME_EXIT_DEFAULT_SECONDS);
+        assert_eq!(trade["stopBasis"], "POST_ENTRY_LIQUIDATION_BASELINE");
         assert_eq!(trade["holdFloorSeconds"], FORECAST_HOLD_FLOOR_SECONDS);
         assert_eq!(trade["holdCeilingSeconds"], FORECAST_HOLD_CEILING_SECONDS);
         assert_eq!(trade["invalidationMarks"], FORECAST_INVALIDATION_MARKS);
@@ -11865,7 +12110,10 @@ mod tests {
         );
         assert_eq!(
             position.policy.time_exit_at,
-            Some(position.position.opened_at + ChronoDuration::seconds(300))
+            Some(
+                position.position.opened_at
+                    + ChronoDuration::seconds(SIM_TIME_EXIT_DEFAULT_SECONDS)
+            )
         );
 
         runtime
@@ -12046,6 +12294,359 @@ mod tests {
             return_on_risk
                 > SimExecutionPolicy::default().minimum_liquidation_buffer_return_on_risk
         );
+    }
+
+    #[test]
+    fn entry_exit_cost_guard_rejects_entries_at_or_inside_the_stop_margin() {
+        let execution = SimExecutionPolicy::default();
+        let trade = ForecastTradePolicy::default();
+        assert_eq!(execution.minimum_liquidation_buffer_return_on_risk, -0.15);
+        // Round trip already past the -20% stop, and exactly at the buffer: both rejected.
+        assert_eq!(
+            entry_exit_cost_rejection(-0.25, &execution, &trade),
+            Some("ENTRY_LIQUIDATION_TOO_CLOSE_TO_STOP")
+        );
+        assert_eq!(
+            entry_exit_cost_rejection(-0.15, &execution, &trade),
+            Some("ENTRY_LIQUIDATION_TOO_CLOSE_TO_STOP")
+        );
+        assert_eq!(entry_exit_cost_rejection(-0.10, &execution, &trade), None);
+        // A loosened buffer overlay cannot re-admit entries inside the stop margin.
+        let mut loose = execution.clone();
+        loose.minimum_liquidation_buffer_return_on_risk = -0.80;
+        assert_eq!(
+            entry_exit_cost_rejection(-0.20, &loose, &trade),
+            Some("ENTRY_EXIT_VALUE_WITHIN_STOP_MARGIN")
+        );
+        assert_eq!(
+            entry_exit_cost_rejection(-0.16, &loose, &trade),
+            Some("ENTRY_EXIT_VALUE_WITHIN_STOP_MARGIN")
+        );
+        assert_eq!(entry_exit_cost_rejection(-0.14, &loose, &trade), None);
+        // A tighter stop overlay tightens the margin with it.
+        let mut tight_stop = trade;
+        tight_stop.stop_loss_return_on_risk = -0.10;
+        assert_eq!(
+            entry_exit_cost_rejection(-0.07, &execution, &tight_stop),
+            Some("ENTRY_EXIT_VALUE_WITHIN_STOP_MARGIN")
+        );
+        assert_eq!(
+            entry_exit_cost_rejection(-0.04, &execution, &tight_stop),
+            None
+        );
+    }
+
+    #[test]
+    fn consider_rejects_wide_spread_entries_with_a_visible_reason() {
+        let at = Utc.with_ymd_and_hms(2026, 9, 18, 15, 0, 0).unwrap();
+        let candidate = spread_candidate_for_entry_gate();
+        let evaluation =
+            spread_evaluation_for_test(candidate.clone(), 80_000_000.0, 0.40, 0.20, 0.18);
+        let wide_runtime = |execution: SimExecutionPolicy| {
+            let mut runtime = LiveSimulationRuntime::new(execution).unwrap();
+            runtime.last_market_at = Some(at);
+            for quote in [
+                sim_quote_for_entry_gate(&candidate.long_leg.symbol, 1_900_000, 2_000_000, at),
+                sim_quote_for_entry_gate(&candidate.short_leg.symbol, 1_000_000, 1_100_000, at),
+            ] {
+                runtime.quotes.insert(quote.symbol.clone(), quote);
+            }
+            runtime
+                .consider(
+                    "AMD",
+                    Some(0.62),
+                    std::slice::from_ref(&evaluation),
+                    true,
+                    &[SpreadKind::BullCallDebit],
+                    300,
+                    RunDirection::None,
+                )
+                .unwrap();
+            runtime
+        };
+        let runtime = wide_runtime(SimExecutionPolicy::default());
+        assert!(runtime.orders.is_empty());
+        assert_eq!(
+            runtime
+                .selection_rejections
+                .get("ENTRY_LIQUIDATION_TOO_CLOSE_TO_STOP"),
+            Some(&1)
+        );
+        let loose = SimExecutionPolicy {
+            minimum_liquidation_buffer_return_on_risk: -0.80,
+            ..SimExecutionPolicy::default()
+        };
+        let runtime = wide_runtime(loose);
+        assert!(runtime.orders.is_empty());
+        assert_eq!(
+            runtime
+                .selection_rejections
+                .get("ENTRY_EXIT_VALUE_WITHIN_STOP_MARGIN"),
+            Some(&1)
+        );
+    }
+
+    #[test]
+    fn post_entry_stop_threshold_adds_only_the_entry_cost() {
+        let stop = FORECAST_STOP_LOSS_RETURN_ON_RISK;
+        assert!((post_entry_stop_return_on_risk(stop, Some(-0.06)) - (-0.26)).abs() < 1e-12);
+        // A favorable baseline never tightens the stop; a missing one keeps the policy stop.
+        assert_eq!(post_entry_stop_return_on_risk(stop, Some(0.03)), stop);
+        assert_eq!(post_entry_stop_return_on_risk(stop, None), stop);
+        assert_eq!(post_entry_stop_return_on_risk(stop, Some(f64::NAN)), stop);
+        // A pathological fill cannot push the stop beyond twice its size.
+        assert!((post_entry_stop_return_on_risk(stop, Some(-0.90)) - (-0.40)).abs() < 1e-12);
+    }
+
+    fn filled_entry_gate_runtime(opened_at: DateTime<Utc>) -> LiveSimulationRuntime {
+        let mut runtime = LiveSimulationRuntime::new(SimExecutionPolicy::default()).unwrap();
+        let candidate = spread_candidate_for_entry_gate();
+        runtime.last_market_at = Some(opened_at);
+        runtime
+            .underlying_prices
+            .insert("AMD".to_owned(), 187_000_000);
+        let evaluation =
+            spread_evaluation_for_test(candidate.clone(), 80_000_000.0, 0.40, 0.20, 0.18);
+        for quote in [
+            sim_quote_for_entry_gate(&candidate.long_leg.symbol, 1_990_000, 2_000_000, opened_at),
+            sim_quote_for_entry_gate(&candidate.short_leg.symbol, 1_000_000, 1_010_000, opened_at),
+        ] {
+            runtime.quotes.insert(quote.symbol.clone(), quote.clone());
+            let events = runtime.exchange.on_quote(quote).unwrap();
+            runtime.consume_execution_events(events).unwrap();
+        }
+        runtime
+            .consider(
+                "AMD",
+                Some(0.62),
+                &[evaluation],
+                true,
+                &[SpreadKind::BullCallDebit],
+                300,
+                RunDirection::None,
+            )
+            .unwrap();
+        let fill_at = opened_at + ChronoDuration::seconds(1);
+        for quote in [
+            sim_quote_for_entry_gate(&candidate.long_leg.symbol, 1_990_000, 2_000_000, fill_at),
+            sim_quote_for_entry_gate(&candidate.short_leg.symbol, 1_000_000, 1_010_000, fill_at),
+        ] {
+            runtime.quotes.insert(quote.symbol.clone(), quote.clone());
+            let events = runtime.exchange.on_quote(quote).unwrap();
+            runtime.consume_execution_events(events).unwrap();
+        }
+        assert_eq!(runtime.positions.len(), 1);
+        runtime
+    }
+
+    fn mark_entry_gate_position(
+        runtime: &mut LiveSimulationRuntime,
+        long_bid_micros: i64,
+        at: DateTime<Utc>,
+    ) -> PositionUpdate {
+        let candidate = spread_candidate_for_entry_gate();
+        for quote in [
+            sim_quote_for_entry_gate(
+                &candidate.long_leg.symbol,
+                long_bid_micros,
+                long_bid_micros + 10_000,
+                at,
+            ),
+            sim_quote_for_entry_gate(&candidate.short_leg.symbol, 1_000_000, 1_010_000, at),
+        ] {
+            runtime.quotes.insert(quote.symbol.clone(), quote);
+        }
+        runtime.mark_open_positions(at).unwrap();
+        runtime
+            .positions
+            .values()
+            .next()
+            .and_then(|state| state.latest.clone())
+            .expect("position mark")
+    }
+
+    #[test]
+    fn stop_loss_is_measured_from_the_post_entry_liquidation_baseline() {
+        let opened_at = Utc.with_ymd_and_hms(2026, 9, 18, 15, 0, 0).unwrap();
+        let mut runtime = filled_entry_gate_runtime(opened_at);
+        let state = runtime.positions.values().next().unwrap().clone();
+        let baseline = state
+            .stop_baseline_return_on_risk
+            .expect("post-entry baseline recorded");
+        // The conservative round trip costs money: the baseline is negative but inside the guard.
+        assert!(baseline < 0.0 && baseline > -0.15, "baseline {baseline}");
+        let threshold = state.policy.stop_loss_return_on_risk.unwrap();
+        assert!((threshold - (FORECAST_STOP_LOSS_RETURN_ON_RISK + baseline)).abs() < 1e-12);
+        assert_eq!(state.policy.profit_target_return_on_risk, Some(0.30));
+
+        // After grace, a mark past the old absolute -20% stop but inside the post-entry stop holds.
+        let after_grace = state.position.opened_at
+            + ChronoDuration::seconds(FORECAST_INVALIDATION_GRACE_SECONDS + 1);
+        let first = mark_entry_gate_position(&mut runtime, 1_820_000, after_grace);
+        let second = mark_entry_gate_position(
+            &mut runtime,
+            1_820_000,
+            after_grace + ChronoDuration::seconds(1),
+        );
+        for update in [&first, &second] {
+            assert!(update.decision.return_on_risk <= FORECAST_STOP_LOSS_RETURN_ON_RISK);
+            assert!(update.decision.return_on_risk > threshold);
+            assert_eq!(update.decision.action, ManagerAction::Hold);
+            // Reported P&L stays true after-cost P&L; the baseline never flatters it.
+            assert_eq!(
+                update.decision.after_cost_pnl_micros,
+                state.position.entry_cash_flow_micros + update.mark.close_cash_flow_micros
+                    - state.position.exit_fees_micros
+            );
+        }
+
+        // A genuine adverse move beyond the post-entry stop still needs two confirming marks.
+        let adverse_at = after_grace + ChronoDuration::seconds(2);
+        let first = mark_entry_gate_position(&mut runtime, 1_740_000, adverse_at);
+        assert!(first.decision.return_on_risk <= threshold);
+        assert_eq!(first.decision.action, ManagerAction::Hold);
+        let confirmed = mark_entry_gate_position(
+            &mut runtime,
+            1_740_000,
+            adverse_at + ChronoDuration::seconds(1),
+        );
+        assert_eq!(confirmed.decision.trigger, Some(ExitTrigger::StopLoss));
+        assert_eq!(confirmed.position.status, PositionStatus::Closed);
+    }
+
+    #[test]
+    fn audit_overflow_pause_auto_resumes_after_drain_but_never_overrides_operator() {
+        let mut runtime = LiveSimulationRuntime::new(SimExecutionPolicy::default()).unwrap();
+        assert!(runtime.pause_for_audit_overflow());
+        assert!(runtime.new_entries_paused && runtime.audit_overflow_pause);
+        assert!(!runtime.resume_after_audit_drain(FAST_WAVE_AUDIT_RESUME_THRESHOLD + 1));
+        assert!(runtime.new_entries_paused);
+        assert!(runtime.resume_after_audit_drain(FAST_WAVE_AUDIT_RESUME_THRESHOLD));
+        assert!(!runtime.new_entries_paused && !runtime.audit_overflow_pause);
+
+        // An operator pause is not claimed by an overflow and is never auto-cleared.
+        runtime.new_entries_paused = true;
+        assert!(!runtime.pause_for_audit_overflow());
+        assert!(!runtime.resume_after_audit_drain(0));
+        assert!(runtime.new_entries_paused);
+    }
+
+    #[test]
+    fn engine_flush_auto_resumes_audit_overflow_pause_and_operator_resume_still_works() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal_path = directory.path().join("normalized.t6j");
+        drop(JournalWriter::open(&journal_path).unwrap());
+        let arguments = Arguments {
+            normalized_journal: journal_path,
+            state_dir: directory.path().join("state"),
+            projection_root: directory.path().join("projection"),
+            projection_socket: None,
+            primary_symbol: "SPY".to_owned(),
+            mover_universe_file: None,
+            max_mover_symbols: 1,
+            active_model: ModelArgument::Momentum,
+            active_horizon_seconds: 300,
+            decision_interval_seconds: 5,
+            mover_interval_seconds: 30,
+            poll_interval_ms: 250,
+            publish_interval_ms: 1_000,
+            checkpoint_interval_seconds: 60,
+            position_pins_file: None,
+            research_pins_file: None,
+            tastycast_state_dir: None,
+            wave_state_dir: None,
+            wave_activation: None,
+            fast_wave_activation: None,
+            trade_learner_activation: None,
+            research_trade_ledger_file: None,
+            strike_model_evidence_file: None,
+            skill_matrix_file: None,
+            v4_campaign_state_file: None,
+            forecast_compatibility_activation: None,
+            operator_inbox: Some(directory.path().join("operator-inbox")),
+            duration_seconds: 0,
+            skip_gpu_probe: true,
+        };
+        let mut engine = SessionEngine::new(
+            &arguments,
+            &["SPY".to_owned()],
+            "audit-resume-test".to_owned(),
+        )
+        .unwrap();
+        assert!(engine.simulation.pause_for_audit_overflow());
+        engine.flush_fast_warm_evidence().unwrap();
+        assert!(!engine.simulation.new_entries_paused);
+        assert_eq!(engine.fast_entry.audit_auto_resumes, 1);
+        assert!(engine.fast_entry.last_audit_auto_resume_at.is_some());
+
+        let now = Utc::now();
+        let pause = OperatorCommand {
+            schema_version: 1,
+            command_id: "pause-audit".to_owned(),
+            issued_at: now,
+            run_id: engine.run_id.clone(),
+            command: "PAUSE_NEW_ENTRIES".to_owned(),
+            target_id: None,
+            reason: "operator pause during audit test".to_owned(),
+            payload: None,
+        };
+        assert!(engine.simulation.pause_for_audit_overflow());
+        engine.apply_operator_command(&pause, now).unwrap();
+        engine.flush_fast_warm_evidence().unwrap();
+        assert!(engine.simulation.new_entries_paused);
+        assert_eq!(engine.fast_entry.audit_auto_resumes, 1);
+        let resume = OperatorCommand {
+            command_id: "resume-audit".to_owned(),
+            command: "RESUME_NEW_ENTRIES".to_owned(),
+            ..pause
+        };
+        engine.apply_operator_command(&resume, now).unwrap();
+        assert!(!engine.simulation.new_entries_paused);
+        assert!(!engine.simulation.audit_overflow_pause);
+    }
+
+    #[test]
+    fn daily_caps_use_the_market_date_across_the_evening_utc_rollover() {
+        // 7pm CDT Friday 2026-09-25 is 00:00 UTC Saturday 2026-09-26.
+        let evening_ct = Utc.with_ymd_and_hms(2026, 9, 26, 0, 0, 0).unwrap();
+        assert_eq!(evening_ct.date_naive().to_string(), "2026-09-26");
+        assert_eq!(sim_market_date(evening_ct), "2026-09-25");
+        assert_eq!(
+            sim_market_date(Utc.with_ymd_and_hms(2026, 9, 25, 23, 59, 59).unwrap()),
+            "2026-09-25"
+        );
+        let trades = BTreeMap::from([
+            (
+                "a".to_owned(),
+                research_trade_for_test("a", 25, Some(-10_000_000)),
+            ),
+            (
+                "b".to_owned(),
+                research_trade_for_test("b", 25, Some(4_000_000)),
+            ),
+            (
+                "c".to_owned(),
+                research_trade_for_test("c", 24, Some(-50_000_000)),
+            ),
+            ("d".to_owned(), research_trade_for_test("d", 25, None)),
+        ]);
+        let mut runtime = LiveSimulationRuntime::new(SimExecutionPolicy::default()).unwrap();
+        seed_daily_sim_caps(&mut runtime, &trades, evening_ct);
+        assert_eq!(runtime.selected_orders, 2);
+        assert_eq!(runtime.filled_orders, 2);
+        let mut seeded = runtime.closed_pnls.clone();
+        seeded.sort_unstable();
+        assert_eq!(seeded, vec![-10_000_000, 4_000_000]);
+
+        // Past Eastern midnight (11:30pm CDT) the next market date starts clean.
+        let mut next_day = LiveSimulationRuntime::new(SimExecutionPolicy::default()).unwrap();
+        seed_daily_sim_caps(
+            &mut next_day,
+            &trades,
+            Utc.with_ymd_and_hms(2026, 9, 26, 4, 30, 0).unwrap(),
+        );
+        assert_eq!(next_day.selected_orders, 0);
+        assert!(next_day.closed_pnls.is_empty());
     }
 
     #[test]
@@ -13108,7 +13709,7 @@ mod tests {
         let closed_at = pnl_micros.map(|_| Utc.with_ymd_and_hms(2026, 9, day, 14, 42, 0).unwrap());
         ResearchTradeProjection {
             trade_id: id.to_owned(),
-            trading_date: opened_at.date_naive().to_string(),
+            trading_date: sim_market_date(opened_at),
             symbol: "AMD".to_owned(),
             structure: "BULL_CALL_DEBIT".to_owned(),
             status: if pnl_micros.is_some() {
