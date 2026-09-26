@@ -2612,6 +2612,15 @@ pub fn us_eastern_clock_minutes(timestamp: DateTime<Utc>) -> i32 {
     ((eastern_minutes % (24 * 60)) + (24 * 60)) % (24 * 60)
 }
 
+/// US equity market (`America/New_York`) calendar date for `timestamp`, DST-aware. Uses the same
+/// Eastern clock as [`us_eastern_clock_minutes`], so evening Central/UTC timestamps (for example
+/// 7pm CT, which is already the next UTC day) still belong to the current market date.
+#[must_use]
+pub fn us_eastern_market_date(timestamp: DateTime<Utc>) -> NaiveDate {
+    let offset_hours = us_eastern_offset_hours(timestamp.date_naive());
+    (timestamp + chrono::Duration::hours(i64::from(offset_hours))).date_naive()
+}
+
 #[must_use]
 pub fn is_us_equity_regular_hours(timestamp: DateTime<Utc>) -> bool {
     match timestamp.weekday() {
@@ -3054,6 +3063,34 @@ mod tests {
             &input,
             input.last().unwrap().timestamp,
         ));
+    }
+
+    #[test]
+    fn us_eastern_market_date_holds_the_trading_day_across_the_utc_midnight() {
+        let at = |value: &str| DateTime::parse_from_rfc3339(value).unwrap().to_utc();
+        let date = |value: &str| NaiveDate::parse_from_str(value, "%Y-%m-%d").unwrap();
+        // 7pm CDT on Friday 2026-09-25 is already 2026-09-26 in UTC.
+        assert_eq!(
+            us_eastern_market_date(at("2026-09-26T00:00:00Z")),
+            date("2026-09-25")
+        );
+        assert_eq!(
+            us_eastern_market_date(at("2026-09-26T03:59:59Z")),
+            date("2026-09-25")
+        );
+        assert_eq!(
+            us_eastern_market_date(at("2026-09-26T04:00:00Z")),
+            date("2026-09-26")
+        );
+        // Standard time: Eastern midnight is 05:00 UTC.
+        assert_eq!(
+            us_eastern_market_date(at("2026-01-16T04:59:59Z")),
+            date("2026-01-15")
+        );
+        assert_eq!(
+            us_eastern_market_date(at("2026-01-16T05:00:00Z")),
+            date("2026-01-16")
+        );
     }
 
     #[test]
