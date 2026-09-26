@@ -1,45 +1,70 @@
 # Tasty 6
 
-Tasty 6 is a local-first options research and simulation cockpit. It captures real market data,
-replays it deterministically, produces causal underlying forecasts, evaluates real option contracts
-and defined-risk spreads after modeled costs, and runs eligible ideas through bounded simulated
-execution and position management.
+Tasty 6 is a local-first, event-driven options research and simulation cockpit built around a
+short-duration **Wave Trader** operating model. It continuously scans real market data for abnormal
+price, volume, option-flow, IV, and liquidity changes; concentrates compute on the few symbols where
+action is developing; prebuilds trade expressions before ignition; and then evaluates whether a
+5–10 minute market wave still has enough after-cost opportunity to justify a simulated entry.
 
-The browser is an operator view over authoritative backend projections. It does not calculate
-trades, fabricate missing values, or fall back to demo fixtures. When evidence is stale or absent,
-the application shows that state explicitly.
+The browser is an operator view over authoritative backend projections. It does not calculate trades,
+invent missing values, or manufacture market state. When data, Greeks, quotes, Wave evidence, or risk
+authority are stale or absent, the application stands down and shows the exact blocker.
 
-> **Current authority:** read-only market access and SIM research. No setup is validated for live
-> deployment, automation is off, and no live order has been submitted. Forecast, research, Wave,
-> OpenAI, replay, and browser components have no broker-write authority.
+> **Current authority:** read-only market access plus bounded SIM research. The established SIM path
+> is available when its existing gates pass. **Fast Wave remains shadow-only unless a separately
+> qualified `FastWaveActivation` is present. Broker-write capability is `NONE`.** TastyCast V4,
+> Wave research, OpenAI, replay, and browser components have no broker-write authority.
 
 ## How the application works
 
 ```text
-tastytrade REST + DXLink
-          │
-          ▼
- append-only raw and normalized journals
-          │
-          ├──────────────► deterministic replay and post-session learning
-          │
-          ▼
- movers + TastyCast forecasts + optional Wave evidence
-          │
-          ▼
- warm path: shared ScenarioSet → option/spread evaluation → pre-cleared magazine
-          │                                      │
-          │                         immutable ARMED tickets (3 s TTL)
-          │                                      ▼
- market ticks → 250 ms hot features → 1 s persistence → last-look consider/risk → SIM
-                                                        │
-                                                        ▼
-                                              position manager → research ledger
-          │
-          ▼
- authoritative projections → loopback SSE server → React operator UI
-```
+                          tastytrade REST + DXLink
+                                    │
+                                    ▼
+                     append-only raw + normalized journals
+                                    │
+                 ┌──────────────────┴──────────────────┐
+                 │                                     │
+                 ▼                                     ▼
+      deterministic replay / learning        live causal market state
+                                                       │
+                                                       ▼
+                                             ACTION HUNTER
+                                      broad scan → WATCH → HOT → ATTACK
+                                                       │
+                             ┌─────────────────────────┴─────────────────────────┐
+                             │                                                   │
+                             ▼                                                   ▼
+                        WARM CLOCK                                           HOT CLOCK
+                 TastyCast / Wave context                         250 ms price + flow features
+                 option surface + OI terrain                      acceleration + persistence
+                 ScenarioSet + structures                                   │
+                 static `consider()` preclear                               ▼
+                             │                                           FIRE / HOLD
+                             ▼                                               │
+                     prebuilt magazine                                      │
+                  STAGED / ARMED tickets                                    │
+                             └──────────────────────┬────────────────────────┘
+                                                    ▼
+                                     last-look freshness + risk
+                                                    │
+                                                    ▼
+                                         authoritative `consider()`
+                                                    │
+                                                    ▼
+                                             SIM submission
+                                                    │
+                                                    ▼
+                                        Wave / risk position manager
+                                                    │
+                                                    ▼
+                                      outcomes → attribution → learning
 
+                 every lane ─────► WHY NO TRADE? decision trace
+                                                    │
+                                                    ▼
+                              authoritative projections → React cockpit
+```
 The cockpit includes an authoritative per-symbol **Why no trade?** trace. It shows the independent
 attention, warm-magazine, Wave trigger, fire, execution, and position lanes; exact gate facts and
 freshness; the primary blocker and next condition; and immutable IDs from snapshot through position.
@@ -147,16 +172,32 @@ policy, promotion, risk, execution, or broker tools.
 
 ## Current status
 
-The deterministic software path is implemented from capture through replay, forecasting, option
-evaluation, simulated execution, position management, research, qualification tooling, and guarded
-live plumbing. The V4 Forecast Center and Wave Trader are integrated as research views without
-changing the TastyCast control or broker boundary.
+The deterministic software path is implemented from capture through replay, forecasting, bounded
+focus, Wave detection, prebuilt candidate staging, fast trigger evaluation, simulated execution,
+position management, research, qualification tooling, and guarded live plumbing.
+
+The current operator stack includes:
+
+- **Wave Chart V2** as the default live visualization, with 1m/5m operating views and 15m/30m
+  context views;
+- an authoritative per-symbol **Why no trade?** trace covering source health, attention, warm
+  magazine, Wave trigger, fire, execution, and position stages;
+- bounded 20-watch / 5-hot / 3-attack focus allocation;
+- live OI terrain from DXLink Summary data;
+- a two-clock fast-entry design with prebuilt magazines and a 250 ms hot feature path;
+- fail-closed quote, Greek, POP, EV, liquidity, risk, remaining-excursion, and final `consider()`
+  gates;
+- automatic DXLink stale/protocol recovery with subscription restoration;
+- change-only durable decision-trace evidence for replay and qualification.
+
+Fast Wave software is **implemented but empirically unqualified by default**. It must pass its own
+chronological multi-session qualification before a content-bound SIM activation can be issued.
+Broker-write capability remains `NONE`.
 
 Empirical promotion remains deliberately separate from implementation. Complete regular-session
-qualification, multi-session Wave A/B evidence, forecast/strategy validation, and live setup
+evidence, multi-session Wave/Fast-Wave qualification, forecast/strategy validation, and live setup
 promotion remain open. A simulated fill or healthy service proves plumbing, not trading edge.
 Detailed acceptance history is maintained in [`docs/build-status.md`](docs/build-status.md).
-
 ## Run locally
 
 Build the Rust workspace and install the locked UI dependencies:
@@ -190,7 +231,21 @@ It requires the release executables, configured read-only credentials, and at le
 space. It does not start ARM or the live gateway and always publishes PROD/SIM with broker write
 `NONE`.
 
-Inspect the scheduled session and its two readiness levels:
+Before a scheduled session, use the consolidated morning startup/readiness gate:
+
+```bash
+# Static readiness only
+./scripts/tasty6-morning-startup.sh
+
+# Readiness + start the user-level market session
+./scripts/tasty6-morning-startup.sh --start-session
+```
+
+The morning gate verifies source/release identity, disk headroom, broker-write isolation, read-only
+projection health, V3.1 preflight, runtime source state, Fast Wave activation state, focus,
+magazine health, decision-trace audit health, and the primary symbol's exact blocker/next condition.
+
+The lower-level readiness/status tools remain available:
 
 ```bash
 ./scripts/sim-morning-readiness.sh --infrastructure-only
@@ -201,7 +256,6 @@ Inspect the scheduled session and its two readiness levels:
 The strict check intentionally fails unless the projection reports
 `ACTIVE_SIMULATION_EXECUTION`. Systemd units for the UI, projection server, scheduled market
 session, and qualified pipeline are under [`ops/systemd`](ops/systemd).
-
 ### Replay the Wave path
 
 Each JSONL input line is one chronological `WaveFrame`; output is one `WaveEvaluation` per line:
