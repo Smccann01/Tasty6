@@ -224,8 +224,12 @@ fn select_simulation_candidates(
             .iter()
             .filter(|evaluation| evaluation.candidate.kind == kind)
             .max_by(|left, right| {
-                left.probability_profit
-                    .total_cmp(&right.probability_profit)
+                (left.probability_target - left.probability_stop)
+                    .total_cmp(&(right.probability_target - right.probability_stop))
+                    .then_with(|| {
+                        left.expected_pnl_micros
+                            .total_cmp(&right.expected_pnl_micros)
+                    })
                     .then_with(|| {
                         right
                             .candidate

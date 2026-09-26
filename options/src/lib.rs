@@ -7,7 +7,6 @@
 mod compatibility;
 mod evaluator;
 mod generator;
-mod pop_calibration;
 mod ranking;
 mod repricing;
 mod strategy_projection;
@@ -18,9 +17,6 @@ mod ui_projection;
 pub use compatibility::*;
 pub use evaluator::{EvaluationError, evaluate_spread, evaluate_spreads};
 pub use generator::{GeneratorError, generate_spreads};
-pub use pop_calibration::{
-    SIM_POP_CALIBRATION_VERSION, fit_sim_pop_curve, selection_pop, shrink_raw_pop,
-};
 pub use ranking::{RankingError, rank_spreads};
 pub use repricing::{
     GreekScenario, ModelAuthority, OptionAnalyticsSnapshot, OptionModelEvidence, OptionModelPolicy,
@@ -54,7 +50,6 @@ pub fn run_candidate_lab(
         &generation.candidates,
         &input.scenario_set,
         &input.exit_policy,
-        input.calibration_curve.as_ref(),
     )?;
     let mut rankings = rank_spreads(&evaluations, &input.ranking_policy)?;
     if input.authority == CandidateInputAuthority::ResearchOnlyStale {
@@ -65,7 +60,6 @@ pub fn run_candidate_lab(
             });
         }
         rankings.pareto_frontier.clear();
-        rankings.highest_pop = None;
         rankings.highest_expected_value = None;
         rankings.best_risk_efficiency = None;
         rankings.best_downside_adjusted = None;
@@ -287,17 +281,13 @@ mod tests {
     fn spread_evaluation_measures_path_first_exits_and_distribution() {
         let candidate = candidate_fixture();
         let evaluation =
-            evaluate_spread(&candidate, &scenario_set(&candidate), &exit_policy(), None).unwrap();
+            evaluate_spread(&candidate, &scenario_set(&candidate), &exit_policy()).unwrap();
         assert_eq!(evaluation.outcomes.len(), 3);
         assert!((evaluation.probability_target - 0.6).abs() < f64::EPSILON);
         assert!((evaluation.probability_stop - 0.25).abs() < f64::EPSILON);
         assert!((evaluation.probability_time_exit - 0.15).abs() < f64::EPSILON);
-        assert!((evaluation.probability_profit - 0.75).abs() < f64::EPSILON);
-        let zone_total = evaluation.payoff_zones.max_profit
-            + evaluation.payoff_zones.profit_below_max
-            + evaluation.payoff_zones.loss_above_max_loss
-            + evaluation.payoff_zones.max_loss;
-        assert!((zone_total - 1.0).abs() < f64::EPSILON);
+        assert!(evaluation.probability_max_profit <= 1.0);
+        assert!(evaluation.probability_max_loss <= 1.0);
         assert!(evaluation.expected_pnl_micros > 0.0);
         assert!(evaluation.expected_shortfall_05_micros < 0.0);
     }
@@ -330,17 +320,17 @@ mod tests {
                 (5, 186 * MICROS_PER_DOLLAR, 2_000_000, 1_500_000),
             ],
         )];
-        let harsh = evaluate_spread(&candidate, &scenarios, &exit_policy(), None).unwrap();
+        let harsh = evaluate_spread(&candidate, &scenarios, &exit_policy()).unwrap();
         assert_eq!(harsh.outcomes[0].exit_reason, ExitReason::StopLoss);
         assert!((harsh.probability_stop - 1.0).abs() < f64::EPSILON);
 
         let mut live = exit_policy();
         live.grace_seconds = 90;
         live.stop_confirmation_steps = 2;
-        let held = evaluate_spread(&candidate, &scenarios, &live, None).unwrap();
+        let held = evaluate_spread(&candidate, &scenarios, &live).unwrap();
         assert_ne!(held.outcomes[0].exit_reason, ExitReason::StopLoss);
         assert!(held.probability_stop < 1.0);
-        assert!(held.probability_profit > harsh.probability_profit);
+        assert!(held.expected_pnl_micros > harsh.expected_pnl_micros);
     }
 
     #[test]
@@ -369,7 +359,7 @@ mod tests {
             1.0,
             &[(5, 190 * MICROS_PER_DOLLAR, 2_000_000, 0)],
         )];
-        let evaluation = evaluate_spread(&candidate, &scenarios, &exit_policy(), None).unwrap();
+        let evaluation = evaluate_spread(&candidate, &scenarios, &exit_policy()).unwrap();
         assert_eq!(evaluation.outcomes[0].exit_reason, ExitReason::ProfitTarget);
         assert!((evaluation.probability_target - 1.0).abs() < f64::EPSILON);
     }
@@ -378,14 +368,9 @@ mod tests {
     fn batch_matrix_matches_single_candidate_evaluation() {
         let candidate = candidate_fixture();
         let scenarios = scenario_set(&candidate);
-        let single = evaluate_spread(&candidate, &scenarios, &exit_policy(), None).unwrap();
-        let batch = evaluate_spreads(
-            &[candidate.clone(), candidate],
-            &scenarios,
-            &exit_policy(),
-            None,
-        )
-        .unwrap();
+        let single = evaluate_spread(&candidate, &scenarios, &exit_policy()).unwrap();
+        let batch =
+            evaluate_spreads(&[candidate.clone(), candidate], &scenarios, &exit_policy()).unwrap();
         assert_eq!(batch, vec![single.clone(), single]);
     }
 
@@ -397,36 +382,16 @@ mod tests {
             .leg_sell_fill_micros
             .insert(candidate.long_leg.symbol.clone(), -1);
         assert_eq!(
-            evaluate_spread(&candidate, &negative_fill, &exit_policy(), None),
+            evaluate_spread(&candidate, &negative_fill, &exit_policy()),
             Err(EvaluationError::InvalidScenarioSet)
         );
 
         let mut non_finite_iv = scenario_set(&candidate);
         non_finite_iv.paths[0].steps[0].iv_change = f64::NAN;
         assert_eq!(
-            evaluate_spread(&candidate, &non_finite_iv, &exit_policy(), None),
+            evaluate_spread(&candidate, &non_finite_iv, &exit_policy()),
             Err(EvaluationError::InvalidScenarioSet)
         );
-    }
-
-    #[test]
-    fn evaluation_accepts_fitted_curve_with_empty_low_pop_bins() {
-        let candidate = candidate_fixture();
-        let curve = fit_sim_pop_curve(
-            (0..20)
-                .map(|_| (0.90, false))
-                .chain(std::iter::once((0.90, true))),
-        )
-        .unwrap();
-        assert!(curve.buckets.iter().any(|bucket| bucket.sample_size == 0));
-        let evaluation = evaluate_spread(
-            &candidate,
-            &scenario_set(&candidate),
-            &exit_policy(),
-            Some(&curve),
-        )
-        .expect("empty low-POP bins must not fail spread evaluation");
-        assert!(evaluation.probability_profit.is_finite());
     }
 
     #[test]
@@ -435,7 +400,7 @@ mod tests {
         let mut scenarios = scenario_set(&candidate);
         scenarios.snapshot_id = SnapshotId::derived("wrong-snapshot");
         assert_eq!(
-            evaluate_spread(&candidate, &scenarios, &exit_policy(), None),
+            evaluate_spread(&candidate, &scenarios, &exit_policy()),
             Err(EvaluationError::LineageMismatch)
         );
     }
@@ -443,34 +408,16 @@ mod tests {
     #[test]
     fn ranking_filters_before_scoring_and_preserves_components() {
         let candidate = candidate_fixture();
-        let calibration = CalibrationCurve {
-            calibration_version: "cal-v1".to_owned(),
-            buckets: vec![CalibrationBucket {
-                predicted_lower_inclusive: 0.0,
-                predicted_upper_exclusive: 1.0,
-                observed_success: 0.70,
-                sample_size: 1_500,
-            }],
-        };
-        let evaluation = evaluate_spread(
-            &candidate,
-            &scenario_set(&candidate),
-            &exit_policy(),
-            Some(&calibration),
-        )
-        .unwrap();
+        let evaluation =
+            evaluate_spread(&candidate, &scenario_set(&candidate), &exit_policy()).unwrap();
         let policy = RankingPolicy {
-            minimum_calibrated_probability_profit: 0.60,
             minimum_expected_pnl_micros: 0.0,
             minimum_return_on_risk: 0.05,
             minimum_liquidity_score: 60.0,
             maximum_loss_micros: 500 * MICROS_PER_DOLLAR,
             maximum_fill_uncertainty_micros: 50 * MICROS_PER_DOLLAR,
-            minimum_calibration_samples: 1_000,
-            maximum_calibration_error: 0.10,
             weights: RankingWeights {
                 expected_value: 1.0,
-                probability_profit: 1.0,
                 return_on_risk: 1.0,
                 target_probability: 1.0,
                 tail_risk_penalty: 1.0,
@@ -486,7 +433,7 @@ mod tests {
         );
         assert_eq!(rankings.best_balanced, Some(candidate.candidate_id));
         assert_eq!(rankings.pareto_frontier, vec![candidate.candidate_id]);
-        assert_eq!(rankings.balanced_scores[0].weighted_contributions.len(), 7);
+        assert_eq!(rankings.balanced_scores[0].weighted_contributions.len(), 6);
 
         let output = CandidateRunOutput {
             generation: CandidateGenerationResult {
@@ -515,19 +462,16 @@ mod tests {
                 .contains(&"BEST_BALANCED".to_owned())
         );
         let json = serde_json::to_value(projection).unwrap();
-        assert!(
-            json.pointer("/spreads/0/calibratedProbabilityProfit")
-                .is_some()
-        );
-        assert!(json.pointer("/spreads/0/payoffZones/maxProfit").is_some());
+        assert!(json.pointer("/spreads/0/probabilityTarget").is_some());
+        assert!(json.pointer("/spreads/0/probabilityStop").is_some());
     }
 
     #[test]
-    fn fresh_uncalibrated_spreads_publish_without_claiming_calibration() {
+    fn fresh_scenario_spreads_publish_directional_economics() {
         let candidate = candidate_fixture();
         let evaluation =
-            evaluate_spread(&candidate, &scenario_set(&candidate), &exit_policy(), None).unwrap();
-        let projection = project_uncalibrated_spreads_for_ui(
+            evaluate_spread(&candidate, &scenario_set(&candidate), &exit_policy()).unwrap();
+        let projection = project_scenario_spreads_for_ui(
             candidate.prediction_id,
             candidate.snapshot_id,
             &[evaluation],
@@ -537,25 +481,13 @@ mod tests {
         let spread = &projection.spreads[0];
         assert_eq!(spread.forecast_acceptance_id, "forecast-acceptance-test");
         assert_eq!(spread.authority_level, "SCENARIO_EVALUATED");
-        assert_eq!(spread.calibrated_probability_profit, None);
-        assert_eq!(spread.calibration_sample_size, None);
-        assert_eq!(spread.calibration_error, None);
-        assert_eq!(spread.versions.calibration, "UNCALIBRATED");
+        assert!(spread.probability_target > spread.probability_stop);
         assert!(spread.ranking_labels.contains(&"BEST_BALANCED".to_owned()));
     }
 
     #[test]
     fn research_only_option_inputs_can_be_simulated_but_never_ranked_for_promotion() {
         let candidate = candidate_fixture();
-        let calibration = CalibrationCurve {
-            calibration_version: "cal-v1".to_owned(),
-            buckets: vec![CalibrationBucket {
-                predicted_lower_inclusive: 0.0,
-                predicted_upper_exclusive: 1.0,
-                observed_success: 0.70,
-                sample_size: 1_500,
-            }],
-        };
         let mut generation = generation_config();
         generation.enabled_kinds = vec![SpreadKind::BullCallDebit];
         let input = CandidateRunInput {
@@ -571,19 +503,14 @@ mod tests {
             generation_config: generation,
             scenario_set: scenario_set(&candidate),
             exit_policy: exit_policy(),
-            calibration_curve: Some(calibration),
             ranking_policy: RankingPolicy {
-                minimum_calibrated_probability_profit: 0.0,
                 minimum_expected_pnl_micros: f64::MIN,
                 minimum_return_on_risk: f64::MIN,
                 minimum_liquidity_score: 0.0,
                 maximum_loss_micros: i64::MAX,
                 maximum_fill_uncertainty_micros: i64::MAX,
-                minimum_calibration_samples: 0,
-                maximum_calibration_error: 1.0,
                 weights: RankingWeights {
                     expected_value: 1.0,
-                    probability_profit: 1.0,
                     return_on_risk: 1.0,
                     target_probability: 1.0,
                     tail_risk_penalty: 1.0,

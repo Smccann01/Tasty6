@@ -36,7 +36,7 @@ use tasty6_wave::{
     compile_trade_learners,
 };
 
-const LEARNING_SCHEMA_VERSION: u16 = 10;
+const LEARNING_SCHEMA_VERSION: u16 = 11;
 const MAX_FORECAST_EXAMPLES: i64 = 250_000;
 const MAX_FORECAST_EXAMPLES_PER_BUCKET: i64 = 5_000;
 const MAX_MODEL_FORECAST_EXAMPLES: i64 = 250_000;
@@ -213,8 +213,6 @@ struct AfterCostEdgeSegment {
     mean_after_cost_pnl_micros: f64,
     average_win_micros: Option<f64>,
     average_loss_micros: Option<f64>,
-    mean_modeled_probability_profit: Option<f64>,
-    mean_calibrated_probability_profit: Option<f64>,
     shrunk_after_cost_edge_micros: f64,
     conservative_edge_lower_95_micros: Option<f64>,
     status: &'static str,
@@ -229,10 +227,6 @@ struct AfterCostEdgeAccumulator {
     win_sum: f64,
     losses: u64,
     loss_sum: f64,
-    modeled_pop_sum: f64,
-    modeled_pop_count: u64,
-    calibrated_pop_sum: f64,
-    calibrated_pop_count: u64,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -607,8 +601,6 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
            barrier_distance_bucket TEXT NOT NULL DEFAULT '',
            objective TEXT NOT NULL DEFAULT '',
            lane TEXT NOT NULL DEFAULT 'COMPATIBILITY',
-           modeled_probability_profit REAL,
-           calibrated_probability_profit REAL,
            modeled_expected_pnl_micros REAL,
            stressed_expected_pnl_micros REAL,
            entry_expected_return_on_risk REAL,
@@ -881,8 +873,6 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
     if schema == "9" {
         for (column, definition) in [
             ("lane", "TEXT NOT NULL DEFAULT 'COMPATIBILITY'"),
-            ("modeled_probability_profit", "REAL"),
-            ("calibrated_probability_profit", "REAL"),
             ("modeled_expected_pnl_micros", "REAL"),
             ("stressed_expected_pnl_micros", "REAL"),
             ("entry_expected_return_on_risk", "REAL"),
@@ -903,6 +893,71 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
             [],
         )?;
         "10".clone_into(&mut schema);
+    }
+    if schema == "10" {
+        connection.execute_batch(
+            "CREATE TABLE counterfactual_trade_examples_v11 (
+               counterfactual_id TEXT PRIMARY KEY,
+               compatibility_id TEXT NOT NULL,
+               trading_date TEXT NOT NULL,
+               symbol TEXT NOT NULL,
+               structure TEXT NOT NULL,
+               prediction_id TEXT NOT NULL,
+               candidate_id TEXT NOT NULL,
+               result TEXT NOT NULL,
+               pnl_micros INTEGER NOT NULL,
+               return_on_defined_risk REAL NOT NULL,
+               exit_trigger TEXT,
+               maximum_loss_micros INTEGER NOT NULL,
+               campaign_id TEXT NOT NULL DEFAULT '',
+               eligible_rejected_count INTEGER NOT NULL DEFAULT 0,
+               eligible_stratum_count INTEGER NOT NULL DEFAULT 0,
+               sampled_count INTEGER NOT NULL DEFAULT 0,
+               inclusion_probability REAL,
+               sampling_policy_version TEXT NOT NULL DEFAULT '',
+               sampling_hash TEXT NOT NULL DEFAULT '',
+               structure_family TEXT NOT NULL DEFAULT '',
+               barrier_distance_bucket TEXT NOT NULL DEFAULT '',
+               objective TEXT NOT NULL DEFAULT '',
+               lane TEXT NOT NULL DEFAULT 'COMPATIBILITY',
+               modeled_expected_pnl_micros REAL,
+               stressed_expected_pnl_micros REAL,
+               entry_expected_return_on_risk REAL,
+               liquidity_score REAL,
+               fill_uncertainty_micros INTEGER,
+               horizon_seconds INTEGER,
+               regime TEXT NOT NULL DEFAULT '',
+               sample_rank INTEGER NOT NULL,
+               evidence_payload_zstd BLOB NOT NULL
+             );
+             INSERT INTO counterfactual_trade_examples_v11(
+               counterfactual_id,compatibility_id,trading_date,symbol,structure,
+               prediction_id,candidate_id,result,pnl_micros,return_on_defined_risk,
+               exit_trigger,maximum_loss_micros,campaign_id,eligible_rejected_count,
+               eligible_stratum_count,sampled_count,inclusion_probability,
+               sampling_policy_version,sampling_hash,structure_family,
+               barrier_distance_bucket,objective,lane,modeled_expected_pnl_micros,
+               stressed_expected_pnl_micros,entry_expected_return_on_risk,
+               liquidity_score,fill_uncertainty_micros,horizon_seconds,regime,
+               sample_rank,evidence_payload_zstd
+             )
+             SELECT counterfactual_id,compatibility_id,trading_date,symbol,structure,
+               prediction_id,candidate_id,result,pnl_micros,return_on_defined_risk,
+               exit_trigger,maximum_loss_micros,campaign_id,eligible_rejected_count,
+               eligible_stratum_count,sampled_count,inclusion_probability,
+               sampling_policy_version,sampling_hash,structure_family,
+               barrier_distance_bucket,objective,lane,modeled_expected_pnl_micros,
+               stressed_expected_pnl_micros,entry_expected_return_on_risk,
+               liquidity_score,fill_uncertainty_micros,horizon_seconds,regime,
+               sample_rank,evidence_payload_zstd
+             FROM counterfactual_trade_examples;
+             DROP TABLE counterfactual_trade_examples;
+             ALTER TABLE counterfactual_trade_examples_v11 RENAME TO counterfactual_trade_examples;
+             CREATE INDEX counterfactual_trade_compatibility_idx
+               ON counterfactual_trade_examples(compatibility_id, trading_date);
+             UPDATE metadata SET value='11' WHERE key='schema_version';",
+        )?;
+        "11".clone_into(&mut schema);
     }
     if schema != LEARNING_SCHEMA_VERSION.to_string() {
         bail!("learning database schema {schema} is unsupported")
@@ -1496,14 +1551,6 @@ fn load_trade_learning_episodes(connection: &Connection) -> Result<Vec<TradeLear
                     maximum_loss_micros,
                     return_on_defined_risk: return_on_risk,
                     duration_seconds,
-                    entry_probability_profit: payload_probability(
-                        &payload,
-                        &[&["entry_probability_profit"]],
-                    ),
-                    exit_probability_profit: payload_probability(
-                        &payload,
-                        &[&["exit_probability_profit"]],
-                    ),
                     exit_trigger: payload_string(
                         &payload,
                         &[&["exit_trigger"], &["decision", "trigger"]],
@@ -1641,8 +1688,6 @@ fn load_gate_learning_episodes(connection: &Connection) -> Result<Vec<TradeLearn
                     maximum_loss_micros: Some(maximum_loss_micros),
                     return_on_defined_risk: Some(return_on_risk),
                     duration_seconds: Some((closed_at - opened_at).num_seconds().max(0)),
-                    entry_probability_profit: None,
-                    exit_probability_profit: None,
                     exit_trigger,
                     fees_micros: None,
                     wave_id: None,
@@ -1725,15 +1770,6 @@ fn payload_f64(payload: &Value, paths: &[&[&str]]) -> Option<f64> {
     payload_value(payload, paths)
         .and_then(Value::as_f64)
         .filter(|value| value.is_finite())
-}
-
-fn payload_probability(payload: &Value, paths: &[&[&str]]) -> Option<f64> {
-    let value = payload_f64(payload, paths)?;
-    if (-1.0e-9..=1.0 + 1.0e-9).contains(&value) {
-        Some(value.clamp(0.0, 1.0))
-    } else {
-        Some(value)
-    }
 }
 
 fn payload_bool(payload: &Value, paths: &[&[&str]]) -> Option<bool> {
@@ -2039,12 +2075,11 @@ fn import_counterfactual_journals(connection: &Connection, session_root: &Path) 
                    exit_trigger,maximum_loss_micros,campaign_id,eligible_rejected_count,
                    eligible_stratum_count,sampled_count,inclusion_probability,
                    sampling_policy_version,sampling_hash,structure_family,
-                   barrier_distance_bucket,objective,lane,modeled_probability_profit,
-                   calibrated_probability_profit,modeled_expected_pnl_micros,
+                   barrier_distance_bucket,objective,lane,modeled_expected_pnl_micros,
                    stressed_expected_pnl_micros,entry_expected_return_on_risk,
                    liquidity_score,fill_uncertainty_micros,horizon_seconds,regime,
                    sample_rank,evidence_payload_zstd
-                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                  ON CONFLICT(counterfactual_id) DO UPDATE SET
                    result=excluded.result,pnl_micros=excluded.pnl_micros,
                    return_on_defined_risk=excluded.return_on_defined_risk,
@@ -2060,8 +2095,6 @@ fn import_counterfactual_journals(connection: &Connection, session_root: &Path) 
                    barrier_distance_bucket=excluded.barrier_distance_bucket,
                    objective=excluded.objective,
                    lane=excluded.lane,
-                   modeled_probability_profit=excluded.modeled_probability_profit,
-                   calibrated_probability_profit=excluded.calibrated_probability_profit,
                    modeled_expected_pnl_micros=excluded.modeled_expected_pnl_micros,
                    stressed_expected_pnl_micros=excluded.stressed_expected_pnl_micros,
                    entry_expected_return_on_risk=excluded.entry_expected_return_on_risk,
@@ -2130,12 +2163,6 @@ fn import_counterfactual_journals(connection: &Connection, session_root: &Path) 
                         .and_then(Value::as_str)
                         .unwrap_or("COMPATIBILITY"),
                     entry
-                        .get("modeledProbabilityProfit")
-                        .and_then(Value::as_f64),
-                    entry
-                        .get("calibratedProbabilityProfit")
-                        .and_then(Value::as_f64),
-                    entry
                         .get("modeledExpectedPnlMicros")
                         .and_then(Value::as_f64),
                     entry
@@ -2160,13 +2187,7 @@ fn import_counterfactual_journals(connection: &Connection, session_root: &Path) 
 }
 
 impl AfterCostEdgeAccumulator {
-    fn observe(
-        &mut self,
-        trading_date: &str,
-        pnl_micros: f64,
-        modeled_pop: Option<f64>,
-        calibrated_pop: Option<f64>,
-    ) {
+    fn observe(&mut self, trading_date: &str, pnl_micros: f64) {
         self.days.insert(trading_date.to_owned());
         self.pnls.push(pnl_micros);
         if pnl_micros > 0.0 {
@@ -2175,14 +2196,6 @@ impl AfterCostEdgeAccumulator {
         } else if pnl_micros < 0.0 {
             self.losses = self.losses.saturating_add(1);
             self.loss_sum += pnl_micros;
-        }
-        if let Some(value) = modeled_pop.filter(|value| value.is_finite()) {
-            self.modeled_pop_sum += value;
-            self.modeled_pop_count = self.modeled_pop_count.saturating_add(1);
-        }
-        if let Some(value) = calibrated_pop.filter(|value| value.is_finite()) {
-            self.calibrated_pop_sum += value;
-            self.calibrated_pop_count = self.calibrated_pop_count.saturating_add(1);
         }
     }
 }
@@ -2203,7 +2216,7 @@ fn sample_variance(values: &[f64], mean: f64) -> f64 {
 fn publish_after_cost_edge_artifact(connection: &Connection, learning_root: &Path) -> Result<()> {
     let mut statement = connection.prepare(
         "SELECT trading_date,structure,COALESCE(horizon_seconds,0),COALESCE(regime,''),
-                pnl_micros,modeled_probability_profit,calibrated_probability_profit
+                pnl_micros
          FROM counterfactual_trade_examples
          WHERE lane='ADMISSION_EXPLORATION' AND result!='CENSORED'
          ORDER BY trading_date,counterfactual_id",
@@ -2216,13 +2229,11 @@ fn publish_after_cost_edge_artifact(connection: &Connection, learning_root: &Pat
                 row.get::<_, i64>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, i64>(4)?,
-                row.get::<_, Option<f64>>(5)?,
-                row.get::<_, Option<f64>>(6)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut accumulators = BTreeMap::<String, AfterCostEdgeAccumulator>::new();
-    for (date, structure, horizon, regime, pnl, modeled_pop, calibrated_pop) in rows {
+    for (date, structure, horizon, regime, pnl) in rows {
         let keys = [
             ("GLOBAL".to_owned(), "GLOBAL"),
             (format!("STRUCTURE/{structure}"), "STRUCTURE"),
@@ -2238,7 +2249,7 @@ fn publish_after_cost_edge_artifact(connection: &Connection, learning_root: &Pat
         for (key, hierarchy) in keys {
             let accumulator = accumulators.entry(key).or_default();
             hierarchy.clone_into(&mut accumulator.hierarchy);
-            accumulator.observe(&date, pnl as f64, modeled_pop, calibrated_pop);
+            accumulator.observe(&date, pnl as f64);
         }
     }
     let (global_mean, global_variance) = accumulators.get("GLOBAL").map_or((0.0, 0.0), |row| {
@@ -2284,10 +2295,6 @@ fn publish_after_cost_edge_artifact(connection: &Connection, learning_root: &Pat
                 mean_after_cost_pnl_micros: mean,
                 average_win_micros: (row.wins > 0).then(|| row.win_sum / row.wins as f64),
                 average_loss_micros: (row.losses > 0).then(|| row.loss_sum / row.losses as f64),
-                mean_modeled_probability_profit: (row.modeled_pop_count > 0)
-                    .then(|| row.modeled_pop_sum / row.modeled_pop_count as f64),
-                mean_calibrated_probability_profit: (row.calibrated_pop_count > 0)
-                    .then(|| row.calibrated_pop_sum / row.calibrated_pop_count as f64),
                 shrunk_after_cost_edge_micros: shrunk,
                 conservative_edge_lower_95_micros: conservative,
                 status,
@@ -4817,14 +4824,6 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn trade_episode_probability_ingestion_clamps_binary_boundaries_only() {
-        let payload = json!({"high": 1.000_000_000_000_000_2, "low": -0.0, "invalid": 55.0});
-        assert_eq!(payload_probability(&payload, &[&["high"]]), Some(1.0));
-        assert_eq!(payload_probability(&payload, &[&["low"]]), Some(0.0));
-        assert_eq!(payload_probability(&payload, &[&["invalid"]]), Some(55.0));
-    }
-
-    #[test]
     fn legacy_and_current_structure_labels_share_one_taxonomy() {
         assert_eq!(
             normalize_structure_label("BULLCALLDEBIT"),
@@ -4858,8 +4857,6 @@ mod tests {
             maximum_loss_micros: Some(1),
             return_on_defined_risk: Some(1.0),
             duration_seconds: Some(0),
-            entry_probability_profit: None,
-            exit_probability_profit: None,
             exit_trigger: None,
             fees_micros: None,
             wave_id: None,
@@ -5206,8 +5203,6 @@ mod tests {
                 "maximumLossMicros":100_000_000,
                 "lane":"ADMISSION_EXPLORATION",
                 "entryEvidence": {
-                    "modeledProbabilityProfit":0.62,
-                    "calibratedProbabilityProfit":0.16,
                     "modeledExpectedPnlMicros":8_000_000.0,
                     "stressedExpectedPnlMicros":3_000_000.0,
                     "expectedReturnOnRisk":0.08,
@@ -5247,30 +5242,18 @@ mod tests {
             count_rows(&connection, "counterfactual_trade_examples").unwrap(),
             1
         );
-        let imported: (String, i64, f64, String, f64, f64) = connection
+        let imported: (String, i64, f64, String) = connection
             .query_row(
-                "SELECT campaign_id,eligible_rejected_count,inclusion_probability,lane,
-                        modeled_probability_profit,calibrated_probability_profit
+                "SELECT campaign_id,eligible_rejected_count,inclusion_probability,lane
                  FROM counterfactual_trade_examples",
                 [],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                    ))
-                },
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .unwrap();
         assert_eq!(imported.0, "TASTYCAST_V3_1_CAMPAIGN_001");
         assert_eq!(imported.1, 42);
         assert!((imported.2 - 1.0 / 21.0).abs() < f64::EPSILON);
         assert_eq!(imported.3, "ADMISSION_EXPLORATION");
-        assert!((imported.4 - 0.62).abs() < f64::EPSILON);
-        assert!((imported.5 - 0.16).abs() < f64::EPSILON);
 
         publish_after_cost_edge_artifact(&connection, directory.path()).unwrap();
         let artifact: Value = serde_json::from_slice(

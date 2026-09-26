@@ -31,9 +31,6 @@ pub struct ContractUiView {
     pub bid: f64,
     pub ask: f64,
     pub breakeven: f64,
-    pub p_profit_at_horizon_after_cost: f64,
-    /// Absent unless the configured forecast horizon is the actual expiration horizon.
-    pub p_profit_at_expiration_after_cost: Option<f64>,
     pub p_target_before_stop_after_cost: Option<f64>,
     pub expected_pnl: f64,
     pub expected_return: f64,
@@ -206,11 +203,6 @@ fn project_contract(
         .iter()
         .map(|(pnl, probability)| *pnl as f64 * probability)
         .sum::<f64>();
-    let probability_profit = final_outcomes
-        .iter()
-        .filter(|(pnl, _)| *pnl > 0)
-        .map(|(_, probability)| probability)
-        .sum::<f64>();
     let target_probability = target_before_stop_probability(input, quote, total_fees, debit)?;
     let expected_return = expected_pnl_micros / debit as f64;
     let candidate_id = CandidateId::derived(&format!(
@@ -233,8 +225,6 @@ fn project_contract(
             OptionRight::Call => micros_i64(quote.strike_micros) + premium,
             OptionRight::Put => micros_i64(quote.strike_micros) - premium,
         },
-        p_profit_at_horizon_after_cost: probability_profit,
-        p_profit_at_expiration_after_cost: None,
         p_target_before_stop_after_cost: target_probability,
         expected_pnl: micros(expected_pnl_micros),
         expected_return,
@@ -403,10 +393,6 @@ pub struct SpreadUiView {
     pub max_profit: f64,
     pub long_leg: SpreadLegUiView,
     pub short_leg: SpreadLegUiView,
-    pub raw_probability_profit: f64,
-    pub calibrated_probability_profit: Option<f64>,
-    pub calibration_sample_size: Option<u64>,
-    pub calibration_error: Option<f64>,
     pub probability_target: f64,
     pub probability_stop: f64,
     pub probability_invalidation: f64,
@@ -416,7 +402,6 @@ pub struct SpreadUiView {
     pub pnl_quantiles: PnlQuantilesUiView,
     pub expected_shortfall05: f64,
     pub expected_return_on_risk: f64,
-    pub payoff_zones: PayoffZonesUiView,
     pub liquidity_score: f64,
     pub fill_uncertainty: f64,
     pub balanced_score: Option<f64>,
@@ -445,30 +430,19 @@ pub struct PnlQuantilesUiView {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PayoffZonesUiView {
-    pub max_profit: f64,
-    pub profit_below_max: f64,
-    pub loss_above_max_loss: f64,
-    pub max_loss: f64,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct SpreadVersionsUiView {
     pub generator: String,
     pub cost_policy: String,
     pub scenario_set: String,
     pub exit_policy: String,
-    pub calibration: String,
     pub ranking_policy: String,
 }
 
-/// Produces the strict UI fragment from eligible, calibrated spread evidence.
+/// Produces the strict UI fragment from eligible scenario-evaluated spread evidence.
 ///
 /// # Errors
 ///
 /// Returns an error if a ranking references missing evaluation evidence or an eligible evaluation
-/// lacks calibration evidence.
 pub fn project_spreads_for_ui(
     prediction_id: PredictionId,
     snapshot_id: SnapshotId,
@@ -519,13 +493,9 @@ pub fn project_spreads_for_ui(
     })
 }
 
-/// Projects fresh scenario-evaluated spread distributions before empirical calibration exists.
-///
-/// These rows are suitable for SIM observation and selection only. They retain the raw modeled
-/// probability and deliberately serialize all calibration fields as `null` so the browser cannot
-/// mistake model output for historically calibrated evidence.
+/// Projects fresh scenario-evaluated spread distributions for SIM observation and selection.
 #[must_use]
-pub fn project_uncalibrated_spreads_for_ui(
+pub fn project_scenario_spreads_for_ui(
     prediction_id: PredictionId,
     snapshot_id: SnapshotId,
     evaluations: &[SpreadEvaluation],
@@ -533,8 +503,8 @@ pub fn project_uncalibrated_spreads_for_ui(
 ) -> SpreadUiProjection {
     let mut labels = BTreeMap::<CandidateId, BTreeSet<String>>::new();
     if let Some(evaluation) = evaluations.iter().max_by(|left, right| {
-        left.probability_profit
-            .total_cmp(&right.probability_profit)
+        (left.probability_target - left.probability_stop)
+            .total_cmp(&(right.probability_target - right.probability_stop))
             .then_with(|| {
                 right
                     .candidate
@@ -545,7 +515,7 @@ pub fn project_uncalibrated_spreads_for_ui(
         labels
             .entry(evaluation.candidate.candidate_id)
             .or_default()
-            .insert("HIGHEST_POP".to_owned());
+            .insert("BEST_DIRECTIONAL_EDGE".to_owned());
     }
     if let Some(evaluation) = evaluations.iter().max_by(|left, right| {
         left.expected_pnl_micros
@@ -579,9 +549,7 @@ pub fn project_uncalibrated_spreads_for_ui(
     }
 
     let score = |evaluation: &SpreadEvaluation| {
-        evaluation.probability_profit
-            + evaluation.expected_return_on_risk.clamp(-1.0, 1.0)
-            + evaluation.probability_target
+        evaluation.expected_return_on_risk.clamp(-1.0, 1.0) + evaluation.probability_target
             - evaluation.probability_stop
             + evaluation.candidate.liquidity_score / 100.0
             - (evaluation.candidate.fill_uncertainty_micros as f64
@@ -608,7 +576,7 @@ pub fn project_uncalibrated_spreads_for_ui(
                 evaluation,
                 Some(score(evaluation)),
                 labels.get(&evaluation.candidate.candidate_id),
-                "uncalibrated_sim_observation_v1",
+                "directional_scenario_sim_v1",
                 forecast_acceptance_id,
             )
         })
@@ -635,18 +603,12 @@ fn project_evaluation(
     forecast_acceptance_id: &str,
 ) -> SpreadUiView {
     let candidate = &evaluation.candidate;
-    let calibration = evaluation.calibration.as_ref();
-    let authority_level = if evaluation.calibration.is_some() {
-        "CALIBRATED"
-    } else {
-        "SCENARIO_EVALUATED"
-    };
     SpreadUiView {
         evaluation_id: evaluation.evaluation_id.to_string(),
         candidate_id: candidate.candidate_id,
         forecast_acceptance_id: forecast_acceptance_id.to_owned(),
         scenario_set_id: evaluation.scenario_set_id.to_string(),
-        authority_level,
+        authority_level: "SCENARIO_EVALUATED",
         kind: kind(candidate.kind),
         expiration: candidate.expiration.clone(),
         price_effect: price_effect(candidate.price_effect),
@@ -657,12 +619,6 @@ fn project_evaluation(
         max_profit: dollars_i64(candidate.max_profit_micros),
         long_leg: leg(&candidate.long_leg, "BUY"),
         short_leg: leg(&candidate.short_leg, "SELL"),
-        raw_probability_profit: calibration.map_or(evaluation.probability_profit, |value| {
-            value.raw_probability_profit
-        }),
-        calibrated_probability_profit: calibration.map(|value| value.calibrated_probability_profit),
-        calibration_sample_size: calibration.map(|value| value.historical_sample_size),
-        calibration_error: calibration.map(|value| value.absolute_calibration_error),
         probability_target: evaluation.probability_target,
         probability_stop: evaluation.probability_stop,
         probability_invalidation: evaluation.probability_invalidation,
@@ -678,12 +634,6 @@ fn project_evaluation(
         },
         expected_shortfall05: dollars_f64(evaluation.expected_shortfall_05_micros),
         expected_return_on_risk: evaluation.expected_return_on_risk,
-        payoff_zones: PayoffZonesUiView {
-            max_profit: evaluation.payoff_zones.max_profit,
-            profit_below_max: evaluation.payoff_zones.profit_below_max,
-            loss_above_max_loss: evaluation.payoff_zones.loss_above_max_loss,
-            max_loss: evaluation.payoff_zones.max_loss,
-        },
         liquidity_score: candidate.liquidity_score,
         fill_uncertainty: dollars_i64(candidate.fill_uncertainty_micros),
         balanced_score,
@@ -693,10 +643,6 @@ fn project_evaluation(
             cost_policy: candidate.cost_policy_version.clone(),
             scenario_set: evaluation.scenario_set_version.clone(),
             exit_policy: evaluation.exit_policy_version.clone(),
-            calibration: calibration.map_or_else(
-                || "UNCALIBRATED".to_owned(),
-                |value| value.calibration_version.clone(),
-            ),
             ranking_policy: ranking_policy_version.to_owned(),
         },
     }
@@ -711,7 +657,6 @@ fn ranking_labels(output: &CandidateRunOutput) -> BTreeMap<CandidateId, BTreeSet
             .insert("PARETO_FRONTIER".to_owned());
     }
     for (candidate_id, label) in [
-        (output.rankings.highest_pop, "HIGHEST_POP"),
         (
             output.rankings.highest_expected_value,
             "HIGHEST_EXPECTED_VALUE",
@@ -901,7 +846,7 @@ mod contract_tests {
     }
 
     #[test]
-    fn contract_projection_is_paired_after_cost_and_does_not_invent_expiration_pop() {
+    fn contract_projection_is_paired_after_cost_and_keeps_path_events() {
         let (quotes, snapshots, scenario_set, exit_policy, authority) =
             projection_input(CandidateInputAuthority::Fresh);
         let result = project_contracts_for_ui(&ContractProjectionInput {
@@ -925,7 +870,7 @@ mod contract_tests {
             result
                 .contracts
                 .iter()
-                .all(|contract| contract.p_profit_at_expiration_after_cost.is_none())
+                .all(|contract| contract.p_target_before_stop_after_cost.is_some())
         );
         assert_eq!(result.contracts[0].quote_age_seconds, 2);
         assert!(result.contracts[0].pnl_forecast[0].p50.abs() < f64::EPSILON);

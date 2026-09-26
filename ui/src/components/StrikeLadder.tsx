@@ -62,7 +62,7 @@ export function StrikeLadder({
           </div>
         )}
         {pairs.length > 0 && <table>
-          <thead><tr><th>Pair</th><th>Call</th><th>Call P(profit)</th><th>Call EV</th><th>Put</th><th>Put P(profit)</th><th>Put EV</th><th>Best score</th></tr></thead>
+          <thead><tr><th>Pair</th><th>Call</th><th>Call target first</th><th>Call EV</th><th>Put</th><th>Put target first</th><th>Put EV</th><th>Best score</th></tr></thead>
           <tbody>
             {pairs.map((pair, index) => (
               <tr
@@ -79,10 +79,10 @@ export function StrikeLadder({
                   >{index === 0 ? 'NEAREST' : `PAIR ${index + 1}`}</button>
                 </td>
                 <td className="call-value">{pair.call.strike.toFixed(1)} C</td>
-                <td>{(pair.call.pProfitAtHorizonAfterCost * 100).toFixed(1)}%</td>
+                <td>{pair.call.pTargetBeforeStopAfterCost === null ? '—' : `${(pair.call.pTargetBeforeStopAfterCost * 100).toFixed(1)}%`}</td>
                 <td className={pair.call.expectedPnl >= 0 ? 'positive' : 'negative'}>{money(pair.call.expectedPnl)}</td>
                 <td className="put-value">{pair.put.strike.toFixed(1)} P</td>
-                <td>{(pair.put.pProfitAtHorizonAfterCost * 100).toFixed(1)}%</td>
+                <td>{pair.put.pTargetBeforeStopAfterCost === null ? '—' : `${(pair.put.pTargetBeforeStopAfterCost * 100).toFixed(1)}%`}</td>
                 <td className={pair.put.expectedPnl >= 0 ? 'positive' : 'negative'}>{money(pair.put.expectedPnl)}</td>
                 <td><span className="score-pill">{Math.max(pair.call.candidateScore, pair.put.candidateScore)}</span></td>
               </tr>

@@ -173,8 +173,6 @@ pub struct TradeLearningEpisode {
     pub maximum_loss_micros: Option<i64>,
     pub return_on_defined_risk: Option<f64>,
     pub duration_seconds: Option<i64>,
-    pub entry_probability_profit: Option<f64>,
-    pub exit_probability_profit: Option<f64>,
     pub exit_trigger: Option<String>,
     pub fees_micros: Option<i64>,
     pub wave_id: Option<String>,
@@ -356,8 +354,6 @@ fn validate_episode(
     }
     let finite_values = [
         episode.return_on_defined_risk,
-        episode.entry_probability_profit,
-        episode.exit_probability_profit,
         episode.trigger_score,
         episode.remaining_move_bps,
         episode.expected_pnl_micros,
@@ -391,16 +387,10 @@ fn validate_episode(
         ));
     }
     if episode
-        .entry_probability_profit
-        .is_some_and(|value| !(0.0..=1.0).contains(&value))
-        || episode
-            .exit_probability_profit
-            .is_some_and(|value| !(0.0..=1.0).contains(&value))
-        || episode
-            .liquidity_score
-            .is_some_and(|value| !(0.0..=100.0).contains(&value))
+        .liquidity_score
+        .is_some_and(|value| !(0.0..=100.0).contains(&value))
     {
-        return Err(invalid("probability or liquidity evidence is out of range"));
+        return Err(invalid("liquidity evidence is out of range"));
     }
     Ok(())
 }
@@ -1018,8 +1008,6 @@ mod tests {
             maximum_loss_micros: Some(100_000_000),
             return_on_defined_risk: Some(0.2),
             duration_seconds: Some(90),
-            entry_probability_profit: Some(0.6),
-            exit_probability_profit: Some(0.7),
             exit_trigger: Some("TARGET_PROFIT".to_owned()),
             fees_micros: Some(2_000_000),
             wave_id: Some("wave-1".to_owned()),

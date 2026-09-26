@@ -196,7 +196,6 @@ export function ForecastProposalDialog({
 }
 
 function SuggestionCard({ opportunity, advised }: { opportunity: StrategyOpportunityView; advised?: string }) {
-  const pop = opportunity.calibratedProbabilityProfit ?? opportunity.modeledProbabilityProfit
   return (
     <div>
       <strong>{opportunity.kind.replaceAll('_', ' ')}</strong>
@@ -207,7 +206,6 @@ function SuggestionCard({ opportunity, advised }: { opportunity: StrategyOpportu
         {advised && opportunity.kind === advised ? ' · ADVISED' : opportunity.forecastFit ? ` · ${opportunity.forecastFit}` : ''}
       </small>
       <dl>
-        <ProposalRow label="POP" value={percent(pop)} />
         <ProposalRow label="P(target)" value={percent(opportunity.probabilityTarget)} />
         <ProposalRow label="P(stop)" value={percent(opportunity.probabilityStop)} />
         <ProposalRow label="EV / risk" value={percent(opportunity.expectedReturnOnRisk)} />

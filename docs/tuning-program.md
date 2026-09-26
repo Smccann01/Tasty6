@@ -13,7 +13,7 @@ fit or UI appearance.
 | T1 — Bounded runtime | Implemented first reduction; soak pending | Source age p95 <500 ms, projection p95 <50 ms, source-to-UI p95 <1 s, flat RSS. |
 | T2 — Bounded storage | Implemented; first close proof pending | Verified learning precedes compaction; ordinary completed session compact; root ≤12 GiB. |
 | T3 — Forecast skill | Evidence accumulation | Direction Brier skill >5% over baseline, ECE <3%, 80% coverage 77–83%, 50% coverage 47–53%, ≥20 sessions. |
-| T4 — Option distributions | Not promoted | Qualified joint price/IV paths, non-quantized POP, calibrated path events, p95 <50 ms/symbol. |
+| T4 — Option distributions | Not promoted | Qualified joint price/IV paths, calibrated path events, p95 <50 ms/symbol. |
 | T5 — Strategy selection | Shadow qualifier implemented; not promoted | ≥500 completed trades, positive 95% expectancy lower bound, PF >1.15, positive at 1.5× costs, and shadow qualification improves admitted expectancy/tail loss on chronological holdout. |
 | T6 — Operator qualification | Partial UI implemented | Health/tuning evidence visible, responsive UI, complete-session and recovery acceptance. |
 
@@ -21,7 +21,7 @@ fit or UI appearance.
 
 - Conformal interval evidence cannot produce calibrated direction authority.
 - New SIM entries must pass forecast acceptance and forecast-compatible strategy eligibility.
-- Candidate modeled EV, POP, return/risk, liquidity, fill uncertainty, defined risk, portfolio risk,
+- Candidate modeled EV, target/stop directional edge, return/risk, liquidity, fill uncertainty, defined risk, portfolio risk,
   quote freshness, and immediate conservative liquidation are checked before submission.
 - Per-symbol cooldown, no same-symbol overlap, maximum five open positions, twelve orders per
   session, $2,000 aggregate defined risk, and $500 realized-loss cutoff are enforced.

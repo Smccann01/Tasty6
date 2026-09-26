@@ -65,8 +65,7 @@ engine. Single calls and puts remain research expressions until they have a firs
 contract. Both directional shelves are built continuously. An ordinary cached TastyCast `ABSTAIN`
 does not close them; a recent forecast is a veto only when it strongly opposes the breakout
 direction. Each warm preclear runs `consider()` against a cloned current SIM state with
-direction-local evidence. Modeled POP is retained as research evidence but has no admission or
-ranking authority. The fire tick runs a small dynamic risk check, then the real state binds the
+direction-local evidence. The fire tick runs a small dynamic risk check, then the real state binds the
 breakout-selected family through `consider()`. This preserves pause, overlap, slot, loss,
 defined-risk, cooldown, teacher, liquidity, fill-uncertainty, positive after-cost economics, and
 liquidation-buffer gates without cloning the runtime on the hot path.

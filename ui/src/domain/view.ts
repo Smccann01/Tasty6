@@ -275,8 +275,6 @@ export interface ContractView {
   bid: number
   ask: number
   breakeven: number
-  pProfitAtHorizonAfterCost: number
-  pProfitAtExpirationAfterCost: number | null
   pTargetBeforeStopAfterCost: number | null
   expectedPnl: number
   expectedReturn: number
@@ -314,7 +312,7 @@ export interface ContractPairView {
  * A display-only pair built from a captured chain. It proves that both contract
  * identifiers existed at the point-in-time snapshot, but carries no pricing or
  * profitability authority. The UI may draw these strike levels; it must not
- * derive premiums, breakevens, POP, EV, or P&L fans from them.
+ * derive premiums, breakevens, EV, or P&L fans from them.
  */
 export interface OptionReferencePairView {
   pairId: string
@@ -347,10 +345,6 @@ export interface SpreadView {
   maxProfit: number
   longLeg: SpreadLegView
   shortLeg: SpreadLegView
-  rawProbabilityProfit: number
-  calibratedProbabilityProfit: number | null
-  calibrationSampleSize: number | null
-  calibrationError: number | null
   probabilityTarget: number
   probabilityStop: number
   probabilityInvalidation: number
@@ -366,12 +360,6 @@ export interface SpreadView {
   }
   expectedShortfall05: number
   expectedReturnOnRisk: number
-  payoffZones: {
-    maxProfit: number
-    profitBelowMax: number
-    lossAboveMaxLoss: number
-    maxLoss: number
-  }
   liquidityScore: number
   fillUncertainty: number
   balancedScore: number | null
@@ -381,7 +369,6 @@ export interface SpreadView {
     costPolicy: string
     scenarioSet: string
     exitPolicy: string
-    calibration: string
     rankingPolicy: string
   }
 }
@@ -398,8 +385,6 @@ export interface StrategyOpportunityView {
   kind: StrategyKind
   expiration: string
   legs: SpreadLegView[]
-  modeledProbabilityProfit: number
-  calibratedProbabilityProfit: number | null
   probabilityTarget: number | null
   probabilityStop: number | null
   expectedPnl: number
@@ -409,7 +394,7 @@ export interface StrategyOpportunityView {
   maxProfit: number | null
   liquidityScore: number
   fillUncertainty: number
-  rankingLabels: Array<'HIGHEST_POP' | 'HIGHEST_EXPECTED_VALUE' | 'BEST_RISK_EFFICIENCY' | 'BEST_BALANCED'>
+  rankingLabels: Array<'BEST_DIRECTIONAL_EDGE' | 'HIGHEST_EXPECTED_VALUE' | 'BEST_RISK_EFFICIENCY' | 'BEST_BALANCED'>
   rankingScore: number
   rankingPolicyVersion: string
   forecastFit?: 'MATCH' | 'ALTERNATE' | 'MISMATCH'
@@ -494,9 +479,6 @@ export interface PositionView {
   legs?: SpreadLegView[]
   /** Bounded, causal management marks used to visualize how the trade has matured. */
   markHistory?: PositionMarkView[]
-  /** Modeled probabilities are optional and must never be inferred by the browser. */
-  entryProbabilityProfit?: number | null
-  currentProbabilityProfit?: number | null
   probabilityTargetBeforeStop?: number | null
   probabilityStopBeforeTarget?: number | null
   probabilityAuthorityLevel?: EvidenceAuthorityLevel | null
@@ -509,7 +491,6 @@ export interface PositionMarkView {
   unrealizedPnl: number | null
   returnOnRisk: number | null
   underlyingPrice: number | null
-  probabilityProfit: number | null
 }
 
 export interface ResearchMetricView {
@@ -563,8 +544,6 @@ export interface ResearchTradeView {
   pnl_micros: number | null
   maximum_loss_micros: number
   return_on_defined_risk: number | null
-  entry_probability_profit: number
-  exit_probability_profit: number | null
   exit_trigger: string | null
   fees_micros: number | null
   prediction_id: string
@@ -686,7 +665,6 @@ export interface ResearchReportView {
 }
 
 export interface ControlPlaneSimExecutionView {
-  probabilityProfitAuthority: 'RESEARCH_ONLY_NO_EXECUTION_GATE'
   minimumReturnOnRisk: number
   minimumExpectedPnl?: number
   minimumLiquidityScore: number
@@ -725,8 +703,6 @@ export interface ControlPlaneTeacherLessonView {
   symbol?: string | null
   structure?: string | null
   preferCredit?: boolean | null
-  maxTrustedRawPop?: number | null
-  minSelectionPop?: number | null
   minTargetEdge?: number | null
   seekWeight?: number | null
   note?: string | null
@@ -738,12 +714,6 @@ export interface ControlPlaneTeacherView {
   activeLessons: ControlPlaneTeacherLessonView[]
   lastLessonAt?: string | null
   lastIssuer?: string | null
-}
-
-export interface ControlPlanePopCalibrationView {
-  version: string
-  status: string
-  sampleSize: number
 }
 
 export interface ControlPlaneOverlayView {
@@ -768,7 +738,7 @@ export interface CompatibilityCounterfactualPopulationView {
 
 export interface AdmissionExplorationPopulationView extends CompatibilityCounterfactualPopulationView {
   censored: number
-  promotionState: 'SHADOW_ONLY_COLLECTING_EVIDENCE' | 'REVIEW_ELIGIBLE' | 'RETIRED_POP_FLOOR_RESEARCH_ONLY'
+  promotionState: 'SHADOW_ONLY_COLLECTING_EVIDENCE' | 'REVIEW_ELIGIBLE' | 'RETIRED_LEGACY_ADMISSION_RESEARCH_ONLY'
 }
 
 export interface ControlPlanePolicyView {
@@ -787,7 +757,6 @@ export interface ControlPlanePolicyView {
   forecastTrade?: ControlPlaneForecastTradeView
   compiledForecastTrade?: ControlPlaneForecastTradeView
   overlay?: ControlPlaneOverlayView
-  popCalibration?: ControlPlanePopCalibrationView
 }
 
 export interface DecisionFunnelView {
@@ -938,9 +907,9 @@ export interface ControlPlaneView {
   managementShadow: Array<{
     positionId: string
     disposition: 'HOLD' | 'FORECAST_DECAY' | 'FORECAST_INVALIDATED' | 'INSUFFICIENT_EVIDENCE'
-    entryProbabilityProfit: number | null
-    currentProbabilityProfit: number | null
-    probabilityChange: number | null
+    probabilityTargetBeforeStop: number | null
+    probabilityStopBeforeTarget: number | null
+    directionalEdge: number | null
   }>
   pendingOrders: Array<{
     orderId: string

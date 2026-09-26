@@ -106,7 +106,7 @@ Define a TypeScript `PredictiveTradeView` preview contract matching the planned 
 - health, freshness, and calibration metadata;
 - nullable/unavailable fields rather than invented defaults.
 
-The browser renders this contract. It does not calculate authoritative POP, EV, fills, or eligibility.
+The browser renders this contract. It does not calculate authoritative path events, EV, fills, or eligibility.
 
 ### A3 — Static operating shell
 

@@ -56,7 +56,6 @@ pub struct TradeQualificationInput {
     pub direction: TradeDirection,
     pub probability_up: f64,
     pub expected_underlying_move: f64,
-    pub modeled_probability_profit: f64,
     pub probability_target: Option<f64>,
     pub probability_stop: Option<f64>,
     pub expected_pnl: f64,
@@ -176,10 +175,10 @@ pub fn qualify_trade(
         scenario_pass,
         f64::midpoint(input.expected_return_on_risk.max(0.0), target_edge).clamp(0.0, 1.0),
         format!(
-            "EV ${:.2} · EV/risk {:.1}% · POP {:.1}% research-only",
+            "EV ${:.2} · EV/risk {:.1}% · target edge {:.1}%",
             input.expected_pnl,
             input.expected_return_on_risk * 100.0,
-            input.modeled_probability_profit * 100.0,
+            (target_edge - 0.5) * 100.0,
         ),
     );
 
@@ -383,7 +382,6 @@ mod tests {
             direction: TradeDirection::Bullish,
             probability_up: 0.72,
             expected_underlying_move: 1.25,
-            modeled_probability_profit: 0.67,
             probability_target: Some(0.52),
             probability_stop: Some(0.18),
             expected_pnl: 42.0,
@@ -438,9 +436,8 @@ mod tests {
     }
 
     #[test]
-    fn displayed_pop_boundary_and_provider_greek_cadence_remain_eligible() {
+    fn provider_greek_cadence_remains_eligible() {
         let mut value = input();
-        value.modeled_probability_profit = 0.55 - f64::EPSILON;
         value.greeks_age_seconds = Some(301);
         let result = qualify_trade(&value, TradeQualificationPolicy::shadow_v1());
         assert_eq!(result.disposition, QualificationDisposition::ShadowPass);

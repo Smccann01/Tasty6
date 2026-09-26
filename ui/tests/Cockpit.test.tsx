@@ -130,7 +130,6 @@ describe('Cockpit', () => {
     await user.click(apply)
     const body = JSON.parse(String(fetchSpy.mock.calls[0][1]?.body))
     expect(body.command).toBe('SET_SIM_OVERLAY')
-    expect(body.payload.minimumModeledProbabilityProfit).toBeUndefined()
     expect(body.payload.maximumOpenPositions).toBe(5)
     expect(body.payload.maximumDailySelectedOrders).toBe(48)
     expect(body.payload.forecastTrade.invalidationMarks).toBe(2)

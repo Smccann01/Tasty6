@@ -32,11 +32,11 @@ const spreadKinds = new Set(['BULL_CALL_DEBIT', 'BULL_PUT_CREDIT', 'BEAR_PUT_DEB
 const strategyKinds = new Set(['LONG_CALL', 'LONG_PUT', ...spreadKinds])
 const researchTradeStatuses = new Set(['OPEN', 'EXIT_PENDING', 'CLOSED'])
 const researchTradeResults = new Set(['OPEN', 'WIN', 'LOSS', 'BREAKEVEN'])
-const strategyRankingLabels = new Set(['HIGHEST_POP', 'HIGHEST_EXPECTED_VALUE', 'BEST_RISK_EFFICIENCY', 'BEST_BALANCED'])
+const strategyRankingLabels = new Set(['BEST_DIRECTIONAL_EDGE', 'HIGHEST_EXPECTED_VALUE', 'BEST_RISK_EFFICIENCY', 'BEST_BALANCED'])
 const priceEffects = new Set(['DEBIT', 'CREDIT'])
 const spreadRankingLabels = new Set([
   'PARETO_FRONTIER',
-  'HIGHEST_POP',
+  'BEST_DIRECTIONAL_EDGE',
   'HIGHEST_EXPECTED_VALUE',
   'BEST_RISK_EFFICIENCY',
   'BEST_DOWNSIDE_ADJUSTED',
@@ -49,7 +49,7 @@ const connectionStates = new Set(['CONNECTED', 'RECONNECTING', 'DISCONNECTED', '
 const positionSources = new Set(['SIM', 'LIVE'])
 const managerActions = new Set(['PENDING_MARK', 'HOLD', 'EXIT_REQUIRED', 'MANAGEMENT_BLOCKED', 'CLOSED'])
 const evidenceAuthorityLevels = new Set(['REFERENCE_ONLY', 'QUOTE_FRESH', 'GREEKS_FRESH', 'MODEL_ELIGIBLE', 'SCENARIO_EVALUATED', 'CALIBRATED', 'VALIDATED', 'GATE_ELIGIBLE'])
-const modeledOptionAvailability = new Set(['AVAILABLE', 'SCENARIO_EVALUATED_UNCALIBRATED'])
+const modeledOptionAvailability = new Set(['AVAILABLE', 'SCENARIO_EVALUATED', 'SCENARIO_EVALUATED_UNCALIBRATED'])
 
 export function authoritativeAdapter(url: string): PredictiveViewAdapter {
   return {
@@ -151,6 +151,7 @@ function isAuthoritativeView(value: unknown): value is PredictiveTradeView {
   if (view.spreads.length > 0
     && (view.forecast.length === 0
       || (view.availability.spreads !== 'AVAILABLE'
+        && view.availability.spreads !== 'SCENARIO_EVALUATED'
         && view.availability.spreads !== 'SCENARIO_EVALUATED_UNCALIBRATED')
       || view.predictionId === null)) return false
   if (((view.strategyOpportunities?.length ?? 0) > 0 || view.spreads.length > 0)
@@ -357,7 +358,6 @@ function controlPlane(value: unknown): boolean {
     && forecastTrade(policy.forecastTrade)
     && forecastTrade(policy.compiledForecastTrade)
     && overlay(policy.overlay)
-    && popCalibration(policy.popCalibration)
     && teacher(value.teacher)
     && compatibilityPopulation(value.compatibilityCounterfactualPopulation)
     && admissionExplorationPopulation(value.admissionExplorationPopulation)
@@ -505,8 +505,7 @@ function forecastTrade(value: unknown): boolean {
 
 function simExecutionShape(value: unknown): boolean {
   if (!record(value)) return false
-  return value.probabilityProfitAuthority === 'RESEARCH_ONLY_NO_EXECUTION_GATE'
-    && finite(value.minimumReturnOnRisk)
+  return finite(value.minimumReturnOnRisk)
     && (value.minimumExpectedPnl === undefined || finite(value.minimumExpectedPnl))
     && finite(value.minimumLiquidityScore)
     && Number.isInteger(value.maximumFillUncertaintyBps)
@@ -529,15 +528,6 @@ function teacher(value: unknown): boolean {
     && nonEmpty(item.issuer)
     && nonEmpty(item.reason)
     && nonEmpty(item.kind))
-}
-
-function popCalibration(value: unknown): boolean {
-  if (value === undefined) return true
-  if (!record(value)) return false
-  return nonEmpty(value.version)
-    && nonEmpty(value.status)
-    && Number.isInteger(value.sampleSize)
-    && Number(value.sampleSize) >= 0
 }
 
 function overlay(value: unknown): boolean {
@@ -565,7 +555,7 @@ function admissionExplorationPopulation(value: unknown): boolean {
   return compatibilityPopulation(value)
     && record(value)
     && Number.isInteger(value.censored) && Number(value.censored) >= 0
-    && ['SHADOW_ONLY_COLLECTING_EVIDENCE', 'REVIEW_ELIGIBLE', 'RETIRED_POP_FLOOR_RESEARCH_ONLY'].includes(String(value.promotionState))
+    && ['SHADOW_ONLY_COLLECTING_EVIDENCE', 'REVIEW_ELIGIBLE', 'RETIRED_LEGACY_ADMISSION_RESEARCH_ONLY'].includes(String(value.promotionState))
 }
 
 function forecastAcceptance(value: unknown, predictionId: string | null): boolean {
@@ -1047,8 +1037,6 @@ function researchTrade(value: unknown): value is ResearchTradeView {
     && finite(trade.maximum_loss_micros)
     && trade.maximum_loss_micros >= 0
     && finiteOrNull(trade.return_on_defined_risk)
-    && probability(trade.entry_probability_profit)
-    && probabilityOrNull(trade.exit_probability_profit)
     && (trade.exit_trigger === null || nonEmpty(trade.exit_trigger))
     && (trade.fees_micros === null || (finite(trade.fees_micros) && trade.fees_micros >= 0))
     && nonEmpty(trade.prediction_id)
@@ -1110,11 +1098,8 @@ function optionalFiniteOrNull(value: unknown): boolean {
 function position(value: unknown): value is PositionView {
   if (!record(value)) return false
   const item = value as unknown as PositionView
-  const hasProbabilityEvidence = item.entryProbabilityProfit != null
-    || item.currentProbabilityProfit != null
-    || item.probabilityTargetBeforeStop != null
+  const hasProbabilityEvidence = item.probabilityTargetBeforeStop != null
     || item.probabilityStopBeforeTarget != null
-    || (item.markHistory ?? []).some((mark) => mark.probabilityProfit !== null)
   return nonEmpty(item.positionId)
     && positionSources.has(item.source)
     && nonEmpty(item.symbol)
@@ -1148,8 +1133,6 @@ function position(value: unknown): value is PositionView {
         && item.markHistory.length <= 240
         && item.markHistory.every(positionMark)
         && orderedTimestamps(item.markHistory.map((mark) => mark.at))))
-    && optionalProbabilityOrNull(item.entryProbabilityProfit)
-    && optionalProbabilityOrNull(item.currentProbabilityProfit)
     && optionalProbabilityOrNull(item.probabilityTargetBeforeStop)
     && optionalProbabilityOrNull(item.probabilityStopBeforeTarget)
     && (item.probabilityAuthorityLevel === undefined
@@ -1159,11 +1142,8 @@ function position(value: unknown): value is PositionView {
       || (item.probabilityAuthorityLevel !== undefined
         && item.probabilityAuthorityLevel !== null))
     && optionalTimestampOrNull(item.probabilityUpdatedAt)
-    && ((item.currentProbabilityProfit === undefined || item.currentProbabilityProfit === null)
-      || (item.probabilityAuthorityLevel !== undefined
-        && item.probabilityAuthorityLevel !== null
-        && item.probabilityUpdatedAt !== undefined
-        && item.probabilityUpdatedAt !== null))
+    && (!hasProbabilityEvidence
+      || (item.probabilityUpdatedAt !== undefined && item.probabilityUpdatedAt !== null))
 }
 
 function positionMark(value: unknown): value is PositionMarkView {
@@ -1174,7 +1154,6 @@ function positionMark(value: unknown): value is PositionMarkView {
     && finiteOrNull(mark.unrealizedPnl)
     && finiteOrNull(mark.returnOnRisk)
     && finiteOrNull(mark.underlyingPrice)
-    && probabilityOrNull(mark.probabilityProfit)
 }
 
 function positionLeg(value: unknown): value is SpreadLegView {
@@ -1259,8 +1238,6 @@ function contract(value: unknown): value is ContractView {
     && finite(item.bid) && item.bid >= 0
     && finite(item.ask) && item.ask >= item.bid
     && finite(item.breakeven)
-    && probability(item.pProfitAtHorizonAfterCost)
-    && probabilityOrNull(item.pProfitAtExpirationAfterCost)
     && probabilityOrNull(item.pTargetBeforeStopAfterCost)
     && finite(item.expectedPnl)
     && finite(item.expectedReturn)
@@ -1305,8 +1282,6 @@ function strategyOpportunity(value: unknown): value is StrategyOpportunityView {
     && strategyKinds.has(item.kind)
     && /^\d{4}-\d{2}-\d{2}$/.test(item.expiration)
     && legsValid
-    && probability(item.modeledProbabilityProfit)
-    && probabilityOrNull(item.calibratedProbabilityProfit)
     && probabilityOrNull(item.probabilityTarget)
     && probabilityOrNull(item.probabilityStop)
     && finite(item.expectedPnl)
@@ -1439,11 +1414,9 @@ function forecastCompatibilitySummary(value: unknown, predictionId: string | nul
 }
 
 function spread(value: unknown): value is SpreadView {
-  if (!record(value) || !record(value.pnlQuantiles) || !record(value.payoffZones) || !record(value.versions)) return false
+  if (!record(value) || !record(value.pnlQuantiles) || !record(value.versions)) return false
   const item = value as unknown as SpreadView
-  const zones = item.payoffZones
   const quantiles = item.pnlQuantiles
-  const zoneTotal = zones.maxProfit + zones.profitBelowMax + zones.lossAboveMaxLoss + zones.maxLoss
   return nonEmpty(item.evaluationId)
     && nonEmpty(item.candidateId)
     && (item.forecastAcceptanceId === undefined || nonEmpty(item.forecastAcceptanceId))
@@ -1460,18 +1433,6 @@ function spread(value: unknown): value is SpreadView {
     && spreadLeg(item.longLeg, 'BUY')
     && spreadLeg(item.shortLeg, 'SELL')
     && validSpreadLegRelationship(item)
-    && probability(item.rawProbabilityProfit)
-    && probabilityOrNull(item.calibratedProbabilityProfit)
-    && (item.calibrationSampleSize === null
-      || (Number.isInteger(item.calibrationSampleSize) && item.calibrationSampleSize > 0))
-    && probabilityOrNull(item.calibrationError)
-    && ((item.calibratedProbabilityProfit === null
-      && item.calibrationSampleSize === null
-      && item.calibrationError === null
-      && item.authorityLevel === 'SCENARIO_EVALUATED')
-      || (item.calibratedProbabilityProfit !== null
-        && item.calibrationSampleSize !== null
-        && item.calibrationError !== null))
     && probability(item.probabilityTarget)
     && probability(item.probabilityStop)
     && probability(item.probabilityInvalidation)
@@ -1484,11 +1445,6 @@ function spread(value: unknown): value is SpreadView {
     && quantiles.p50 <= quantiles.p75 && quantiles.p75 <= quantiles.p95
     && finite(item.expectedShortfall05)
     && finite(item.expectedReturnOnRisk)
-    && probability(zones.maxProfit)
-    && probability(zones.profitBelowMax)
-    && probability(zones.lossAboveMaxLoss)
-    && probability(zones.maxLoss)
-    && Math.abs(zoneTotal - 1) <= 1e-6
     && finite(item.liquidityScore) && item.liquidityScore >= 0 && item.liquidityScore <= 100
     && finite(item.fillUncertainty) && item.fillUncertainty >= 0
     && finiteOrNull(item.balancedScore)
@@ -1499,7 +1455,6 @@ function spread(value: unknown): value is SpreadView {
     && nonEmpty(item.versions.costPolicy)
     && nonEmpty(item.versions.scenarioSet)
     && nonEmpty(item.versions.exitPolicy)
-    && nonEmpty(item.versions.calibration)
     && nonEmpty(item.versions.rankingPolicy)
 }
 

@@ -1,6 +1,5 @@
 use crate::types::{
-    CalibrationBucket, CalibrationCurve, CalibrationResult, ExitPolicy, ExitReason,
-    InvalidationDirection, LegSide, PayoffZoneProbabilities, PnlQuantiles, ScenarioOutcome,
+    ExitPolicy, ExitReason, InvalidationDirection, LegSide, PnlQuantiles, ScenarioOutcome,
     ScenarioPath, ScenarioSet, SpreadCandidate, SpreadEvaluation,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,22 +12,16 @@ const MAX_OUTCOME_TOLERANCE_MICROS: i64 = 10_000;
 ///
 /// # Errors
 ///
-/// Returns an error when lineage, scenarios, the exit policy, or calibration evidence is invalid,
+/// Returns an error when lineage, scenarios, or the exit policy is invalid,
 /// when a required leg fill is absent, or when fixed-point arithmetic overflows.
 pub fn evaluate_spread(
     candidate: &SpreadCandidate,
     scenarios: &ScenarioSet,
     exit_policy: &ExitPolicy,
-    calibration_curve: Option<&CalibrationCurve>,
 ) -> Result<SpreadEvaluation, EvaluationError> {
-    evaluate_spreads(
-        std::slice::from_ref(candidate),
-        scenarios,
-        exit_policy,
-        calibration_curve,
-    )?
-    .pop()
-    .ok_or(EvaluationError::InvalidScenarioSet)
+    evaluate_spreads(std::slice::from_ref(candidate), scenarios, exit_policy)?
+        .pop()
+        .ok_or(EvaluationError::InvalidScenarioSet)
 }
 
 /// Evaluates a bounded group of spreads against one immutable scenario set.
@@ -46,7 +39,6 @@ pub fn evaluate_spreads(
     candidates: &[SpreadCandidate],
     scenarios: &ScenarioSet,
     exit_policy: &ExitPolicy,
-    calibration_curve: Option<&CalibrationCurve>,
 ) -> Result<Vec<SpreadEvaluation>, EvaluationError> {
     if candidates.is_empty() {
         return Ok(Vec::new());
@@ -54,19 +46,11 @@ pub fn evaluate_spreads(
     for candidate in candidates {
         validate_candidate_lineage(candidate, scenarios)?;
     }
-    validate_shared_inputs(scenarios, exit_policy, calibration_curve)?;
+    validate_shared_inputs(scenarios, exit_policy)?;
     let matrix = ContractScenarioMatrix::build(scenarios, candidates)?;
     candidates
         .iter()
-        .map(|candidate| {
-            evaluate_spread_from_matrix(
-                candidate,
-                scenarios,
-                &matrix,
-                exit_policy,
-                calibration_curve,
-            )
-        })
+        .map(|candidate| evaluate_spread_from_matrix(candidate, scenarios, &matrix, exit_policy))
         .collect()
 }
 
@@ -75,7 +59,6 @@ fn evaluate_spread_from_matrix(
     scenarios: &ScenarioSet,
     matrix: &ContractScenarioMatrix,
     exit_policy: &ExitPolicy,
-    calibration_curve: Option<&CalibrationCurve>,
 ) -> Result<SpreadEvaluation, EvaluationError> {
     let total_probability: f64 = scenarios.paths.iter().map(|path| path.probability).sum();
     let outcomes = matrix
@@ -87,7 +70,6 @@ fn evaluate_spread_from_matrix(
         .iter()
         .map(|outcome| outcome.probability * analytical_micros(outcome.pnl_micros))
         .sum();
-    let probability_profit = probability_for(&outcomes, |outcome| outcome.pnl_micros > 0);
     let quantiles = PnlQuantiles {
         p05_micros: weighted_quantile(&outcomes, 0.05),
         p25_micros: weighted_quantile(&outcomes, 0.25),
@@ -102,21 +84,13 @@ fn evaluate_spread_from_matrix(
     let probability_max_loss = probability_for(&outcomes, |outcome| {
         outcome.pnl_micros <= -candidate.max_loss_micros + MAX_OUTCOME_TOLERANCE_MICROS
     });
-    let payoff_zones = PayoffZoneProbabilities {
-        max_profit: probability_max_profit,
-        profit_below_max: (probability_profit - probability_max_profit).max(0.0),
-        loss_above_max_loss: (1.0 - probability_profit - probability_max_loss).max(0.0),
-        max_loss: probability_max_loss,
-    };
-    let calibration = calibration_curve.and_then(|curve| calibrate(curve, probability_profit));
     let evaluation_key = format!(
-        "{}/{}/{}/{}/{}/{}",
+        "{}/{}/{}/{}/{}",
         candidate.candidate_id,
         scenarios.scenario_set_id,
         exit_policy.policy_version,
         scenarios.repricer_version,
         scenarios.fill_model_version,
-        calibration_curve.map_or("uncalibrated", |curve| &curve.calibration_version)
     );
     Ok(SpreadEvaluation {
         evaluation_id: SpreadEvaluationId::derived(&evaluation_key),
@@ -127,7 +101,6 @@ fn evaluate_spread_from_matrix(
         authority_level: EvidenceAuthorityLevel::ScenarioEvaluated,
         expected_pnl_micros: expected_pnl,
         median_pnl_micros: quantiles.p50_micros,
-        probability_profit,
         probability_target: probability_for(&outcomes, |outcome| {
             outcome.exit_reason == ExitReason::ProfitTarget
         }),
@@ -142,7 +115,6 @@ fn evaluate_spread_from_matrix(
         }),
         probability_max_profit,
         probability_max_loss,
-        payoff_zones,
         pnl_quantiles: quantiles,
         expected_shortfall_05_micros: expected_shortfall,
         expected_return_on_risk: expected_pnl / analytical_micros(candidate.max_loss_micros),
@@ -151,7 +123,6 @@ fn evaluate_spread_from_matrix(
         } else {
             None
         },
-        calibration,
         outcomes,
     })
 }
@@ -396,29 +367,9 @@ fn expected_shortfall(outcomes: &[ScenarioOutcome], tail_probability: f64) -> f6
     weighted_sum / tail_probability
 }
 
-fn calibrate(curve: &CalibrationCurve, raw_probability: f64) -> Option<CalibrationResult> {
-    let bucket = curve.buckets.iter().find(|bucket| {
-        raw_probability >= bucket.predicted_lower_inclusive
-            && (raw_probability < bucket.predicted_upper_exclusive
-                || (raw_probability - 1.0).abs() <= PROBABILITY_TOLERANCE
-                    && (bucket.predicted_upper_exclusive - 1.0).abs() <= PROBABILITY_TOLERANCE)
-    })?;
-    if bucket.sample_size == 0 {
-        return None;
-    }
-    Some(CalibrationResult {
-        calibration_version: curve.calibration_version.clone(),
-        raw_probability_profit: raw_probability,
-        calibrated_probability_profit: bucket.observed_success,
-        historical_sample_size: bucket.sample_size,
-        absolute_calibration_error: (raw_probability - bucket.observed_success).abs(),
-    })
-}
-
 fn validate_shared_inputs(
     scenarios: &ScenarioSet,
     policy: &ExitPolicy,
-    curve: Option<&CalibrationCurve>,
 ) -> Result<(), EvaluationError> {
     if scenarios.paths.is_empty()
         || scenarios.horizon_seconds == 0
@@ -476,9 +427,6 @@ fn validate_shared_inputs(
     {
         return Err(EvaluationError::InvalidExitPolicy);
     }
-    if let Some(curve) = curve {
-        validate_calibration(curve)?;
-    }
     Ok(())
 }
 
@@ -508,37 +456,6 @@ fn strictly_increasing_steps(path: &ScenarioPath) -> bool {
         .all(|window| window[0].elapsed_minutes < window[1].elapsed_minutes)
 }
 
-fn validate_calibration(curve: &CalibrationCurve) -> Result<(), EvaluationError> {
-    if curve.calibration_version.trim().is_empty() || curve.buckets.is_empty() {
-        return Err(EvaluationError::InvalidCalibration);
-    }
-    let mut buckets: Vec<&CalibrationBucket> = curve.buckets.iter().collect();
-    buckets.sort_by(|left, right| {
-        left.predicted_lower_inclusive
-            .total_cmp(&right.predicted_lower_inclusive)
-    });
-    let mut sampled = false;
-    for (index, bucket) in buckets.iter().enumerate() {
-        if !bucket.predicted_lower_inclusive.is_finite()
-            || !bucket.predicted_upper_exclusive.is_finite()
-            || !bucket.observed_success.is_finite()
-            || !(0.0..=1.0).contains(&bucket.predicted_lower_inclusive)
-            || bucket.predicted_upper_exclusive <= bucket.predicted_lower_inclusive
-            || bucket.predicted_upper_exclusive > 1.0
-            || !(0.0..=1.0).contains(&bucket.observed_success)
-            || index > 0
-                && buckets[index - 1].predicted_upper_exclusive > bucket.predicted_lower_inclusive
-        {
-            return Err(EvaluationError::InvalidCalibration);
-        }
-        sampled |= bucket.sample_size > 0;
-    }
-    if !sampled {
-        return Err(EvaluationError::InvalidCalibration);
-    }
-    Ok(())
-}
-
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum EvaluationError {
     #[error("scenario set does not match candidate prediction/snapshot lineage")]
@@ -547,8 +464,6 @@ pub enum EvaluationError {
     InvalidScenarioSet,
     #[error("exit policy is invalid")]
     InvalidExitPolicy,
-    #[error("calibration curve is invalid or overlapping")]
-    InvalidCalibration,
     #[error("scenario {scenario_id} has no close fill for {symbol}")]
     MissingLegFill { scenario_id: String, symbol: String },
     #[error("scenario has no usable step: {0}")]

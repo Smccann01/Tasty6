@@ -20,8 +20,6 @@ function opportunity(kind: StrategyOpportunityView['kind'], score: number, dispo
       strike: 100,
       quantity: 1,
     }],
-    modeledProbabilityProfit: 0.60,
-    calibratedProbabilityProfit: null,
     probabilityTarget: 0.40,
     probabilityStop: 0.20,
     expectedPnl: 20,

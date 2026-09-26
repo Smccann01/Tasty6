@@ -70,10 +70,10 @@ describe('TastyCastPanel conformal evidence', () => {
     expect(screen.getByText('Conformal warming 12/30')).toBeInTheDocument()
   })
 
-  it('shows strike touch probability separately from option POP', () => {
+  it('shows strike touch probability as underlying barrier evidence', () => {
     render(<TastyCastPanel forecast={forecast('ACTIVE')} />)
     expect(screen.getByText('Strike crossing map')).toBeInTheDocument()
     expect(screen.getByText('43.0%')).toBeInTheDocument()
-    expect(screen.getByText(/analytical baseline, not option POP/i)).toBeInTheDocument()
+    expect(screen.getByText(/underlying barrier evidence/i)).toBeInTheDocument()
   })
 })

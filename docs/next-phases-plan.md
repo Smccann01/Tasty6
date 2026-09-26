@@ -31,7 +31,7 @@ The immediate dependency is one complete SPY regular-session capture that passes
 | A — Data Proof | 1 | Complete, qualified market session | No production UI claims |
 | B — Deterministic Playback | 2A–2B | Raw and normalized replay equivalence | Static shell driven by an authoritative recorded projection |
 | C — Signal Stream | 3–5 | Movers, forecasts, complete ledger, delayed labels | Real replayed movers and forecast cone; option metrics unavailable |
-| D — Option Expression and Simulation | 6–9 | Reproducible candidates, fills, positions, full simulation | One underlying forecast plus synchronized call/put P&L paths, POP/EV/Greeks, simulated P&L and exits |
+| D — Option Expression and Simulation | 6–9 | Reproducible candidates, fills, positions, full simulation | One underlying forecast plus synchronized call/put P&L paths, path events/EV/Greeks, simulated P&L and exits |
 | E — Evidence and Qualification | 10–12 | Research reports, validated registry, production qualification | Population comparison, calibration/evidence views, performance qualification |
 | F — Selective Live Layer | 13–15 | Shadow gate, confirmed live gateway, twin analysis | Full stream versus promoted slice, human live ticket, twin divergence |
 | G — Controlled Automation | 16 | Optional narrowly authorized automation | Automation status and rollback controls; no new strategy logic |
@@ -273,7 +273,7 @@ data health
 
 The chart shows actual history to `NOW`, then the active forecast vintage. Superseded forecasts remain inspectable but are never rewritten.
 
-Strike, breakeven, POP, EV, Greeks, and profitability heat remain `UNAVAILABLE` until Build 6.
+Strike, breakeven, path events, EV, Greeks, and profitability heat remain `UNAVAILABLE` until Build 6.
 
 ### Build 5 — Labels and evaluation
 
@@ -292,11 +292,11 @@ bear put debit, and bear call credit candidates from the exact prediction and po
 
 The dedicated spread engine consumes versioned underlying, IV/skew, repricer, liquidity/fill, and
 path-policy scenarios. It reprices both legs together and publishes immutable after-cost outcome
-distributions: raw/calibrated POP, target/stop/invalidation/time probabilities, payoff-zone mass,
+distributions: target/stop/invalidation/time probabilities,
 P&L quantiles, expected shortfall, expectancy, return on defined risk, and fill uncertainty.
 
 Eligibility gates precede ranking. Ranking is a separate versioned projection with a Pareto
-frontier and distinct highest-POP, highest-EV, best-risk-efficiency, best-downside-adjusted, and
+frontier and distinct best-directional-edge, highest-EV, best-risk-efficiency, best-downside-adjusted, and
 best-balanced categories. Components remain visible; the optimizer does not emit a universal
 recommendation.
 
@@ -308,7 +308,7 @@ p_profit_at_expiration_after_cost
 p_target_before_stop_after_cost   # only when path simulation supports it
 ```
 
-Never use one ambiguous field named only `pop`.
+Use explicit event names for every probability field.
 
 Gate: candidate generation, every path outcome, calibration result, category, and rejection
 reproduce from frozen inputs and versions. Existing evidence is unchanged when ranking weights
@@ -356,7 +356,7 @@ PredictiveTradeView
 Hard UI rules:
 
 - all displayed contracts share one snapshot and prediction vintage;
-- the browser renders backend scenario results and does not derive POP or EV;
+- the browser renders backend scenario results and does not derive path probabilities or EV;
 - the forecast cone remains an underlying distribution;
 - selected call and put candidates are shown together as independent transformations of that one forecast;
 - the left axis is underlying price and the right axis is modeled after-cost option P&L return;
@@ -373,7 +373,7 @@ Hard UI rules:
 ### UI-4B — Defined-Risk Spread Lab
 
 The authoritative view also publishes `spreads[]`. The lab shows both legs, net debit/credit,
-width, breakeven, max loss/profit, raw and calibrated POP, calibration sample/error, path-first exit
+width, breakeven, max loss/profit, path-first exit
 probabilities, P&L quantiles, expected shortfall, payoff-zone mass, liquidity/fill uncertainty,
 Pareto membership, and named category labels. The chart overlays the same neutral underlying
 forecast with long strike, short strike, breakeven, and correctly oriented payoff zones.

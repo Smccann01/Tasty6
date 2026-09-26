@@ -22,8 +22,6 @@ function researchTrade(id: string, tradingDate: string, symbol: string, pnlMicro
     pnl_micros: pnlMicros,
     maximum_loss_micros: 200_000_000,
     return_on_defined_risk: pnlMicros / 200_000_000,
-    entry_probability_profit: 0.64,
-    exit_probability_profit: 0.71,
     exit_trigger: pnlMicros > 0 ? 'PROFIT_TARGET' : 'STOP_LOSS',
     fees_micros: 2_000_000,
     prediction_id: `prediction-${id}`,
@@ -268,9 +266,9 @@ describe('authoritative market application', () => {
     expect(screen.getAllByText('HOLD').length).toBeGreaterThanOrEqual(2)
     expect(screen.getByText(/12.5% RoR/)).toBeInTheDocument()
     expect(screen.getByRole('region', { name: 'Selected open trade maturity' })).toBeInTheDocument()
-    expect(screen.getByText('Modeled POP now')).toBeInTheDocument()
-    expect(screen.getAllByText('72.4%').length).toBeGreaterThanOrEqual(1)
-    expect(screen.getByText('3 causal observations')).toBeInTheDocument()
+    expect(screen.getAllByText('Directional edge').length).toBeGreaterThanOrEqual(1)
+    expect(screen.getAllByText('53.8%').length).toBeGreaterThanOrEqual(1)
+    expect(screen.getByText(/Updated/)).toBeInTheDocument()
     expect(screen.queryByText('No open simulated positions')).not.toBeInTheDocument()
   })
 
@@ -585,7 +583,7 @@ describe('authoritative market application', () => {
 
   it('accepts the live session engine scenario-evaluated option availability status', async () => {
     const liveModeled = structuredClone(authoritativeTestView)
-    liveModeled.availability.options = 'SCENARIO_EVALUATED_UNCALIBRATED'
+    liveModeled.availability.options = 'SCENARIO_EVALUATED'
     vi.spyOn(globalThis, 'fetch').mockResolvedValue({
       ok: true,
       json: async () => liveModeled,
@@ -593,14 +591,14 @@ describe('authoritative market application', () => {
 
     render(<App />)
 
-    expect(await screen.findByText(/modeled call pop · 15m/i)).toBeInTheDocument()
-    expect(screen.getByText(/modeled put pop · 15m/i)).toBeInTheDocument()
+    expect(await screen.findByText(/call target-first · 15m/i)).toBeInTheDocument()
+    expect(screen.getByText(/put target-first · 15m/i)).toBeInTheDocument()
     expect(screen.queryByText('Market data unavailable')).not.toBeInTheDocument()
   })
 
-  it('rejects inconsistent spread probability mass instead of rendering false evidence', async () => {
+  it('rejects an invalid directional event probability instead of rendering false evidence', async () => {
     const invalid = authoritativeSpreadTestView()
-    invalid.spreads[0].payoffZones.maxLoss += 0.01
+    invalid.spreads[0].probabilityTarget = 1.01
     vi.spyOn(globalThis, 'fetch').mockResolvedValue({
       ok: true,
       json: async () => invalid,
@@ -613,22 +611,18 @@ describe('authoritative market application', () => {
     expect(screen.queryByText('Distribution evidence · not an order')).not.toBeInTheDocument()
   })
 
-  it('accepts scenario-evaluated spreads without manufacturing calibration', async () => {
+  it('accepts scenario-evaluated spreads with directional path evidence', async () => {
     const view = authoritativeSpreadTestView()
-    view.availability.spreads = 'SCENARIO_EVALUATED_UNCALIBRATED'
+    view.availability.spreads = 'SCENARIO_EVALUATED'
     for (const spread of view.spreads) {
       spread.authorityLevel = 'SCENARIO_EVALUATED'
-      spread.calibratedProbabilityProfit = null
-      spread.calibrationSampleSize = null
-      spread.calibrationError = null
-      spread.versions.calibration = 'UNCALIBRATED'
     }
     vi.spyOn(globalThis, 'fetch').mockResolvedValue({ ok: true, json: async () => view } as Response)
 
     render(<App />)
 
-    expect(await screen.findByText('UNCALIBRATED')).toBeInTheDocument()
-    expect(screen.getByText('no empirical claim')).toBeInTheDocument()
+    expect((await screen.findAllByText(/SCENARIO EVALUATED/)).length).toBeGreaterThan(0)
+    expect(screen.getByText('Directional path events')).toBeInTheDocument()
     expect(screen.queryByText('Market data unavailable')).not.toBeInTheDocument()
   })
 
@@ -646,8 +640,6 @@ describe('authoritative market application', () => {
       kind: 'LONG_CALL' as const,
       expiration: contract.expiration,
       legs: [{ contractId: contract.contractId, action: 'BUY' as const, side: 'CALL' as const, strike: contract.strike, quantity: 1 }],
-      modeledProbabilityProfit: contract.pProfitAtHorizonAfterCost,
-      calibratedProbabilityProfit: null,
       probabilityTarget: contract.pTargetBeforeStopAfterCost,
       probabilityStop: null,
       expectedPnl: contract.expectedPnl,
@@ -712,7 +704,7 @@ describe('authoritative market application', () => {
     await user.click(await screen.findByRole('tab', { name: /Expressions/ }))
     expect(screen.getByText('SHADOW FIT · 0 remote / 1 observed')).toBeInTheDocument()
     expect(screen.getAllByText('HIGH · SHADOW').length).toBeGreaterThanOrEqual(1)
-    expect(screen.getAllByText('UNCALIBRATED').length).toBeGreaterThanOrEqual(1)
+    expect(screen.getAllByText('SCENARIO_EVALUATED').length).toBeGreaterThanOrEqual(1)
   })
 
   it('hides legacy expressions and spreads when the forecast gate is missing', async () => {

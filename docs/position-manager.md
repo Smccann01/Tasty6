@@ -50,7 +50,7 @@ remain blocked while any managed position lacks a healthy mark.
 - Executable fixture: `positions/tests/fixtures/profit-target.json`
 - UI: Open Positions renders manager action, exit trigger, policy version, and return on risk.
   Selecting a row overlays its legs, after-cost risk path, target, and stop on the predictive chart.
-  The maturity strip can render entry/current POP and probability history, but only when a separate
+  The maturity strip can render target-first, stop-first, and directional-edge evidence, but only when a separate
   authoritative ScenarioSet re-evaluation producer publishes those optional fields.
 
 ## Build 8 closure and remaining acceptance dependency

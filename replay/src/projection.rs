@@ -162,10 +162,6 @@ pub struct UiPosition {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mark_history: Vec<UiPositionMark>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub entry_probability_profit: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub current_probability_profit: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probability_target_before_stop: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probability_stop_before_target: Option<f64>,
@@ -193,7 +189,6 @@ pub struct UiPositionMark {
     pub unrealized_pnl: Option<f64>,
     pub return_on_risk: Option<f64>,
     pub underlying_price: Option<f64>,
-    pub probability_profit: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -238,7 +233,7 @@ pub struct UiMover {
 }
 
 /// Point-in-time option reference data captured from the broker chain. These rows are deliberately
-/// separate from modeled contracts: a recorded strike may be displayed without implying that POP,
+/// separate from modeled contracts: a recorded strike may be displayed without implying that
 /// expected value, Greeks, or a trade candidate are available.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

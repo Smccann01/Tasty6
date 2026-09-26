@@ -81,7 +81,7 @@ function TastyCastPanelView({ forecast }: { forecast?: TastyCastView }) {
               </tbody>
             </table>
           </div>
-          <p>* Conditional on a touch within the modeled horizon. This is an analytical baseline, not option POP.</p>
+          <p>* Conditional on a touch within the modeled horizon. This is underlying barrier evidence.</p>
         </div>
       )}
       <details className="model-detail">

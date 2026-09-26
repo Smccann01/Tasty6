@@ -21,7 +21,7 @@ const kindLabels: Record<StrategyOpportunityView['kind'], string> = {
 
 const money = (value: number) => `${value < 0 ? '−' : ''}$${Math.abs(value).toFixed(0)}`
 const percent = (value: number) => `${(value * 100).toFixed(1)}%`
-type StrategyLens = 'BALANCED' | 'POP' | 'EV' | 'RISK'
+type StrategyLens = 'BALANCED' | 'DIRECTION' | 'EV' | 'RISK'
 
 export function StrategyRibbon({
   opportunities,
@@ -55,7 +55,7 @@ export function StrategyRibbon({
         </div>
         <div className="strategy-heading-tools">
           <div className="strategy-lens" aria-label="Strategy ranking lens">
-            {(['BALANCED', 'POP', 'EV', 'RISK'] as const).map((value) => (
+            {(['BALANCED', 'DIRECTION', 'EV', 'RISK'] as const).map((value) => (
               <button key={value} type="button" className={lens === value ? 'active' : ''} aria-pressed={lens === value} onClick={() => setLens(value)}>{value}</button>
             ))}
           </div>
@@ -81,7 +81,7 @@ export function StrategyRibbon({
       ) : (
         <div className="strategy-matrix-wrap">
           <table className="strategy-matrix">
-            <thead><tr><th>Strategy</th><th>Structure</th><th>Trade readiness</th><th>Forecast fit</th><th>Modeled POP</th><th>EV</th><th>EV / Risk</th><th>Target / Stop</th><th>Max Risk</th><th>Liquidity</th><th>Fill Risk</th><th>Authority</th></tr></thead>
+            <thead><tr><th>Strategy</th><th>Structure</th><th>Trade readiness</th><th>Forecast fit</th><th>Directional edge</th><th>EV</th><th>EV / Risk</th><th>Target / Stop</th><th>Max Risk</th><th>Liquidity</th><th>Fill Risk</th><th>Authority</th></tr></thead>
             <tbody>
               {ranked.map(({ kind, label, opportunity }) => opportunity ? (
                 <tr key={kind} className={selectedStrategyKey === opportunity.strategyKey ? 'selected' : ''}>
@@ -104,14 +104,14 @@ export function StrategyRibbon({
                   <td>{opportunity.forecastCompatibility
                     ? <span className={`forecast-fit fit-${opportunity.forecastCompatibility.fit.toLowerCase()}`} title={opportunity.forecastCompatibility.reasonCodes.join(' · ')}>{opportunity.forecastCompatibility.fit} · {opportunity.forecastCompatibility.gateMode}</span>
                     : '—'}</td>
-                  <td>{percent(opportunity.calibratedProbabilityProfit ?? opportunity.modeledProbabilityProfit)}</td>
+                  <td>{optionalPercent(opportunity.probabilityTarget !== null && opportunity.probabilityStop !== null ? opportunity.probabilityTarget - opportunity.probabilityStop : null)}</td>
                   <td className={opportunity.expectedPnl >= 0 ? 'positive' : 'negative'}>{money(opportunity.expectedPnl)}</td>
                   <td className={opportunity.expectedReturnOnRisk >= 0 ? 'positive' : 'negative'}>{percent(opportunity.expectedReturnOnRisk)}</td>
                   <td>{optionalPercent(opportunity.probabilityTarget)} / {optionalPercent(opportunity.probabilityStop)}</td>
                   <td>{money(opportunity.maxLoss)}</td>
                   <td>{opportunity.liquidityScore.toFixed(0)}</td>
                   <td>{fillRisk(opportunity.fillUncertainty)}</td>
-                  <td><span className="strategy-authority-chip">{opportunity.calibratedProbabilityProfit === null ? 'UNCALIBRATED' : opportunity.authorityLevel}</span></td>
+                  <td><span className="strategy-authority-chip">{opportunity.authorityLevel}</span></td>
                 </tr>
               ) : (
                 <tr className="unavailable" key={kind}><td><span className="strategy-direction">{label}</span></td><td colSpan={11}>Current evidence did not produce this ranking.</td></tr>
@@ -132,7 +132,7 @@ function qualificationLabel(value: NonNullable<StrategyOpportunityView['tradeQua
 
 function bestForLens(opportunities: StrategyOpportunityView[], lens: StrategyLens): StrategyOpportunityView | undefined {
   const metric = (item: StrategyOpportunityView) => {
-    if (lens === 'POP') return item.modeledProbabilityProfit
+    if (lens === 'DIRECTION') return (item.probabilityTarget ?? 0) - (item.probabilityStop ?? 0)
     if (lens === 'EV') return item.expectedPnl
     if (lens === 'RISK') return item.expectedReturnOnRisk
     return item.rankingScore
@@ -141,7 +141,7 @@ function bestForLens(opportunities: StrategyOpportunityView[], lens: StrategyLen
 }
 
 function lensLabel(lens: StrategyLens): string {
-  if (lens === 'POP') return 'modeled POP'
+  if (lens === 'DIRECTION') return 'directional edge'
   if (lens === 'EV') return 'expected value'
   if (lens === 'RISK') return 'risk efficiency'
   return 'balanced'

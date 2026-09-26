@@ -61,7 +61,7 @@ function StrategyDecision({ opportunity }: { opportunity: StrategyOpportunityVie
       <h3>{opportunity.legs.map((leg) => `${leg.action === 'BUY' ? '+' : '−'}${leg.strike.toFixed(1)}${leg.side[0]}`).join(' / ')}</h3>
       <p>{opportunity.expiration} · {opportunity.authorityLevel.replaceAll('_', ' ')}</p>
       <div className="decision-metric-grid">
-        <Metric label={opportunity.calibratedProbabilityProfit === null ? 'Modeled POP' : 'Calibrated POP'} value={percent(opportunity.calibratedProbabilityProfit ?? opportunity.modeledProbabilityProfit)} />
+        <Metric label="Directional edge" value={percent((opportunity.probabilityTarget ?? 0) - (opportunity.probabilityStop ?? 0))} positive={(opportunity.probabilityTarget ?? 0) > (opportunity.probabilityStop ?? 0)} />
         <Metric label="Expected P&L" value={money(opportunity.expectedPnl)} positive={opportunity.expectedPnl > 0} />
         <Metric label="EV / risk" value={percent(opportunity.expectedReturnOnRisk)} positive={opportunity.expectedReturnOnRisk > 0} />
         <Metric label="Max risk" value={money(opportunity.maxLoss)} />
@@ -88,7 +88,7 @@ function StrategyDecision({ opportunity }: { opportunity: StrategyOpportunityVie
       {opportunity.tradeQualification && <div className="qualification-checks">
         {opportunity.tradeQualification.checks.map((check) => <span key={check.key} className={`qualification-check check-${check.status.toLowerCase()}`} title={check.summary}>{check.key.replaceAll('_', ' ')}</span>)}
       </div>}
-      <span className="authority-chip">{opportunity.calibratedProbabilityProfit === null ? 'UNCALIBRATED' : opportunity.authorityLevel}</span>
+      <span className="authority-chip">{opportunity.authorityLevel}</span>
     </section>
   )
 }
@@ -98,9 +98,8 @@ function signed(value: number, digits: number): string {
 }
 
 function PositionDecision({ position }: { position: PositionView }) {
-  const delta = position.entryProbabilityProfit !== null && position.entryProbabilityProfit !== undefined
-    && position.currentProbabilityProfit !== null && position.currentProbabilityProfit !== undefined
-    ? position.currentProbabilityProfit - position.entryProbabilityProfit
+  const directionalEdge = position.probabilityTargetBeforeStop != null && position.probabilityStopBeforeTarget != null
+    ? position.probabilityTargetBeforeStop - position.probabilityStopBeforeTarget
     : null
   return (
     <section className={`decision-card position-decision manager-${position.managerAction.toLowerCase().replace('_', '-')}`}>
@@ -109,11 +108,11 @@ function PositionDecision({ position }: { position: PositionView }) {
       <div className="decision-metric-grid">
         <Metric label="Open P&L" value={money(position.unrealizedPnl)} positive={(position.unrealizedPnl ?? 0) > 0} />
         <Metric label="Return / risk" value={percent(position.returnOnRisk)} positive={(position.returnOnRisk ?? 0) > 0} />
-        <Metric label="Entry POP" value={percent(position.entryProbabilityProfit ?? null)} />
-        <Metric label="Current POP" value={percent(position.currentProbabilityProfit ?? null)} />
+        <Metric label="Target first" value={percent(position.probabilityTargetBeforeStop ?? null)} />
+        <Metric label="Stop first" value={percent(position.probabilityStopBeforeTarget ?? null)} />
       </div>
       <dl>
-        <Row label="POP change" value={delta === null ? '—' : `${delta >= 0 ? '+' : ''}${(delta * 100).toFixed(1)} pts`} />
+        <Row label="Directional edge" value={directionalEdge === null ? '—' : `${directionalEdge >= 0 ? '+' : ''}${(directionalEdge * 100).toFixed(1)} pts`} />
         <Row label="Target / stop" value={`${percent(position.probabilityTargetBeforeStop ?? null)} / ${percent(position.probabilityStopBeforeTarget ?? null)}`} />
         <Row label="Entry / mark" value={`${money(position.entryValue)} / ${money(position.markValue)}`} />
         <Row label="Mark age" value={position.freshnessMs === null ? '—' : `${position.freshnessMs}ms`} />
@@ -128,8 +127,8 @@ function PairDecision({ pair, horizon }: { pair: ContractPairView; horizon: numb
     <section className="decision-card pair-decision">
       <header><span>Selected alternatives</span><b>{horizon ?? '—'}m</b></header>
       <h3>{pair.call.strike.toFixed(1)}C / {pair.put.strike.toFixed(1)}P</h3>
-      <div className="decision-side call"><span>CALL</span><strong>{percent(pair.call.pProfitAtHorizonAfterCost)}</strong><small>EV {money(pair.call.expectedPnl)} · Δ {pair.call.delta.toFixed(2)}</small></div>
-      <div className="decision-side put"><span>PUT</span><strong>{percent(pair.put.pProfitAtHorizonAfterCost)}</strong><small>EV {money(pair.put.expectedPnl)} · Δ {pair.put.delta.toFixed(2)}</small></div>
+      <div className="decision-side call"><span>CALL TARGET FIRST</span><strong>{percent(pair.call.pTargetBeforeStopAfterCost)}</strong><small>EV {money(pair.call.expectedPnl)} · Δ {pair.call.delta.toFixed(2)}</small></div>
+      <div className="decision-side put"><span>PUT TARGET FIRST</span><strong>{percent(pair.put.pTargetBeforeStopAfterCost)}</strong><small>EV {money(pair.put.expectedPnl)} · Δ {pair.put.delta.toFixed(2)}</small></div>
       <dl>
         <Row label="Call quote / Greeks" value={`${pair.call.quoteAgeSeconds.toFixed(1)}s / ${pair.call.greeksAgeSeconds.toFixed(1)}s`} />
         <Row label="Put quote / Greeks" value={`${pair.put.quoteAgeSeconds.toFixed(1)}s / ${pair.put.greeksAgeSeconds.toFixed(1)}s`} />
@@ -158,7 +157,7 @@ function StructureAdviceCard({ advice }: { advice: ForecastStructureAdviceView }
         <Row label="P↑ / edge" value={`${percent(advice.servedEvidence.probabilityUp)} / ${percent(advice.servedEvidence.directionEdge)}`} />
         <Row label="Touch up / down" value={`${percent(advice.servedEvidence.upsideTouch)} / ${percent(advice.servedEvidence.downsideTouch)}`} />
         <Row label="Alternate" value={advice.alternateKind ? advice.alternateKind.replaceAll('_', ' ') : '—'} />
-        <Row label="Selector" value={advice.advisedKind === 'NONE' ? 'No SIM family' : 'Cycle MATCH then EV/POP/RoR'} />
+        <Row label="Selector" value={advice.advisedKind === 'NONE' ? 'No SIM family' : 'Cycle MATCH then edge/EV/RoR'} />
       </dl>
       {advice.reasonCodes.length > 0 && (
         <div className="reason-list">{advice.reasonCodes.slice(0, 6).map((reason) => <span key={reason}>{reason.replaceAll('_', ' ')}</span>)}</div>

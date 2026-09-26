@@ -119,8 +119,6 @@ export function DailyPnlLauncher({ view }: { view: PredictiveTradeView }) {
                       <span role="columnheader" className="numeric">Mark / exit</span>
                       <span role="columnheader" className="numeric">P&amp;L</span>
                       <span role="columnheader" className="numeric">R / risk</span>
-                      <span role="columnheader" className="numeric">Entry POP</span>
-                      <span role="columnheader" className="numeric">Now POP</span>
                       <span role="columnheader" className="numeric">Held</span>
                       <span role="columnheader" aria-label="Expand trade" />
                     </div>
@@ -184,7 +182,6 @@ function SummaryMetric({ label: name, value, detail, tone: metricTone = '', feat
 function DailyTrade({ trade, position, index }: { trade: ResearchTradeView; position?: PositionView; index: number }) {
   const displayedPnl = trade.pnl_micros === null ? position?.unrealizedPnl ?? null : trade.pnl_micros / 1_000_000
   const displayedReturn = trade.return_on_defined_risk ?? position?.returnOnRisk ?? null
-  const currentPop = trade.exit_probability_profit ?? position?.currentProbabilityProfit ?? null
   const markOrExit = trade.status === 'CLOSED'
     ? dollarsFromMicros(trade.exit_cash_flow_micros)
     : money(position?.markValue ?? null)
@@ -203,8 +200,6 @@ function DailyTrade({ trade, position, index }: { trade: ResearchTradeView; posi
         <span role="cell" className="numeric">{markOrExit}</span>
         <strong role="cell" className={`numeric daily-trade-sheet-pnl ${tone(displayedPnl)}`}>{money(displayedPnl)}</strong>
         <span role="cell" className={`numeric ${tone(displayedReturn)}`}>{percent(displayedReturn)}</span>
-        <span role="cell" className="numeric">{percent(trade.entry_probability_profit)}</span>
-        <span role="cell" className="numeric">{percent(currentPop)}</span>
         <span role="cell" className="numeric">{duration(trade.duration_seconds)}</span>
         <span role="cell" className="daily-trade-expand" aria-hidden="true">›</span>
       </summary>

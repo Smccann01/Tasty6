@@ -36,7 +36,7 @@ Chains refresh every 15 minutes by default, and reconnects restore the current s
 `--position-pins-file` reloads an atomically published open-symbol set on every mover frame and fails
 closed if configured input is missing or malformed. A replay or continuous read-only projection
 publishes exact captured contract IDs, sides, expirations, and strikes as `optionChain[]`. The UI
-renders those levels as **chain reference only** until fresh option-model evidence produces POP,
+renders those levels as **chain reference only** until fresh option-model evidence produces EV,
 expected value, Greeks, and P&L paths; it never manufactures missing strikes.
 
 ## Open-position contract
@@ -58,7 +58,7 @@ retains closed records in the evidence projection. It initially renders 100 rows
 bounded. Selecting an open row focuses the predictive chart on that trade: its leg strikes,
 after-cost return-on-risk history, target/stop, time progress, and any authoritative probability
 history. The browser explicitly waits when ongoing probability evidence is absent rather than
-deriving POP from the underlying move. LIVE positions may only be published from the isolated gateway's broker reconciliation.
+deriving trade economics from the underlying move. LIVE positions may only be published from the isolated gateway's broker reconciliation.
 Selecting the LIVE tab cannot arm or submit an order, and the exact `Trade-` ARM lease remains
 required for any write.
 

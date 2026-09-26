@@ -223,43 +223,12 @@ pub struct ScenarioOutcome {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CalibrationBucket {
-    pub predicted_lower_inclusive: f64,
-    pub predicted_upper_exclusive: f64,
-    pub observed_success: f64,
-    pub sample_size: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CalibrationCurve {
-    pub calibration_version: String,
-    pub buckets: Vec<CalibrationBucket>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CalibrationResult {
-    pub calibration_version: String,
-    pub raw_probability_profit: f64,
-    pub calibrated_probability_profit: f64,
-    pub historical_sample_size: u64,
-    pub absolute_calibration_error: f64,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PnlQuantiles {
     pub p05_micros: i64,
     pub p25_micros: i64,
     pub p50_micros: i64,
     pub p75_micros: i64,
     pub p95_micros: i64,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PayoffZoneProbabilities {
-    pub max_profit: f64,
-    pub profit_below_max: f64,
-    pub loss_above_max_loss: f64,
-    pub max_loss: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -272,26 +241,22 @@ pub struct SpreadEvaluation {
     pub authority_level: EvidenceAuthorityLevel,
     pub expected_pnl_micros: f64,
     pub median_pnl_micros: i64,
-    pub probability_profit: f64,
     pub probability_target: f64,
     pub probability_stop: f64,
     pub probability_invalidation: f64,
     pub probability_time_exit: f64,
     pub probability_max_profit: f64,
     pub probability_max_loss: f64,
-    pub payoff_zones: PayoffZoneProbabilities,
     pub pnl_quantiles: PnlQuantiles,
     pub expected_shortfall_05_micros: f64,
     pub expected_return_on_risk: f64,
     pub downside_adjusted_expectancy: Option<f64>,
-    pub calibration: Option<CalibrationResult>,
     pub outcomes: Vec<ScenarioOutcome>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RankingWeights {
     pub expected_value: f64,
-    pub probability_profit: f64,
     pub return_on_risk: f64,
     pub target_probability: f64,
     pub tail_risk_penalty: f64,
@@ -301,14 +266,11 @@ pub struct RankingWeights {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RankingPolicy {
-    pub minimum_calibrated_probability_profit: f64,
     pub minimum_expected_pnl_micros: f64,
     pub minimum_return_on_risk: f64,
     pub minimum_liquidity_score: f64,
     pub maximum_loss_micros: i64,
     pub maximum_fill_uncertainty_micros: i64,
-    pub minimum_calibration_samples: u64,
-    pub maximum_calibration_error: f64,
     pub weights: RankingWeights,
     pub policy_version: String,
 }
@@ -316,13 +278,11 @@ pub struct RankingPolicy {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RankedComponentValues {
     pub normalized_expected_value: f64,
-    pub calibrated_probability_profit: f64,
     pub normalized_return_on_risk: f64,
     pub target_probability: f64,
     pub normalized_tail_risk: f64,
     pub normalized_fill_uncertainty: f64,
     pub normalized_liquidity_penalty: f64,
-    pub calibration_confidence: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -345,7 +305,6 @@ pub struct SpreadRankings {
     pub eligible_candidate_ids: Vec<CandidateId>,
     pub rejected: Vec<RankingRejection>,
     pub pareto_frontier: Vec<CandidateId>,
-    pub highest_pop: Option<CandidateId>,
     pub highest_expected_value: Option<CandidateId>,
     pub best_risk_efficiency: Option<CandidateId>,
     pub best_downside_adjusted: Option<CandidateId>,
@@ -364,7 +323,6 @@ pub struct CandidateRunInput {
     pub generation_config: SpreadGenerationConfig,
     pub scenario_set: ScenarioSet,
     pub exit_policy: ExitPolicy,
-    pub calibration_curve: Option<CalibrationCurve>,
     pub ranking_policy: RankingPolicy,
 }
 

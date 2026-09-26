@@ -13,8 +13,6 @@ const opportunity: StrategyOpportunityView = {
   kind: 'LONG_CALL',
   expiration: '2026-09-18',
   legs: [{ contractId: 'SPY-C763', action: 'BUY', side: 'CALL', strike: 763, quantity: 1 }],
-  modeledProbabilityProfit: 0.625,
-  calibratedProbabilityProfit: null,
   probabilityTarget: 0.4,
   probabilityStop: null,
   expectedPnl: 24.5,
@@ -24,16 +22,16 @@ const opportunity: StrategyOpportunityView = {
   maxProfit: null,
   liquidityScore: 92,
   fillUncertainty: 10,
-  rankingLabels: ['BEST_BALANCED', 'HIGHEST_POP', 'HIGHEST_EXPECTED_VALUE', 'BEST_RISK_EFFICIENCY'],
+  rankingLabels: ['BEST_BALANCED', 'BEST_DIRECTIONAL_EDGE', 'HIGHEST_EXPECTED_VALUE', 'BEST_RISK_EFFICIENCY'],
   rankingScore: 0.88,
   rankingPolicyVersion: 'strategy_opportunity_balanced_v1',
 }
 
 describe('StrategyRibbon', () => {
-  it('labels uncalibrated modeled probabilities and preserves strategy families', () => {
+  it('shows directional evidence and preserves strategy families', () => {
     render(<StrategyRibbon opportunities={[opportunity]} selectedStrategyKey={opportunity.strategyKey} onSelect={() => undefined} />)
-    expect(screen.getByText('Modeled POP')).toBeInTheDocument()
-    expect(screen.getByText('UNCALIBRATED')).toBeInTheDocument()
+    expect(screen.getByText('Directional edge')).toBeInTheDocument()
+    expect(screen.getByText('SCENARIO_EVALUATED')).toBeInTheDocument()
     expect(screen.getByText('Best Long call · balanced')).toBeInTheDocument()
     expect(screen.getByText('Bear call credit')).toBeInTheDocument()
   })
@@ -48,6 +46,6 @@ describe('StrategyRibbon', () => {
   it('fails closed when strategy evidence is absent', () => {
     render(<StrategyRibbon opportunities={[]} selectedStrategyKey={null} onSelect={() => undefined} />)
     expect(screen.getByText('No authoritative forecast expression yet')).toBeInTheDocument()
-    expect(screen.queryByText(/modeled pop/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/directional edge/i)).not.toBeInTheDocument()
   })
 })

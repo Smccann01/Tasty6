@@ -210,7 +210,7 @@ function AttackCard({ attack }: { attack: NonNullable<PredictiveTradeView['waveC
   return (
     <div className="wave-attack-card">
       <div><span>Selected attack</span><strong>{attack.kind.replaceAll('_', ' ')}</strong><small>{legs} · {attack.expiration}</small></div>
-      <SummaryMetric label="Modeled POP" value={percent(attack.modeledProbabilityProfit)} />
+      <SummaryMetric label="Directional edge" value={percent((attack.probabilityTarget ?? 0) - (attack.probabilityStop ?? 0))} />
       <SummaryMetric label="Expected P&L" value={signedMoney(attack.expectedPnl)} tone={attack.expectedPnl >= 0 ? 'up' : 'down'} />
       <SummaryMetric label="EV / risk" value={percent(attack.expectedReturnOnRisk)} tone={attack.expectedReturnOnRisk >= 0 ? 'up' : 'down'} />
       <SummaryMetric label="Max risk" value={money(attack.maxLoss)} />

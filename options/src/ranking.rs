@@ -54,7 +54,6 @@ pub fn rank_spreads(
             .collect(),
         rejected,
         pareto_frontier,
-        highest_pop: maximum_by(&eligible, calibrated_pop),
         highest_expected_value: maximum_by(&eligible, |evaluation| evaluation.expected_pnl_micros),
         best_risk_efficiency: maximum_by(&eligible, |evaluation| {
             evaluation.expected_return_on_risk
@@ -69,13 +68,6 @@ pub fn rank_spreads(
 
 fn rejection_reasons(evaluation: &SpreadEvaluation, policy: &RankingPolicy) -> Vec<String> {
     let mut reasons = Vec::new();
-    let Some(calibration) = &evaluation.calibration else {
-        reasons.push("CALIBRATION_MISSING".to_owned());
-        return reasons;
-    };
-    if calibration.calibrated_probability_profit < policy.minimum_calibrated_probability_profit {
-        reasons.push("CALIBRATED_POP_BELOW_LIMIT".to_owned());
-    }
     if evaluation.expected_pnl_micros < policy.minimum_expected_pnl_micros {
         reasons.push("EXPECTED_PNL_BELOW_LIMIT".to_owned());
     }
@@ -91,27 +83,19 @@ fn rejection_reasons(evaluation: &SpreadEvaluation, policy: &RankingPolicy) -> V
     if evaluation.candidate.fill_uncertainty_micros > policy.maximum_fill_uncertainty_micros {
         reasons.push("FILL_UNCERTAINTY_ABOVE_LIMIT".to_owned());
     }
-    if calibration.historical_sample_size < policy.minimum_calibration_samples {
-        reasons.push("CALIBRATION_SAMPLE_BELOW_LIMIT".to_owned());
-    }
-    if calibration.absolute_calibration_error > policy.maximum_calibration_error {
-        reasons.push("CALIBRATION_ERROR_ABOVE_LIMIT".to_owned());
-    }
     reasons
 }
 
 fn dominates(left: &SpreadEvaluation, right: &SpreadEvaluation) -> bool {
     let left_tail = tail_loss(left);
     let right_tail = tail_loss(right);
-    let all_at_least_as_good = calibrated_pop(left) >= calibrated_pop(right)
-        && left.expected_pnl_micros >= right.expected_pnl_micros
+    let all_at_least_as_good = left.expected_pnl_micros >= right.expected_pnl_micros
         && left.expected_return_on_risk >= right.expected_return_on_risk
         && left.probability_target >= right.probability_target
         && left_tail <= right_tail
         && left.candidate.fill_uncertainty_micros <= right.candidate.fill_uncertainty_micros
         && left.candidate.liquidity_score >= right.candidate.liquidity_score;
-    let one_strictly_better = calibrated_pop(left) > calibrated_pop(right)
-        || left.expected_pnl_micros > right.expected_pnl_micros
+    let one_strictly_better = left.expected_pnl_micros > right.expected_pnl_micros
         || left.expected_return_on_risk > right.expected_return_on_risk
         || left.probability_target > right.probability_target
         || left_tail < right_tail
@@ -142,19 +126,8 @@ fn balanced_scores(eligible: &[&SpreadEvaluation], policy: &RankingPolicy) -> Ve
         .iter()
         .enumerate()
         .map(|(index, evaluation)| {
-            let calibration = evaluation
-                .calibration
-                .as_ref()
-                .expect("eligible evaluations always have calibration");
-            let calibration_confidence = if policy.maximum_calibration_error == 0.0 {
-                1.0
-            } else {
-                (1.0 - calibration.absolute_calibration_error / policy.maximum_calibration_error)
-                    .clamp(0.0, 1.0)
-            };
             let components = RankedComponentValues {
                 normalized_expected_value: normalize(expected_values[index], &expected_values),
-                calibrated_probability_profit: calibration.calibrated_probability_profit,
                 normalized_return_on_risk: normalize(return_on_risk[index], &return_on_risk),
                 target_probability: evaluation.probability_target,
                 normalized_tail_risk: normalize(tail_risks[index], &tail_risks),
@@ -164,16 +137,11 @@ fn balanced_scores(eligible: &[&SpreadEvaluation], policy: &RankingPolicy) -> Ve
                 ),
                 normalized_liquidity_penalty: 1.0
                     - (evaluation.candidate.liquidity_score / 100.0).clamp(0.0, 1.0),
-                calibration_confidence,
             };
             let mut contributions = BTreeMap::new();
             contributions.insert(
                 "expected_value".to_owned(),
                 policy.weights.expected_value * components.normalized_expected_value,
-            );
-            contributions.insert(
-                "probability_profit".to_owned(),
-                policy.weights.probability_profit * components.calibrated_probability_profit,
             );
             contributions.insert(
                 "return_on_risk".to_owned(),
@@ -195,7 +163,7 @@ fn balanced_scores(eligible: &[&SpreadEvaluation], policy: &RankingPolicy) -> Ve
                 "liquidity_penalty".to_owned(),
                 -policy.weights.liquidity_penalty * components.normalized_liquidity_penalty,
             );
-            let total = contributions.values().sum::<f64>() * calibration_confidence;
+            let total = contributions.values().sum::<f64>();
             BalancedScore {
                 candidate_id: evaluation.candidate.candidate_id,
                 total,
@@ -223,13 +191,6 @@ fn maximum_by(
         .map(|evaluation| evaluation.candidate.candidate_id)
 }
 
-fn calibrated_pop(evaluation: &SpreadEvaluation) -> f64 {
-    evaluation
-        .calibration
-        .as_ref()
-        .map_or(0.0, |calibration| calibration.calibrated_probability_profit)
-}
-
 fn tail_loss(evaluation: &SpreadEvaluation) -> f64 {
     (-evaluation.expected_shortfall_05_micros).max(0.0)
 }
@@ -253,7 +214,6 @@ fn normalize(value: f64, values: &[f64]) -> f64 {
 fn validate_policy(policy: &RankingPolicy) -> Result<(), RankingError> {
     let weights = [
         policy.weights.expected_value,
-        policy.weights.probability_profit,
         policy.weights.return_on_risk,
         policy.weights.target_probability,
         policy.weights.tail_risk_penalty,
@@ -261,16 +221,12 @@ fn validate_policy(policy: &RankingPolicy) -> Result<(), RankingError> {
         policy.weights.liquidity_penalty,
     ];
     if policy.policy_version.trim().is_empty()
-        || !policy.minimum_calibrated_probability_profit.is_finite()
-        || !(0.0..=1.0).contains(&policy.minimum_calibrated_probability_profit)
         || !policy.minimum_expected_pnl_micros.is_finite()
         || !policy.minimum_return_on_risk.is_finite()
         || !policy.minimum_liquidity_score.is_finite()
         || !(0.0..=100.0).contains(&policy.minimum_liquidity_score)
         || policy.maximum_loss_micros <= 0
         || policy.maximum_fill_uncertainty_micros < 0
-        || !policy.maximum_calibration_error.is_finite()
-        || !(0.0..=1.0).contains(&policy.maximum_calibration_error)
         || weights
             .iter()
             .any(|weight| !weight.is_finite() || *weight < 0.0)

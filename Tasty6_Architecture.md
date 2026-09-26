@@ -218,7 +218,7 @@ are retained together. These evidence sets answer different questions and must n
 11. `TastyCast` forecast quality means causal data/model consistency, not profitable edge. The
     served ensemble includes deterministic boosted and temporal members, while V4 challenger
     families remain separately identified research evidence. Interval calibration does not
-    calibrate probability-up, option POP, or trading expectancy.
+    calibrate probability-up or trading expectancy.
 12. Wave software is integrated, but no representative identical-opportunity M18 campaign has
     qualified it. No governed Wave SIM activation or Wave position-manager promotion is claimed;
     without current matching evidence the UI must show `awaiting causal evidence`.
@@ -380,7 +380,7 @@ live tastytrade feed
   → contract/spread distributions
   → bounded candidate selector
   → deterministic atomic simulated exchange
-  → managed positions + subscription pins + current POP
+  → managed positions + subscription pins + directional path state
   → in-progress unvalidated session research
   → continuously published UI views
 ```
@@ -877,7 +877,7 @@ horizon outcomes (raw P(up) retained). Interval conformal still never promotes a
 members stay raw. Signal invalidation on open SIM positions arms only after a post-fill valid
 forecast mark, then a later flip; lingering ABSTAIN through the grace window does not dump the
 trade. SIM structure advice is credit-first for both strong and moderate archetypes. Modeled option
-POP is shrunk or mapped through `TASTY6_SIM_POP_CALIBRATION_V1` before `consider()`. Stops require
+Directional target/stop events feed `consider()`. Stops require
 two consecutive marks and do not fire during invalidation grace. Daily SIM loss is seeded from the
 research ledger so a restart does not reset the $500 cap.
 Its 15-second cadence is deliberately slower than market ingestion; newest observations update
@@ -935,8 +935,8 @@ Two hard invariants apply before publication:
 
 The session engine maps the broker's captured real strikes onto the surface using monotone
 interpolation. It never invents a strike and never extrapolates beyond the modeled `3σ` boundary.
-The UI Strike Map and chart annotations call the result **touch probability**, never option POP.
-Option POP still requires a fresh quote, Greeks, common `ScenarioSet`, option repricing, costs, and
+The UI Strike Map and chart annotations call the result **touch probability**. Trade economics
+require a fresh quote, Greeks, common `ScenarioSet`, option repricing, costs, and
 exit policy.
 
 The sidecar observes the actual intrahorizon stream for every published standardized barrier and
@@ -1070,10 +1070,8 @@ option modeling uses `OptionModelPolicy::live_sim` (20s quotes / 900s Greeks, `a
 because DXLink Greeks are sparse; option stream subscriptions are Quote+Greeks only. Scenario exits
 match live marks: 90s grace, two-step stop confirmation, profit-target cash capped at max profit
 (`target30_stop20_grace90_confirm2_v1`). `consider()` ranks target-vs-stop instead of hard-rejecting
-when P(target) is not strictly greater than P(stop); EV, POP, RoR, family, and teacher floors still
-gate new SIM entries. `TASTY6_SIM_POP_CALIBRATION_V1` curves from
-`fit_sim_pop_curve` keep empty low-POP bins (Laplace 0.5 prior, sample size 0); those bins do not
-invalidate the curve or skip spread evaluation. This is
+when P(target) is not strictly greater than P(stop); EV, RoR, family, and teacher floors still
+gate new SIM entries. Missing directional event evidence does not skip spread evaluation. This is
 how the system can later compare forecast-aligned trades with rejected/counterfactual populations
 without allowing the control population to become execution authority.
 
@@ -1104,7 +1102,7 @@ Authority is `SHADOW_STRUCTURE_ADVICE_NO_EXECUTION_AUTHORITY`. A strike-map disa
 direction adds `FORECAST_STRIKE_MAP_DISAGREES` and does not flip the family. Optional `v4Notes`
 from A4 competing-risk and A5 IV are research text; they cannot change `advisedKind`, prune, or
 open LIVE. The Decision rail always renders this card when present. Expressions prefer an existing
-row of the advised family and otherwise keep `BEST_BALANCED`. The browser never computes POP or EV
+row of the advised family and otherwise keep `BEST_BALANCED`. The browser never computes path probabilities or EV
 from advice.
 
 V1 forecasts terminal direction and quantile destination. The sidecar labels realized
@@ -1173,13 +1171,13 @@ idempotently, joins them to matured barrier outcomes, and bounds the retained po
 prune rate, remote-barrier/false-prune counterfactuals, rejected positive modeled EV, and estimated
 scenario evaluations saved. A separate research-only simulator retains two named lane schemas.
 `COMPATIBILITY` samples at most two compatibility-rejected spreads per accepted forecast. The
-former `ADMISSION_EXPLORATION` lane sampled candidates blocked only by the calibrated-POP floor;
+former `ADMISSION_EXPLORATION` lane sampled candidates blocked by a retired admission metric;
 new sampling into that lane is retired under the directional-breakout policy, while retained
 outcomes remain readable for historical analysis. `COMPATIBILITY` uses the conservative fill/fee
 model and fixed target/stop/time exits and journals completed outcomes to
 `compatibility-counterfactuals.t6j` as `COUNTERFACTUAL_RESEARCH_TRADE_OUTCOME`. Their exchange,
 manager, limits, counters, and journal are isolated from operating SIM and Daily P&L. The compiler
-retains at most 100,000 such outcomes with entry raw/calibrated POP, modeled/stressed EV, return on
+retains at most 100,000 such outcomes with modeled/stressed EV, return on
 risk, liquidity, fill uncertainty, horizon, and regime. These are bounded deterministic samples,
 not the complete rejected population.
 
@@ -1188,7 +1186,7 @@ It reports global, structure, structure × horizon, and structure × horizon × 
 shrinks sparse segments toward the global population, and includes a conservative 95% lower edge
 bound. `REVIEW_ELIGIBLE` requires at least 100 outcomes across five trading days and a positive
 lower bound. The artifact is `SHADOW_ONLY_NO_EXECUTION_AUTHORITY`: it cannot alter
-directional-breakout SIM admission or self-promote a setup. Modeled POP remains an outcome feature
+directional-breakout SIM admission or self-promote a setup. Completed trade outcomes
 only.
 
 `tasty6-compatibility-qualify` creates the only accepted promotion artifact. SOFT requires at least
@@ -1455,15 +1453,15 @@ contracts but marked all unavailable because Greeks were 174–208 seconds old. 
 
 [`options/src/generator.rs`](options/src/generator.rs) generates bull call debit, bull put credit, bear put debit, and bear call credit verticals. A spread is one atomic candidate with same-expiration coherent legs, valid authority/prices/multiplier, and bounded width/risk.
 
-[`options/src/evaluator.rs`](options/src/evaluator.rs) reprices both legs on versioned underlying/IV/time paths, applies costs, and runs path-first target/stop/invalidation/time exits. Evidence includes raw/calibrated POP, target/stop/invalidation/time probabilities, max-profit/max-loss mass, expected/median P&L, P05/P25/P50/P75/P95, 5% expected shortfall, max risk/reward, return on risk, payoff-zone mass, liquidity, fill uncertainty, and all policy versions.
+[`options/src/evaluator.rs`](options/src/evaluator.rs) reprices both legs on versioned underlying/IV/time paths, applies costs, and runs path-first target/stop/invalidation/time exits. Evidence includes target/stop/invalidation/time probabilities, max-profit/max-loss mass, expected/median P&L, P05/P25/P50/P75/P95, 5% expected shortfall, max risk/reward, return on risk, liquidity, fill uncertainty, and all policy versions.
 
-[`options/src/ranking.rs`](options/src/ranking.rs) applies hard gates first, preserves rejection reasons, computes Pareto efficiency, and names highest-POP, highest-EV, best-risk-efficiency, and balanced candidates. The optimizer returns distributions; ranking policy chooses a view.
+[`options/src/ranking.rs`](options/src/ranking.rs) applies hard gates first, preserves rejection reasons, computes Pareto efficiency, and names best-directional-edge, highest-EV, best-risk-efficiency, and balanced candidates. The optimizer returns distributions; ranking policy chooses a view.
 
 ### 11.5 UI integration truth
 
 The TypeScript contract in [`ui/src/domain/view.ts`](ui/src/domain/view.ts) supports modeled contracts and spreads. The chart can render one neutral underlying forecast and separate call/put **P&L** fans on a right-side P&L axis.
 
-[`options/src/ui_projection.rs`](options/src/ui_projection.rs) projects paired calls/puts from one frozen ScenarioSet. It calculates after-cost horizon POP, expected P&L/return, target-before-stop probability, weighted P10/P25/P50/P75/P90 paths, quote/Greek ages, authority, versions, and breakeven. It rejects research-only stale input. Expiration POP is deliberately `null` unless a future engine models the actual expiration horizon; horizon POP is never relabeled as expiration POP.
+[`options/src/ui_projection.rs`](options/src/ui_projection.rs) projects paired calls/puts from one frozen ScenarioSet. It calculates expected P&L/return, target-before-stop probability, weighted P10/P25/P50/P75/P90 paths, quote/Greek ages, authority, versions, and breakeven. It rejects research-only stale input.
 
 [`apps/tasty6-option-model/src/main.rs`](apps/tasty6-option-model/src/main.rs) can emit this strict contract projection, and [`apps/tasty6-replay/src/main.rs`](apps/tasty6-replay/src/main.rs) attaches it only when prediction and snapshot lineage exactly match the selected UI forecast. The complete simulation pipeline wires both outputs.
 
@@ -1482,23 +1480,23 @@ percentage axis; expected P&L remains dollars.
 read-only `strategyOpportunities[]` projection. It combines long-call/long-put contract evidence
 with bull-call debit, bull-put credit, bear-put debit, and bear-call credit evaluations generated
 from the **same** immutable ScenarioSet. Each record carries a stable `strategyKey`, a
-ScenarioSet-specific `opportunityId`, the authorizing `forecastAcceptanceId`, exact legs, modeled POP, optional calibrated POP,
+ScenarioSet-specific `opportunityId`, the authorizing `forecastAcceptanceId`, exact legs,
 target/stop probabilities when available, EV, EV/max-risk, tail evidence when available, maximum
 risk/reward, liquidity, fill uncertainty, authority, and the versioned
 `strategy_opportunity_balanced_v1` ranking policy. The balanced score is an explicit normalized
-mixture of EV (35%), modeled POP (30%), return on risk (25%), and liquidity (10%). It is a display
+mixture of EV, directional edge, return on risk, and liquidity. It is a display
 ranking, not setup validation or order authority.
 
 The live session engine may evaluate bounded vertical candidates directly from the same fresh
 quotes, Greeks, exit policy, and ScenarioSet used for `contracts[]`, but it publishes new
 `strategyOpportunities[]` and `spreads[]` only when the parent forecast is accepted. Each published
 row carries the same acceptance ID. Nullable calibration fields remain `null`, authority is
-`SCENARIO_EVALUATED`, and the UI says `Modeled POP · UNCALIBRATED`. Forecast rejection therefore
+`SCENARIO_EVALUATED`. Forecast rejection therefore
 stops expression publication and new SIM selection without destroying counterfactual research
 evidence or weakening position management.
 
 [`ui/src/components/SpreadLab.tsx`](ui/src/components/SpreadLab.tsx) is a **viewer** of those
-published two-leg rows. It can show both legs, modeled or calibrated POP, EV, return on risk,
+published two-leg rows. It can show both legs, directional edge, EV, return on risk,
 target/stop, payoff-zone mass, and ranking tags. It cannot generate spreads, estimate missing
 economics, or place an order. When `spreads[]` is empty it displays the producer availability
 string (`NO_FRESH_SCENARIO_EVALUATION`, `FORECAST_ABSTAINED`, and similar) rather than a synthetic
@@ -1747,7 +1745,7 @@ limits); a new session loads that archive and merges it by immutable trade ID wi
 closed positions. `trades[]` and the leading completed-trade population therefore describe the same
 cross-session evidence set. Each trade carries its symbol, vertical legs,
 entry/exit timestamps and cash flows, realized or current marked P&L, outcome/exit trigger,
-entry/current POP, defined risk, fees, policy, and prediction/candidate lineage. Server-computed
+directional path state, defined risk, fees, policy, and prediction/candidate lineage. Server-computed
 `daily_summaries[]` groups those records by trading date and publishes filled/completed/open counts,
 wins/losses, win rate, realized P&L, expectancy, drawdown, and fees. The runtime adapter verifies
 ledger counts and daily realized P&L against the trade records before the UI accepts the projection;
@@ -1817,7 +1815,7 @@ portfolio value when marks or risk are missing.
 inspector. It keeps the current forecast, selected strategy, selected call/put pair, or selected
 open position visible while the lower dock changes tabs. Open-position evidence has priority,
 followed by an explicitly selected strategy and then the selected comparison pair. It exposes only
-published POP/EV/risk/Greeks/freshness fields and permanently states the read-only/no-broker-write
+published EV/risk/Greeks/freshness fields and permanently states the read-only/no-broker-write
 boundary. Below 1,250 px the rail moves under the chart; below 640 px it becomes one column. The
 primary chart therefore remains wider than supporting intelligence on workstation displays while
 all controls remain usable at tablet and phone widths.
@@ -1825,7 +1823,7 @@ all controls remain usable at tablet and phone widths.
 ### Strategy Opportunities ribbon
 
 [`StrategyRibbon.tsx`](ui/src/components/StrategyRibbon.tsx) is available in the `Expressions` dock
-tab immediately below the chart. It never prices a strategy or computes POP in the browser. It renders only
+tab immediately below the chart. It never prices a strategy or computes path events in the browser. It renders only
 validated `strategyOpportunities[]` records and fails closed with an explicit unavailable state
 when the forecast gate is missing/abstained or fresh quote/Greek/ScenarioSet authority is absent.
 
@@ -1837,13 +1835,13 @@ checks the weighted total and, for V1 producer payloads, requires every publishe
 spread to reference the same acceptance ID.
 
 The ribbon exposes six simultaneous strategy families: long call, long put, bull call debit, bull
-put credit, bear put debit, and bear call credit. The operator can select a `BALANCED`, `POP`, `EV`,
+put credit, bear put debit, and bear call credit. The operator can select a `BALANCED`, `DIRECTION`, `EV`,
 or `RISK` lens; the comparison matrix then displays the best current member of every family under
 that metric. Each row shows exact legs, expiration, shadow trade readiness, modeled or calibrated
-POP, EV, EV/risk, target/stop probabilities, maximum risk, liquidity, fill risk, and
+directional edge, EV, EV/risk, target/stop probabilities, maximum risk, liquidity, fill risk, and
 authority/calibration state.
 Unavailable families retain a labeled row instead of disappearing. `UNCALIBRATED` is displayed
-whenever calibrated POP is absent. Clicking a row preserves the stable `strategyKey` across
+with scenario authority. Clicking a row preserves the stable `strategyKey` across
 ScenarioSet refreshes and selects the matching chart pair when one exists. It does not create,
 stage, arm, or submit an order.
 
@@ -1878,9 +1876,9 @@ When an open position is selected, that position owns the chart rather than bein
 unrelated auto-scanned call/put pair. Orange shows its actual after-cost return-on-defined-risk
 history; BUY/SELL leg strikes, entry/current markers, and exact target/stop levels are overlaid.
 The maturity strip shows open P&L, return on risk, elapsed/time-stop progress, manager action, entry
-modeled POP, current modeled POP, target-before-stop, stop-before-target, and a causal probability
+target-before-stop, stop-before-target, directional edge, and a causal event
 sparkline only when those fields are authoritatively published. Missing position-level scenario
-evidence renders as `Awaiting position ScenarioSet updates`; the browser never estimates POP from
+evidence renders as `Awaiting position ScenarioSet updates`; the browser never estimates trade economics from
 price movement. Selecting a row in the position monitor changes the charted trade. Risk-required
 and management-blocked positions receive selection priority by default.
 
@@ -1916,7 +1914,7 @@ When only captured chain references exist, [`optionReferencePairs`](ui/src/domai
 builds bounded outward call/put display pairs by expiration around current spot. The chart shows one
 green call strike and one violet put strike together, with AUTO/LOCKED pair controls, while an
 explicit `OPTION P&L FANS UNAVAILABLE` notice states that fresh ScenarioSet evaluation is missing.
-Reference-only pairs contain no premium, breakeven, POP, EV, or P&L geometry, and the browser does
+Reference-only pairs contain no premium, breakeven, EV, or P&L geometry, and the browser does
 not derive any. The Pair Intelligence table keeps every reference labeled `CHAIN ONLY`. When no
 complete pair or no chain was captured, the UI states that condition instead of inventing strikes.
 
@@ -2185,7 +2183,7 @@ In dependency order:
    position manager, pins, probability refresh, and research ledger. Account for every rejection,
    expiry, fill, close, and lineage edge without using browser-derived economics.
 4. Accumulate enough causal sessions to evaluate TastyCast conformal coverage, direction
-   calibration, barrier/competing-risk skill, option/spread POP calibration, regime stability, and
+   calibration, barrier/competing-risk skill, regime stability, and
    after-cost expectancy. V4 A0–A5 controls remain frozen and separately scored; no challenger may
    silently replace an incumbent.
 5. Run the Wave M18 identical-opportunity campaign over representative chronological sessions.

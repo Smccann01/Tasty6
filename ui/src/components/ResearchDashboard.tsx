@@ -218,7 +218,7 @@ function DailyTrades({ date, summary, trades }: {
       </header>
       <div className="research-trades-scroll">
         <table className="research-trades-table">
-          <thead><tr><th>Opened</th><th>Symbol</th><th>Expression</th><th>Legs</th><th>Exit</th><th>Result</th><th>Realized / MTM</th><th>Return / risk</th><th>POP entry → exit</th><th>Held</th><th>Audit</th></tr></thead>
+          <thead><tr><th>Opened</th><th>Symbol</th><th>Expression</th><th>Legs</th><th>Exit</th><th>Result</th><th>Realized / MTM</th><th>Return / risk</th><th>Held</th><th>Audit</th></tr></thead>
           <tbody>{trades.map((trade) => <TradeRow key={trade.trade_id} trade={trade} />)}</tbody>
         </table>
       </div>
@@ -242,7 +242,6 @@ function TradeRow({ trade }: { trade: ResearchTradeView }) {
       <td><span className={`trade-result result-${trade.result.toLowerCase()}`}>{trade.result}</span></td>
       <td className={pnlTone}>{trade.pnl_micros === null ? '—' : dollarsFromMicros(trade.pnl_micros)}</td>
       <td>{percent(trade.return_on_defined_risk)}</td>
-      <td>{percent(trade.entry_probability_profit)} → {percent(trade.exit_probability_profit)}</td>
       <td>{duration(trade.duration_seconds)}</td>
       <td>
         <details className="trade-audit">

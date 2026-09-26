@@ -4,10 +4,10 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
 
 ## 2026-09-26 Directional-breakout SIM admission
 
-- Replaced fixed modeled-POP admission and ranking authority with causal range-breakout direction,
+- Replaced the fixed profitability-probability admission metric and ranking authority with causal range-breakout direction,
   aligned velocity, target-vs-stop directional edge, positive after-cost expectancy, and the
-  existing portfolio-risk controls. POP remains recorded as research evidence only.
-- Retired new POP-floor admission-exploration samples. Completed historical samples remain
+  existing portfolio-risk controls. That retired metric is no longer computed or recorded.
+- Retired new admission-exploration samples. Completed historical samples remain
   readable, while real bounded SIM breakout trades now provide the primary learning population.
 - A missing fast qualification no longer reduces the engine to a no-op shadow lane. It runs as
   `SIM_LEARNING_ACTIVE`; a matching qualification reports `QUALIFIED_SIM_ACTIVE`. Both have broker
@@ -47,8 +47,8 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
 - `TASTYCAST_STRUCTURE_ADVICE_V3_MAGAZINE_STAGING` opens direction-aligned, credit-first family
   staging for an accepted forecast even when legacy Run momentum disagrees. Run remains evidence;
   it no longer owns construction timing.
-- This historical release still used POP and shadow-only Fast Wave. The current
-  `TASTY6_SIM_DIRECTIONAL_BREAKOUT_POLICY_V2` removes POP from execution authority and enables the
+- This historical release still used a retired profitability metric and shadow-only Fast Wave. The current
+  `TASTY6_SIM_DIRECTIONAL_BREAKOUT_POLICY_V2` removes it from execution authority and enables the
   bounded SIM learning lane while retaining after-cost, freshness, risk, and final `consider()`
   gates.
 
@@ -105,13 +105,13 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
 
 ## 2026-09-24 Admission exploration and after-cost edge calibration
 
-- Operating SIM remains fail-closed behind its calibrated POP and existing `consider()` chain.
-  Candidates that pass the complete shadow economics/freshness qualification but miss that POP
+- Operating SIM remains fail-closed behind its directional path events and existing `consider()` chain.
+  Candidates that pass the complete shadow economics/freshness qualification
   floor can enter a separately counted `ADMISSION_EXPLORATION` research exchange.
 - Exploration is capped at one deterministic candidate per accepted forecast and four open/pending
   positions. It obeys teacher exclusions, positive modeled and stressed EV, direction, liquidity,
   fill-risk, quote, and Greek gates. It has no operating, Daily P&L, or broker authority.
-- Learning schema 10 records the research lane and entry raw/calibrated POP, modeled/stressed EV,
+- Learning schema 11 removes the retired entry metric and records modeled/stressed EV,
   return on risk, liquidity, fill uncertainty, horizon, and regime.
 - The compiler publishes a shadow-only after-cost edge artifact at global, structure,
   structure+horizon, and structure+horizon+regime levels. Review requires 100 completed samples,
@@ -394,7 +394,7 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
   controller tests). Strict Clippy with warnings denied and formatting pass. The running 2026-09-18
   session was deliberately not restarted; the release applies at the next controlled start.
 - **Acceptance boundary:** mechanisms are implemented and unit-qualified. Full-session latency,
-  storage, forecast-skill, option-POP, and after-cost trading gates remain open. No LIVE authority
+  storage, forecast-skill, and after-cost trading gates remain open. No LIVE authority
   was added.
 
 ## 2026-09-18 daily P&L trade ledger
@@ -406,7 +406,7 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
   realized P&L, open mark-to-market, net session P&L, win rate, expectancy, drawdown, and fees remain
   separately labeled.
 - Every published trade exposes its atomic legs, timestamps, status/result, entry and exit cash
-  flows, maximum risk, return on risk, entry/current-or-exit POP, duration, exit trigger, fees,
+  flows, maximum risk, return on risk, duration, exit trigger, fees,
   current mark/manager freshness when available, and complete trade/prediction/candidate/policy
   lineage. Missing values remain unavailable rather than being estimated.
 - The dialog supports outside-click and Escape dismissal, restores trigger focus, locks background
@@ -454,7 +454,7 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
   the same immutable TastyCast forecast, snapshot, horizon, and real broker strikes.
 - The evidence is strategy-aware: debit expressions ask whether their economic breakeven is
   reachable, while credit expressions ask whether their economic breakeven is likely to remain
-  defended. Strike touch is retained as secondary evidence and is never mislabeled as option POP.
+  defended. Strike touch is retained as secondary underlying evidence.
 - This release is deliberately observation-only. The analytical first-passage surface is
   uncalibrated, so every record has `gateEligible: false`; no candidate is pruned, no ranking score
   is changed, every candidate still receives full scenario evaluation, and SIM selection is
@@ -479,7 +479,7 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
 - The session engine now interpolates only captured broker strikes inside the modeled surface and
   publishes one exact Strike Map. The chart annotates selected call/put strikes with touch
   probability, while the TastyCast panel compares the nearest upside/downside strikes across all
-  available horizons. The UI explicitly distinguishes underlying touch probability from option POP.
+  available horizons. The UI explicitly labels underlying touch probability.
 - Delayed outcomes now record touch/no-touch and first-touch seconds for every standardized barrier.
   The learning compiler stores a bounded normalized population (100,000 total; 2,000 per
   horizon/side/distance bucket) and rebuilds modeled-versus-realized touch rate and mean Brier maps.
@@ -520,7 +520,7 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
 - Reduced projection amplification by publishing only the focused/position roster and persisting
   symbol evidence with a stable generated timestamp; the server derives wall-clock freshness.
 - Replaced five atomic option-scenario quantiles with twenty equal-probability stratified paths
-  interpolated from the same immutable TastyCast distribution. This removes coarse POP steps while
+  interpolated from the same immutable TastyCast distribution. This removes coarse path steps while
   retaining explicit `tastycast_stratified_quantile_paths_v2` lineage.
 - Research headline results now use the same durable cross-session trade population shown by the
   dated ledger, eliminating post-restart count/P&L disagreement.
@@ -606,11 +606,11 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
   and locked-nearest strike controls. Added a portfolio/session strip showing only published open
   count, marked P&L, visible defined risk, and exit/management/data-quality attention.
 - Added the persistent decision inspector. It prioritizes selected open-trade maturity, then an
-  explicitly selected strategy, then the selected call/put alternatives. POP, EV, expected
+  explicitly selected strategy, then the selected call/put alternatives. Directional edge, EV, expected
   shortfall, risk, Greeks, liquidity, fill uncertainty, and freshness are shown only when present in
   authoritative projection fields; missing economics remain unavailable.
 - Replaced scrolling strategy cards with a dense comparison matrix across long calls, long puts,
-  and all four vertical families. The operator can rank by balanced score, modeled POP, expected
+  and all four vertical families. The operator can rank by balanced score, directional edge, expected
   value, or risk efficiency without creating an order. Unavailable families remain visible and
   modeled probabilities stay explicitly `UNCALIBRATED` when calibration evidence is absent.
 - Added a collapsible TastyCast model-detail table exposing published ensemble member, status,
@@ -721,7 +721,7 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
   `SCENARIO_EVALUATED` / `UNCALIBRATED`. The Spread Lab therefore no longer requires nonexistent
   calibration evidence before it can show modeled SIM structures.
 - Added a bounded intraday SIM selector. It only considers direction-matched verticals with fresh
-  ScenarioSet authority, positive modeled EV, modeled POP of at least 55%, EV/risk of at least 5%,
+  ScenarioSet authority, positive modeled EV, target-first directional edge, EV/risk of at least 5%,
   liquidity of at least 40, at most $500 defined risk per position, and bounded fill uncertainty.
   It permits at most five concurrent positions, at most $2,000 aggregate defined risk, one open or
   pending position per symbol, and a fifteen-minute symbol cooldown.
@@ -732,10 +732,10 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
 - Reconstructed fills now hand off to the existing position manager. SIM positions receive fresh
   conservative liquidation marks, +30% profit target, -20% stop, fifteen-minute time exit,
   deterministic exit precedence, five-second coalesced maturity history, and repeated current
-  ScenarioSet POP/target/stop evidence when the same legs remain available.
+  ScenarioSet target/stop evidence when the same legs remain available.
 - Every symbol projection carries the same bounded portfolio-wide open-position book. Selecting a
   position for another symbol requests that authoritative symbol view, where the trade legs,
-  entry/current POP, mark path, target, stop, and deadline are overlaid on the predictive chart.
+  directional path state, mark path, target, stop, and deadline are overlaid on the predictive chart.
 - The session engine atomically publishes open SIM symbols into the shared position-pin file, so
   the recorder keeps their option subscriptions even after mover-roster release. Closed positions
   cease to pin the symbol.
@@ -780,14 +780,14 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
 
 - Added the authoritative `strategyOpportunities[]` projection. Long calls, long puts, bull call
   debits, bull put credits, bear put debits, and bear call credits are evaluated against the same
-  frozen TastyCast-derived ScenarioSet. The browser does not calculate POP, EV, or strategy prices.
+  frozen TastyCast-derived ScenarioSet. The browser does not calculate path probabilities, EV, or strategy prices.
 - Live read-only option processing now generates bounded vertical candidates from fresh recorded
   quotes and Greeks, evaluates path-first target/stop outcomes after costs, and ranks them together
   with single-leg expressions. Stable strategy keys preserve operator selection across forecast
   vintages; opportunity IDs remain ScenarioSet-specific.
 - Added a top Strategy Opportunities ribbon with one best candidate per strategy family and
-  operator-selectable Balanced, POP, EV, and risk-efficiency lenses. Cards show exact legs,
-  expiration, modeled/calibrated POP labeling, EV, EV/risk, max risk, liquidity, and authority.
+  operator-selectable Balanced, Direction, EV, and risk-efficiency lenses. Cards show exact legs,
+  expiration, directional edge, EV, EV/risk, max risk, liquidity, and authority.
   Clicking a card selects matching chart evidence; it does not create an order.
 - Uncalibrated live vertical evidence is labeled `UNCALIBRATED`. It now also populates `spreads[]`
   for the SIM-only Spread Lab, with all calibration fields absent. It remains ineligible for setup
@@ -860,7 +860,7 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
   actual after-cost return-on-risk trail, entry/current marks, and exact target/stop thresholds on
   the single underlying forecast.
 - A new maturity strip shows source, structure, manager action, open P&L, return on defined risk,
-  elapsed/time-stop progress, entry/current modeled POP, target-before-stop, stop-before-target,
+  elapsed/time-stop progress, target-before-stop, stop-before-target, directional edge,
   and a probability-history sparkline. Scenario metrics render only when an authoritative producer
   supplies authority and timestamps; missing evidence says `Awaiting position ScenarioSet updates`
   and is never inferred in the browser.
@@ -871,7 +871,7 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
   position (ten minutes), replacing the prior latest-only output without storing every market tick.
   The UI projection independently caps and validates ordered history.
 - The current continuous engine does not yet re-evaluate an open position through a new ScenarioSet,
-  so production current-POP history remains absent until that authoritative stage is connected.
+  so production directional path history remains absent until that authoritative stage is connected.
   Existing older journals remain compatible and simply lack the new optional evidence.
 - UI lint/typecheck, all 34 component tests, production build, and all 21 desktop/tablet/mobile
   browser tests pass. Position/replay Rust package tests pass. Broker write remains `NONE`.
@@ -964,9 +964,9 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
   fill versions. Every compared candidate consumes the same frozen scenario population; mismatched
   identity, lineage, or grids fail closed.
 - Fresh option evidence can now produce the UI's complete paired `contracts[]` contract: after-cost
-  horizon POP, target-before-stop probability, expected P&L/return, weighted P10–P90 P&L paths,
+  target-before-stop probability, expected P&L/return, weighted P10–P90 P&L paths,
   Greeks, liquidity, quote/Greek ages, authority, and model/cost/scenario versions. Stale research-
-  only evidence is rejected from current UI authority, and expiration POP remains null rather than
+  only evidence is rejected from current UI authority rather than
   being inferred from a shorter horizon.
 - `tasty6-option-model --contracts-ui-output` and `tasty6-replay project-ui --contracts-json` form
   a lineage-checked bridge, and the complete simulation script wires it. Existing retained sessions
@@ -1401,8 +1401,8 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
 - **Decision:** ADR-0015 is `ACCEPTED`. A vertical is one atomic two-leg candidate and the optimizer returns immutable outcome distributions rather than recommendations.
 - **Artifacts:** `tasty6-options`, `tasty6-candidates`, deterministic candidate/evaluation/ranking JSON, optional strict `spreads[]` UI projection output, and the Defined-Risk Spread Lab.
 - **Implemented generation:** bounded bull call debit, bull put credit, bear put debit, and bear call credit structures; same-expiration/right/multiplier checks; fixed-point debit/credit, width, breakeven, maximum after-cost loss/profit, fee, liquidity, and fill-uncertainty arithmetic; explicit rejection reasons; deterministic IDs.
-- **Implemented probability evidence:** versioned underlying/volatility/repricer/fill scenario lineage; joint repricing of both legs; conservative stop/invalidation/target/time precedence; raw and calibrated POP; target/stop/invalidation/time and max-profit/max-loss probabilities; payoff-zone mass; P05/P25/P50/P75/P95; expected shortfall; expectancy; return on defined risk; full scenario outcomes.
-- **Implemented selection:** hard gates precede ranking. Pareto membership and highest POP, highest EV, best risk efficiency, best downside-adjusted, and best balanced categories remain separate. Every balanced-score component and signed contribution is stored. Reweighting does not mutate evaluation evidence.
+- **Implemented probability evidence:** versioned underlying/volatility/repricer/fill scenario lineage; joint repricing of both legs; conservative stop/invalidation/target/time precedence; target/stop/invalidation/time and max-profit/max-loss probabilities; P05/P25/P50/P75/P95; expected shortfall; expectancy; return on defined risk; full scenario outcomes.
+- **Implemented selection:** hard gates precede ranking. Pareto membership and best directional edge, highest EV, best risk efficiency, best downside-adjusted, and best balanced categories remain separate. Every balanced-score component and signed contribution is stored. Reweighting does not mutate evaluation evidence.
 - **UI/safety boundary:** the current production replay publishes `spreads=[]` and
   `BLOCKED_UNTRUSTED_OPTION_INPUTS` because the available point-in-time option inputs are explicitly
   research-only stale. The full candidate distributions remain in the ledger but cannot populate

@@ -858,9 +858,6 @@ fn build_candidate_input(
             grace_seconds: 0,
             stop_confirmation_steps: 1,
         },
-        // No historical calibration is invented. Until Build 5 accumulates enough labeled
-        // comparable trades, evaluations are visible but the ranker rejects every candidate.
-        calibration_curve: None,
         ranking_policy: default_ranking_policy(),
     })
 }
@@ -887,19 +884,15 @@ fn default_generation_config() -> SpreadGenerationConfig {
 
 fn default_ranking_policy() -> RankingPolicy {
     RankingPolicy {
-        minimum_calibrated_probability_profit: 0.60,
         minimum_expected_pnl_micros: 0.0,
         minimum_return_on_risk: 0.10,
         minimum_liquidity_score: 40.0,
         maximum_loss_micros: 2_000_000_000,
         maximum_fill_uncertainty_micros: 100_000_000,
-        minimum_calibration_samples: 200,
-        maximum_calibration_error: 0.05,
         weights: RankingWeights {
-            expected_value: 0.25,
-            probability_profit: 0.20,
-            return_on_risk: 0.20,
-            target_probability: 0.15,
+            expected_value: 0.30,
+            return_on_risk: 0.25,
+            target_probability: 0.25,
             tail_risk_penalty: 0.10,
             fill_uncertainty_penalty: 0.05,
             liquidity_penalty: 0.05,

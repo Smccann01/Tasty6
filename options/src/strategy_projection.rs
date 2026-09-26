@@ -20,7 +20,7 @@ pub struct ShadowHierarchicalScore {
     pub policy_version: &'static str,
 }
 
-/// Read-only strategy evidence for the operating UI. Probabilities and P&L are copied from the
+/// Read-only strategy evidence for the operating UI. Path events and P&L are copied from the
 /// frozen contract/spread evaluations; this layer only performs versioned cross-strategy ranking.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,8 +34,6 @@ pub struct StrategyOpportunityUiView {
     pub kind: &'static str,
     pub expiration: String,
     pub legs: Vec<SpreadLegUiView>,
-    pub modeled_probability_profit: f64,
-    pub calibrated_probability_profit: Option<f64>,
     pub probability_target: Option<f64>,
     pub probability_stop: Option<f64>,
     pub expected_pnl: f64,
@@ -66,7 +64,7 @@ pub struct StrategyOpportunityUiView {
 }
 
 /// Produces one comparable opportunity population from single-leg and defined-risk evidence that
-/// share the current immutable `ScenarioSet`. No missing probabilities are estimated here.
+/// share the current immutable `ScenarioSet`. No missing path events are estimated here.
 #[must_use]
 pub fn project_strategy_opportunities(
     contracts: &[ContractUiView],
@@ -100,8 +98,10 @@ pub fn project_strategy_opportunities(
             + 0.15 * (opportunity.liquidity_score / 100.0).clamp(0.0, 1.0);
     }
 
-    label_maximum(&mut opportunities, "HIGHEST_POP", |item| {
-        item.modeled_probability_profit
+    label_maximum(&mut opportunities, "BEST_DIRECTIONAL_EDGE", |item| {
+        item.probability_target
+            .zip(item.probability_stop)
+            .map_or(0.0, |(target, stop)| target - stop)
     });
     label_maximum(&mut opportunities, "HIGHEST_EXPECTED_VALUE", |item| {
         item.expected_pnl
@@ -249,8 +249,6 @@ fn single_contract_opportunity(
             strike: contract.strike,
             quantity: 1,
         }],
-        modeled_probability_profit: contract.p_profit_at_horizon_after_cost,
-        calibrated_probability_profit: None,
         probability_target: contract.p_target_before_stop_after_cost,
         probability_stop: None,
         expected_pnl: contract.expected_pnl,
@@ -307,11 +305,6 @@ fn spread_opportunity(
                 quantity: candidate.short_leg.quantity,
             },
         ],
-        modeled_probability_profit: evaluation.probability_profit,
-        calibrated_probability_profit: evaluation
-            .calibration
-            .as_ref()
-            .map(|value| value.calibrated_probability_profit),
         probability_target: Some(evaluation.probability_target),
         probability_stop: Some(evaluation.probability_stop),
         expected_pnl: evaluation.expected_pnl_micros / 1_000_000.0,
@@ -441,7 +434,7 @@ mod tests {
     use super::*;
     use tasty6_core::CandidateId;
 
-    fn contract(id: &str, side: &'static str, pop: f64, ev: f64) -> ContractUiView {
+    fn contract(id: &str, side: &'static str, target_probability: f64, ev: f64) -> ContractUiView {
         ContractUiView {
             candidate_id: CandidateId::derived(id),
             scenario_set_id: "scenario-1".to_owned(),
@@ -454,9 +447,7 @@ mod tests {
             bid: 1.0,
             ask: 1.1,
             breakeven: 101.1,
-            p_profit_at_horizon_after_cost: pop,
-            p_profit_at_expiration_after_cost: None,
-            p_target_before_stop_after_cost: Some(pop / 2.0),
+            p_target_before_stop_after_cost: Some(target_probability),
             expected_pnl: ev,
             expected_return: ev / 110.0,
             max_loss: 111.0,
@@ -477,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn labels_cross_strategy_rankings_without_claiming_calibration() {
+    fn labels_cross_strategy_rankings_by_directional_edge_and_economics() {
         let projected = project_strategy_opportunities(
             &[
                 contract("call", "CALL", 0.7, 14.0),
@@ -492,16 +483,10 @@ mod tests {
                 .iter()
                 .all(|item| item.forecast_acceptance_id == "forecast-acceptance-test")
         );
-        assert!(
-            projected
-                .iter()
-                .all(|item| item.calibrated_probability_profit.is_none())
-        );
-        assert!(
-            projected
-                .iter()
-                .any(|item| item.ranking_labels.contains(&"HIGHEST_POP".to_owned()))
-        );
+        assert!(projected.iter().any(|item| {
+            item.ranking_labels
+                .contains(&"BEST_DIRECTIONAL_EDGE".to_owned())
+        }));
         assert!(projected.iter().any(|item| {
             item.ranking_labels
                 .contains(&"HIGHEST_EXPECTED_VALUE".to_owned())

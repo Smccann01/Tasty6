@@ -1253,20 +1253,18 @@ reprice both legs at every step
 versioned target / stop / invalidation / time policy
         ↓
 after-cost spread P&L distribution
-        ↓
-calibration
 ```
 
-Terminal-price POP is not a substitute for path-first probabilities. When a trade policy is
-configured, the evaluator must record which condition occurred first with documented same-step
-precedence.
+Path-first event probabilities are authoritative. When a trade policy is configured, the evaluator
+records which condition occurred first with documented same-step precedence.
 
 ### Evaluate
 
 ```text
 expected_PnL
 maximum_loss
-probability_of_profit
+probability_target_before_stop
+probability_stop_before_target
 expected_slippage
 spread_cost
 commission
@@ -1281,12 +1279,8 @@ risk_reward
 Defined-risk spread evaluations additionally record:
 
 ```text
-raw_probability_profit
-calibrated_probability_profit
-calibration_version / sample_size / error
 probability_target / stop / invalidation / time_exit
 probability_max_profit / max_loss
-payoff_zone_probability_mass
 P05 / P25 / P50 / P75 / P95
 expected_shortfall
 expected_return_on_defined_risk
@@ -1295,7 +1289,7 @@ underlying / volatility / repricer / fill / scenario / exit versions
 ```
 
 The optimizer returns immutable distributions. A separate ranking policy applies hard eligibility
-gates first, then exposes a Pareto frontier and distinct `HIGHEST_POP`,
+gates first, then exposes a Pareto frontier and distinct `BEST_DIRECTIONAL_EDGE`,
 `HIGHEST_EXPECTED_VALUE`, `BEST_RISK_EFFICIENCY`, `BEST_DOWNSIDE_ADJUSTED`, and
 `BEST_BALANCED` categories. Every balanced-score component and signed contribution is stored; no
 opaque magic score or single universal recommendation is permitted.

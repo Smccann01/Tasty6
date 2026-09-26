@@ -25,7 +25,6 @@ export function controlPlaneTestView(): ControlPlaneView {
       positionVersion: 'TASTY6_POSITION_POLICY_FIXED_CONTROL_V1',
       forecastTradeVersion: 'TASTY6_FORECAST_TRADE_POLICY_V2_DIRECTIONAL_BREAKOUT',
       simExecution: {
-        probabilityProfitAuthority: 'RESEARCH_ONLY_NO_EXECUTION_GATE',
         minimumReturnOnRisk: 0.05,
         minimumLiquidityScore: 40,
         maximumFillUncertaintyBps: 1500,
@@ -58,7 +57,6 @@ export function controlPlaneTestView(): ControlPlaneView {
         ranking: { expectedValue: 0.45, directionalEdge: 0.20, returnOnRisk: 0.25, liquidity: 0.10 },
       },
       compiledSimExecution: {
-        probabilityProfitAuthority: 'RESEARCH_ONLY_NO_EXECUTION_GATE',
         minimumReturnOnRisk: 0.05,
         minimumLiquidityScore: 40,
         maximumFillUncertaintyBps: 1500,
@@ -109,8 +107,6 @@ function contract(side: OptionSide, strike: number, rank: number, comparisonPair
     bid: 1.1,
     ask: 1.2,
     breakeven: side === 'CALL' ? strike + 1.2 : strike - 1.2,
-    pProfitAtHorizonAfterCost: 0.55,
-    pProfitAtExpirationAfterCost: 0.5,
     pTargetBeforeStopAfterCost: 0.4,
     expectedPnl: expectedReturn * 100,
     expectedReturn,
@@ -250,10 +246,6 @@ function spread(candidateId: string, longStrike: number, shortStrike: number, la
     maxProfit: 250,
     longLeg: { contractId: `TEST-C-${longStrike}`, action: 'BUY', side: 'CALL', strike: longStrike, quantity: 1 },
     shortLeg: { contractId: `TEST-C-${shortStrike}`, action: 'SELL', side: 'CALL', strike: shortStrike, quantity: 1 },
-    rawProbabilityProfit: 0.682,
-    calibratedProbabilityProfit: 0.669,
-    calibrationSampleSize: 1284,
-    calibrationError: 0.013,
     probabilityTarget: 0.497,
     probabilityStop: 0.191,
     probabilityInvalidation: 0.052,
@@ -263,7 +255,6 @@ function spread(candidateId: string, longStrike: number, shortStrike: number, la
     pnlQuantiles: { p05: -126, p25: -14, p50: 31, p75: 92, p95: 182 },
     expectedShortfall05: -148,
     expectedReturnOnRisk: ev / 250,
-    payoffZones: { maxProfit: 0.22, profitBelowMax: 0.449, lossAboveMaxLoss: 0.251, maxLoss: 0.08 },
     liquidityScore: 88,
     fillUncertainty: 9,
     balancedScore: 0.81,
@@ -273,7 +264,6 @@ function spread(candidateId: string, longStrike: number, shortStrike: number, la
       costPolicy: 'cost-test-v1',
       scenarioSet: 'scenario-test-v1',
       exitPolicy: 'exit-test-v1',
-      calibration: 'calibration-test-v1',
       rankingPolicy: 'ranking-test-v1',
     },
   }
@@ -284,7 +274,7 @@ export function authoritativeSpreadTestView(): PredictiveTradeView {
   view.availability.spreads = 'AVAILABLE'
   view.spreads = [
     spread('spread-balanced', 185, 190, ['BEST_BALANCED', 'PARETO_FRONTIER'], 47.3),
-    spread('spread-high-pop', 182.5, 187.5, ['HIGHEST_POP', 'PARETO_FRONTIER'], 29),
+    spread('spread-directional', 182.5, 187.5, ['BEST_DIRECTIONAL_EDGE', 'PARETO_FRONTIER'], 29),
   ]
   return view
 }
@@ -338,12 +328,10 @@ export function authoritativePositionTestView(): PredictiveTradeView {
       { contractId: 'TEST-C-190', action: 'SELL', side: 'CALL', strike: 190, quantity: 1 },
     ],
     markHistory: [
-      { at: '2026-09-16T00:35:00Z', markValue: 248, unrealizedPnl: 0, returnOnRisk: 0, underlyingPrice: 185, probabilityProfit: 0.669 },
-      { at: '2026-09-16T00:41:00Z', markValue: 262.88, unrealizedPnl: 14.88, returnOnRisk: 0.06, underlyingPrice: 185.6, probabilityProfit: 0.695 },
-      { at: '2026-09-16T00:47:59Z', markValue: 279, unrealizedPnl: 31, returnOnRisk: 0.125, underlyingPrice: 186.2, probabilityProfit: 0.724 },
+      { at: '2026-09-16T00:35:00Z', markValue: 248, unrealizedPnl: 0, returnOnRisk: 0, underlyingPrice: 185 },
+      { at: '2026-09-16T00:41:00Z', markValue: 262.88, unrealizedPnl: 14.88, returnOnRisk: 0.06, underlyingPrice: 185.6 },
+      { at: '2026-09-16T00:47:59Z', markValue: 279, unrealizedPnl: 31, returnOnRisk: 0.125, underlyingPrice: 186.2 },
     ],
-    entryProbabilityProfit: 0.669,
-    currentProbabilityProfit: 0.724,
     probabilityTargetBeforeStop: 0.538,
     probabilityStopBeforeTarget: 0.173,
     probabilityAuthorityLevel: 'SCENARIO_EVALUATED',
@@ -375,8 +363,6 @@ export function authoritativeHybridPositionTestView(): PredictiveTradeView {
     candidateId: 'BROKER_EXTERNAL_UNATTRIBUTED',
     legs: undefined,
     markHistory: undefined,
-    entryProbabilityProfit: null,
-    currentProbabilityProfit: null,
     probabilityTargetBeforeStop: null,
     probabilityStopBeforeTarget: null,
     probabilityAuthorityLevel: null,

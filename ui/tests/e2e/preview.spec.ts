@@ -194,16 +194,16 @@ test('authoritative spread evidence renders the two-leg Spread Lab without creat
   await page.screenshot({ path: testInfo.outputPath(`tasty6-spread-lab-${testInfo.project.name}.png`), fullPage: true })
 })
 
-test('selected open trade matures on the predictive chart with causal probability evidence', async ({ page }, testInfo) => {
+test('selected open trade matures on the predictive chart with directional event evidence', async ({ page }, testInfo) => {
   await page.route((url) => url.pathname === '/replay-view.json', async (route) => {
     await route.fulfill({ json: authoritativePositionTestView() })
   })
   await page.goto('/?replay=/replay-view.json')
 
   await expect(page.getByRole('region', { name: 'Selected open trade maturity' })).toBeVisible()
-  await expect(page.getByText('Modeled POP now')).toBeVisible()
-  await expect(page.getByRole('region', { name: 'Selected open trade maturity' }).getByText('72.4%')).toBeVisible()
-  await expect(page.getByText('3 causal observations')).toBeVisible()
+  await expect(page.getByText('Directional edge')).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Selected open trade maturity' }).getByText('53.8%')).toBeVisible()
+  await expect(page.getByText(/Target first 53.8% · stop first 17.3%/)).toBeVisible()
   await expect(page.getByRole('img', { name: /selected open trade performance and exit thresholds/i })).toBeVisible()
   await expect(page.getByText('TARGET +30%')).toBeVisible()
   await expect(page.getByText('STOP -20%')).toBeVisible()

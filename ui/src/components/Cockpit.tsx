@@ -182,7 +182,6 @@ function CockpitInstruments({
       <section>
         <h3>SIM risk policy</h3>
         <dl>
-          <Row label="POP authority" value={policy.probabilityProfitAuthority.replaceAll('_', ' ')} />
           <Row label="EV / risk" value={`≥ ${percent(policy.minimumReturnOnRisk)}`} />
           {policy.minimumExpectedPnl !== undefined && (
             <Row label="Expected P&L" value={`≥ ${money(policy.minimumExpectedPnl)}`} />
@@ -216,15 +215,6 @@ function CockpitInstruments({
         ) : <p>Forecast-trade knobs were not published by this producer.</p>}
       </section>
       <section>
-        <h3>Calibration</h3>
-        {control.policy.popCalibration ? (
-          <dl>
-            <Row label="SIM POP" value={`${control.policy.popCalibration.status.replaceAll('_', ' ')} · n=${control.policy.popCalibration.sampleSize}`} />
-            <Row label="Version" value={control.policy.popCalibration.version} />
-          </dl>
-        ) : <p>POP calibration unpublished. Selector shrinks raw modeled POP toward 50%.</p>}
-      </section>
-      <section>
         <h3>Teacher</h3>
         {control.teacher && control.teacher.activeLessons.length > 0 ? (
           <table>
@@ -234,7 +224,7 @@ function CockpitInstruments({
                 <tr key={lesson.lessonId}>
                   <td>{lesson.kind.replaceAll('_', ' ')}</td>
                   <td>{lesson.issuer}</td>
-                  <td>{lesson.symbol || lesson.structure || lesson.note || (lesson.preferCredit ? 'prefer credit' : lesson.minSelectionPop != null ? `min POP ${percent(lesson.minSelectionPop)}` : lesson.minTargetEdge != null ? `target edge ${percent(lesson.minTargetEdge)}` : lesson.seekWeight != null ? `seek ${percent(lesson.seekWeight)}` : lesson.maxTrustedRawPop != null ? `raw POP ≤ ${percent(lesson.maxTrustedRawPop)}` : lesson.reason)}</td>
+                  <td>{lesson.symbol || lesson.structure || lesson.note || (lesson.preferCredit ? 'prefer credit' : lesson.minTargetEdge != null ? `target edge ${percent(lesson.minTargetEdge)}` : lesson.seekWeight != null ? `seek ${percent(lesson.seekWeight)}` : lesson.reason)}</td>
                 </tr>
               ))}
             </tbody>
@@ -402,34 +392,18 @@ function CockpitInstruments({
           </dl>
         </section>
       )}
-      {control.admissionExplorationPopulation && (
-        <section>
-          <h3>Legacy POP exploration · research</h3>
-          <p>New POP-floor samples are retired. Retained outcomes remain available for historical learning and have no operating or broker authority.</p>
-          <dl>
-            <Row label="State" value={control.admissionExplorationPopulation.promotionState.replaceAll('_', ' ')} />
-            <Row
-              label="Submitted / filled / done"
-              value={`${control.admissionExplorationPopulation.submitted} / ${control.admissionExplorationPopulation.filled} / ${control.admissionExplorationPopulation.completed}`}
-            />
-            <Row
-              label="Open / pending / censored"
-              value={`${control.admissionExplorationPopulation.open} / ${control.admissionExplorationPopulation.pending} / ${control.admissionExplorationPopulation.censored}`}
-            />
-          </dl>
-        </section>
-      )}
       <section>
         <h3>Forecast-aware management · shadow</h3>
         {control.managementShadow.length === 0 ? <p>No open positions.</p> : (
           <table>
-            <thead><tr><th>Position</th><th>Entry POP</th><th>Now POP</th><th>Shadow</th></tr></thead>
+            <thead><tr><th>Position</th><th>Target first</th><th>Stop first</th><th>Edge</th><th>Shadow</th></tr></thead>
             <tbody>
               {control.managementShadow.map((item) => (
                 <tr key={item.positionId}>
                   <td>{item.positionId.slice(0, 16)}</td>
-                  <td>{item.entryProbabilityProfit === null ? '—' : percent(item.entryProbabilityProfit)}</td>
-                  <td>{item.currentProbabilityProfit === null ? '—' : percent(item.currentProbabilityProfit)}</td>
+                  <td>{item.probabilityTargetBeforeStop === null ? '—' : percent(item.probabilityTargetBeforeStop)}</td>
+                  <td>{item.probabilityStopBeforeTarget === null ? '—' : percent(item.probabilityStopBeforeTarget)}</td>
+                  <td>{item.directionalEdge === null ? '—' : percent(item.directionalEdge)}</td>
                   <td>{item.disposition.replaceAll('_', ' ')}</td>
                 </tr>
               ))}

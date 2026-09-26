@@ -510,8 +510,6 @@ fn position_ui_projection(accumulator: PositionProjectionAccumulator) -> tasty6_
             .map(position_leg_projection)
             .collect(),
         mark_history: accumulator.marks.into_iter().collect(),
-        entry_probability_profit: None,
-        current_probability_profit: None,
         probability_target_before_stop: None,
         probability_stop_before_target: None,
         probability_authority_level: None,
@@ -529,7 +527,6 @@ fn position_mark_projection(
         unrealized_pnl: Some(update.decision.after_cost_pnl_micros as f64 / 1_000_000.0),
         return_on_risk: Some(update.decision.return_on_risk),
         underlying_price: Some(update.mark.underlying_price_micros as f64 / 1_000_000.0),
-        probability_profit: None,
     }
 }
 

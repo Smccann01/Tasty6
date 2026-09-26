@@ -77,8 +77,6 @@ describe('DecisionRail structure advice', () => {
       kind: 'LONG_PUT',
       expiration: '2026-09-24',
       legs: [{ contractId: 'put', action: 'BUY', side: 'PUT', strike: 100, quantity: 1 }],
-      modeledProbabilityProfit: 0.60,
-      calibratedProbabilityProfit: null,
       probabilityTarget: 0.40,
       probabilityStop: 0.20,
       expectedPnl: 20,

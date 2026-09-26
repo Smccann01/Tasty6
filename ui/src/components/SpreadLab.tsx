@@ -51,33 +51,28 @@ export function SpreadLab({ view }: { view: PredictiveTradeView }) {
         </div>
         <div className="spread-metrics">
           <Metric
-            label={selected.calibratedProbabilityProfit === null ? 'Modeled POP' : 'Calibrated POP'}
-            value={percent(selected.calibratedProbabilityProfit ?? selected.rawProbabilityProfit)}
-            detail={selected.calibratedProbabilityProfit === null ? 'uncalibrated scenario estimate' : `raw ${percent(selected.rawProbabilityProfit)}`}
-            positive
+            label="Directional edge"
+            value={percent(selected.probabilityTarget - selected.probabilityStop)}
+            detail={`${percent(selected.probabilityTarget)} target · ${percent(selected.probabilityStop)} stop`}
+            positive={selected.probabilityTarget > selected.probabilityStop}
           />
           <Metric label="Expected P&L" value={money(selected.expectedPnl)} detail={`median ${money(selected.medianPnl)}`} positive={selected.expectedPnl > 0} />
           <Metric label="Return on risk" value={percent(selected.expectedReturnOnRisk)} detail={`max risk ${money(selected.maxLoss)}`} positive={selected.expectedReturnOnRisk > 0} />
           <Metric label="Target before stop" value={percent(selected.probabilityTarget)} detail={`stop ${percent(selected.probabilityStop)}`} />
           <Metric label="Tail loss · P05" value={money(selected.pnlQuantiles.p05)} detail={`ES05 ${money(selected.expectedShortfall05)}`} />
-          <Metric
-            label="Calibration"
-            value={selected.calibrationSampleSize === null ? 'UNCALIBRATED' : `N ${selected.calibrationSampleSize.toLocaleString()}`}
-            detail={selected.calibrationError === null ? 'no empirical claim' : `error ${percent(selected.calibrationError)}`}
-          />
+          <Metric label="Scenario authority" value={selected.authorityLevel.replaceAll('_', ' ')} detail={selected.versions.scenarioSet} />
         </div>
       </div>
 
       <div className="spread-visual-grid">
         <SpreadPayoffChart view={view} spread={selected} />
         <aside className="spread-evidence">
-          <h3>Probability mass by payoff zone</h3>
-          <ZoneBar spread={selected} />
+          <h3>Directional path events</h3>
           <dl>
-            <div><dt>Max profit</dt><dd>{percent(selected.payoffZones.maxProfit)}</dd></div>
-            <div><dt>Profit below max</dt><dd>{percent(selected.payoffZones.profitBelowMax)}</dd></div>
-            <div><dt>Loss above max loss</dt><dd>{percent(selected.payoffZones.lossAboveMaxLoss)}</dd></div>
-            <div><dt>Max loss</dt><dd>{percent(selected.payoffZones.maxLoss)}</dd></div>
+            <div><dt>Target first</dt><dd>{percent(selected.probabilityTarget)}</dd></div>
+            <div><dt>Stop first</dt><dd>{percent(selected.probabilityStop)}</dd></div>
+            <div><dt>Invalidation</dt><dd>{percent(selected.probabilityInvalidation)}</dd></div>
+            <div><dt>Time exit</dt><dd>{percent(selected.probabilityTimeExit)}</dd></div>
           </dl>
           <h3>P&amp;L distribution</h3>
           <div className="quantile-strip" aria-label="Spread P and L quantiles">
@@ -85,19 +80,19 @@ export function SpreadLab({ view }: { view: PredictiveTradeView }) {
               <div key={key}><span>{key.toUpperCase()}</span><strong>{money(selected.pnlQuantiles[key])}</strong></div>
             ))}
           </div>
-          <p className="spread-lineage">{selected.scenarioSetId} · {selected.versions.scenarioSet} · {selected.versions.calibration} · {selected.versions.rankingPolicy}</p>
+          <p className="spread-lineage">{selected.scenarioSetId} · {selected.versions.scenarioSet} · {selected.versions.rankingPolicy}</p>
         </aside>
       </div>
 
       <div className="spread-alternatives">
         <table>
-          <thead><tr><th>Structure</th><th>Type</th><th>Modeled / Cal POP</th><th>EV</th><th>EV / Risk</th><th>Max risk</th><th>Liquidity</th><th>Category</th></tr></thead>
+          <thead><tr><th>Structure</th><th>Type</th><th>Directional edge</th><th>EV</th><th>EV / Risk</th><th>Max risk</th><th>Liquidity</th><th>Category</th></tr></thead>
           <tbody>
             {view.spreads.map((spread) => (
               <tr key={spread.candidateId} className={spread.candidateId === selected.candidateId ? 'selected' : ''}>
                 <td><button type="button" aria-label={`Select spread ${legLabel(spread.longLeg)} by ${legLabel(spread.shortLeg)}`} onClick={() => setSelectedId(spread.candidateId)}>{legLabel(spread.longLeg)} / {legLabel(spread.shortLeg)}</button></td>
                 <td>{kindLabels[spread.kind]}</td>
-                <td>{percent(spread.calibratedProbabilityProfit ?? spread.rawProbabilityProfit)}</td>
+                <td>{percent(spread.probabilityTarget - spread.probabilityStop)}</td>
                 <td className={spread.expectedPnl >= 0 ? 'positive' : 'negative'}>{money(spread.expectedPnl)}</td>
                 <td>{percent(spread.expectedReturnOnRisk)}</td>
                 <td>{money(spread.maxLoss)}</td>
@@ -118,18 +113,6 @@ function Metric({ label, value, detail, positive: isPositive }: { label: string;
 
 function legLabel(leg: SpreadView['longLeg']): string {
   return `${leg.strike.toFixed(1)}${leg.side === 'CALL' ? 'C' : 'P'}`
-}
-
-function ZoneBar({ spread }: { spread: SpreadView }) {
-  const zones = spread.payoffZones
-  return (
-    <div className="zone-bar" aria-label="Payoff-zone probability distribution">
-      <i className="zone-max-profit" style={{ width: `${zones.maxProfit * 100}%` }} />
-      <i className="zone-profit" style={{ width: `${zones.profitBelowMax * 100}%` }} />
-      <i className="zone-loss" style={{ width: `${zones.lossAboveMaxLoss * 100}%` }} />
-      <i className="zone-max-loss" style={{ width: `${zones.maxLoss * 100}%` }} />
-    </div>
-  )
 }
 
 function SpreadPayoffChart({ view, spread }: { view: PredictiveTradeView; spread: SpreadView }) {

@@ -19,8 +19,6 @@ function opportunity(): StrategyOpportunityView {
       { contractId: 'P-180', action: 'SELL', side: 'PUT', strike: 180, quantity: 1 },
       { contractId: 'P-175', action: 'BUY', side: 'PUT', strike: 175, quantity: 1 },
     ],
-    modeledProbabilityProfit: 0.72,
-    calibratedProbabilityProfit: 0.68,
     probabilityTarget: 0.41,
     probabilityStop: 0.19,
     expectedPnl: 42,
@@ -30,7 +28,7 @@ function opportunity(): StrategyOpportunityView {
     maxProfit: 120,
     liquidityScore: 80,
     fillUncertainty: 12,
-    rankingLabels: ['HIGHEST_POP'],
+    rankingLabels: ['BEST_DIRECTIONAL_EDGE'],
     rankingScore: 0.81,
     rankingPolicyVersion: 'test',
     forecastFit: 'MATCH',
@@ -60,8 +58,8 @@ describe('ForecastProposalDialog', () => {
     render(<ForecastProposalDialog symbol="SPY" view={view} status={null} onClose={() => undefined} />)
     expect(screen.getByRole('dialog', { name: 'SPY' })).toBeInTheDocument()
     expect(screen.getByText('60.0%')).toBeInTheDocument()
-    expect(screen.getByText('68.0%')).toBeInTheDocument()
     expect(screen.getByText('41.0%')).toBeInTheDocument()
+    expect(screen.getByText('19.0%')).toBeInTheDocument()
     expect(screen.getByText('18.0%')).toBeInTheDocument()
     const approve = screen.getByRole('button', { name: 'Approve SIM' })
     expect(approve).toBeDisabled()

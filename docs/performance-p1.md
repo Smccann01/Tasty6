@@ -188,7 +188,7 @@ position_management_blocked_reason.<reason>
 
 Mark authority and forecast authority remain conceptually separate. Fresh two-leg quotes may be
 sufficient for conservative mark/exit handling under a policy even when Greeks are too old for a
-new POP. Stale forecast evidence never becomes a fabricated probability.
+new trade economics. Stale forecast evidence never becomes a fabricated probability.
 
 ## Retained cold/warm proof
 

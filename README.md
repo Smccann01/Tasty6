@@ -116,9 +116,9 @@ structure search, or audit writes. At fire time fresh quotes, remaining excursio
 after-cost economics, and bounded portfolio risk must still pass before the authoritative
 `consider()` binds the exact candidate for SIM submission.
 
-Modeled POP remains recorded for calibration and trade attribution, but it has no entry-gate or
-ranking authority. The former POP-floor admission-exploration sampler is retired; directional
-breakout SIM trades now supply the learner with the relevant completed-trade evidence directly.
+The retired profitability-probability metric is no longer computed, stored, ranked, calibrated,
+or rendered. Directional breakout SIM trades supply the learner with completed-trade evidence,
+target/stop path events, excursion, costs, liquidity, and management outcomes directly.
 Missing fast qualification activates the bounded `SIM_LEARNING_ACTIVE` lane rather than a no-op
 shadow lane. A valid `FastWaveActivation` marks the same broker-disabled path as
 `QUALIFIED_SIM_ACTIVE`; neither state grants live broker-write authority. See

@@ -36,8 +36,8 @@ export function MetricCards({ view, pair }: { view: PredictiveTradeView; pair?: 
     <section className="metric-grid" aria-label="Selected call and put pair metrics">
       <article className="metric-card panel"><span>Model P↑</span><strong><AnimatedNumber value={view.modelUpProbability} format={percent} /></strong><small>{view.modelVersion}</small></article>
       <article className="metric-card panel call-metric">
-        <span>Modeled call POP · {view.horizonMinutes}m</span>
-        <strong><AnimatedNumber value={pair.call.pProfitAtHorizonAfterCost} format={percent} /></strong>
+        <span>Call target-first · {view.horizonMinutes}m</span>
+        <strong>{optionalPercent(pair.call.pTargetBeforeStopAfterCost)}</strong>
         <div className="metric-evidence">
           <small>{pair.call.strike.toFixed(1)} C · EV {dollars(pair.call.expectedPnl)}</small>
           <small>P(target) {optionalPercent(pair.call.pTargetBeforeStopAfterCost)} · P(stop) not published</small>
@@ -46,8 +46,8 @@ export function MetricCards({ view, pair }: { view: PredictiveTradeView; pair?: 
         </div>
       </article>
       <article className="metric-card panel put-metric">
-        <span>Modeled put POP · {view.horizonMinutes}m</span>
-        <strong><AnimatedNumber value={pair.put.pProfitAtHorizonAfterCost} format={percent} /></strong>
+        <span>Put target-first · {view.horizonMinutes}m</span>
+        <strong>{optionalPercent(pair.put.pTargetBeforeStopAfterCost)}</strong>
         <div className="metric-evidence">
           <small>{pair.put.strike.toFixed(1)} P · EV {dollars(pair.put.expectedPnl)}</small>
           <small>P(target) {optionalPercent(pair.put.pTargetBeforeStopAfterCost)} · P(stop) not published</small>

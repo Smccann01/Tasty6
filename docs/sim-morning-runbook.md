@@ -35,8 +35,9 @@ five-second buckets plus every action/status transition.
 
 The initial SIM risk envelope is intentionally narrow: one spread per symbol, maximum five open
 positions, maximum $500 defined risk per position, maximum $2,000 aggregate defined risk, and a
-fifteen-minute symbol cooldown. The selector also requires positive modeled EV, modeled POP ≥55%,
-EV/risk ≥5%, liquidity ≥40, fresh option authority, and direction agreement with TastyCast.
+fifteen-minute symbol cooldown. The selector also requires positive modeled EV, directional target
+edge, EV/risk ≥5%, liquidity ≥40, a fresh quote, fresh option authority, and direction agreement
+with TastyCast.
 
 ## Before open
 
