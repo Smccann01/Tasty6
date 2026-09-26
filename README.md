@@ -31,7 +31,7 @@ tastytrade REST + DXLink
           │                                      │
           │                         immutable ARMED tickets (3 s TTL)
           │                                      ▼
- market ticks → 250 ms hot features → 1 s entry / 500 ms reversal → last-look risk → SIM
+ market ticks → 250 ms hot features → 1 s entry / protected 500 ms reversal → last-look risk → SIM
                                                         │
                                                         ▼
                                               position manager → research ledger
@@ -72,6 +72,8 @@ The React UI provides:
 - a Wave workspace for action, wave state, barrier race, attack, and management evidence;
 - captured option pairs, strategy-family comparison, and a two-leg Spread Lab;
 - bounded SIM orders, open-position maturity and exit state, and a Daily P&L ledger;
+- visible one-shot protection state, direction, trigger, generation, and reversal usage on each
+  protected SIM position;
 - research populations, strike-model evidence, decision-funnel metrics, runtime health, and audited
   SIM-only operator controls.
 
@@ -118,12 +120,16 @@ structure search, or audit writes. At fire time fresh quotes, remaining excursio
 after-cost economics, and bounded portfolio risk must still pass before the authoritative
 `consider()` binds the exact candidate for SIM submission.
 
-An opposing breakout against an open Wave confirms in 500 ms, requests the conservative SIM exit
-first, and may replace it on the same tick. That reversal may bypass only the symbol cooldown; it
-cannot bypass quote freshness, `consider()`, daily/portfolio loss, capacity, liquidity, or defined
-risk. Normal stops use adverse excursion from the immediate post-fill conservative liquidation
-value, so bid/ask friction cannot stop a trade by itself. Actual P&L remains fully after-cost, and a
-separate −40% total-return circuit breaker remains absolute.
+Every new hot-path trade must begin with a fresh opposite-side protection shelf and one reserved
+daily-order slot. Protection watches adverse excursion from the post-fill liquidation baseline at
+−6%; after two healthy one-second marks at or below −10%, it becomes eligible. Only then can a
+500 ms opposite breakout close the original first and attempt one same-or-smaller-risk reversal.
+The chain may reverse exactly once: the child is generation one and cannot spawn another child.
+If its fresh ticket or any final gate fails, the system remains flat instead of reopening the
+original. The reversal targets total chain P&L of +2% of the root risk; stop, daily-loss, capacity,
+freshness, liquidity, `consider()`, and the −40% absolute circuit breaker remain dominant. Normal
+stops use adverse excursion from the immediate post-fill conservative liquidation value, so
+bid/ask friction cannot arm protection or stop a trade by itself.
 
 Entry economics are coupled to that stop: immediate-liquidation return must be greater than the
 configured stop plus 5% return-on-risk headroom. The default −20% stop therefore produces a −15%

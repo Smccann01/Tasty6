@@ -116,8 +116,17 @@ pub struct PositionMark {
     pub health: MarkHealth,
     pub signal_valid: Option<bool>,
     pub portfolio_risk_exit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection_exit: Option<ProtectionExitReason>,
     #[serde(default = "default_confirm_stop")]
     pub confirm_stop: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProtectionExitReason {
+    LossReversal,
+    ChainRecovery,
 }
 
 const fn default_confirm_stop() -> bool {
@@ -142,6 +151,8 @@ pub enum ExitTrigger {
     TimeExit,
     ExpirationRisk,
     PortfolioRisk,
+    LossProtection,
+    ProtectionRecovery,
     DataUnhealthy,
     AlreadyClosed,
 }
@@ -382,6 +393,13 @@ fn evaluate(
         .is_some_and(|threshold| return_on_risk <= threshold)
     {
         Some((ExitTrigger::StopLoss, "ABSOLUTE_STOP_LOSS_REACHED"))
+    } else if mark.protection_exit == Some(ProtectionExitReason::LossReversal) {
+        Some((ExitTrigger::LossProtection, "LOSS_PROTECTION_REVERSAL_EXIT"))
+    } else if mark.protection_exit == Some(ProtectionExitReason::ChainRecovery) {
+        Some((
+            ExitTrigger::ProtectionRecovery,
+            "PROTECTION_CHAIN_RECOVERED",
+        ))
     } else if mark.confirm_stop
         && policy
             .stop_loss_return_on_risk
@@ -660,6 +678,7 @@ mod tests {
             health: MarkHealth::Healthy,
             signal_valid: Some(true),
             portfolio_risk_exit: false,
+            protection_exit: None,
             confirm_stop: true,
         }
     }
@@ -693,6 +712,40 @@ mod tests {
         let update = manager.apply_mark(first).unwrap();
         assert_eq!(update.decision.action, ManagerAction::Hold);
         assert_eq!(update.position.status, PositionStatus::Open);
+    }
+
+    #[test]
+    fn one_shot_loss_protection_closes_before_reversal_submission() {
+        let mut manager = PositionManager::default();
+        let position = position(PositionSource::Simulation);
+        let id = position.position_id.clone();
+        manager.open(position, policy()).unwrap();
+        let mut protected = mark(&id, 215_000_000);
+        protected.protection_exit = Some(ProtectionExitReason::LossReversal);
+        protected.confirm_stop = false;
+        let update = manager.apply_mark(protected).unwrap();
+        assert_eq!(update.decision.trigger, Some(ExitTrigger::LossProtection));
+        assert_eq!(update.position.status, PositionStatus::Closed);
+        assert_eq!(
+            update.decision.execution_instruction,
+            ExecutionInstruction::AutoExitSimulation
+        );
+    }
+
+    #[test]
+    fn protection_recovery_closes_the_reversal() {
+        let mut manager = PositionManager::default();
+        let position = position(PositionSource::Simulation);
+        let id = position.position_id.clone();
+        manager.open(position, policy()).unwrap();
+        let mut recovered = mark(&id, 270_000_000);
+        recovered.protection_exit = Some(ProtectionExitReason::ChainRecovery);
+        let update = manager.apply_mark(recovered).unwrap();
+        assert_eq!(
+            update.decision.trigger,
+            Some(ExitTrigger::ProtectionRecovery)
+        );
+        assert_eq!(update.position.status, PositionStatus::Closed);
     }
 
     #[test]

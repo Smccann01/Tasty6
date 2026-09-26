@@ -385,6 +385,7 @@ fn soak(output: &Path, position_count: u32, iterations: u32) -> Result<()> {
                 health: MarkHealth::Healthy,
                 signal_valid: Some(true),
                 portfolio_risk_exit: false,
+                protection_exit: None,
                 confirm_stop: true,
             })?;
             if update.decision.action != ManagerAction::Hold {
@@ -612,6 +613,7 @@ fn manage_replay(
                 health: MarkHealth::Healthy,
                 signal_valid: None,
                 portfolio_risk_exit: false,
+                protection_exit: None,
                 confirm_stop: true,
             })?;
             last_evaluated_at.insert(position.position_id.clone(), event.decision_timestamp);

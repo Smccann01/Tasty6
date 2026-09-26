@@ -42,7 +42,7 @@ The operating sequence is deliberately split:
 WARM WORKER (coalescing 1–5 s)                HOT (each market event)
 Action Hunter focus + cached forecast         250 ms price/flow tape
   → OI terrain + conditional ScenarioSets        → update 20/5/3 acceleration focus
-  → static consider() preclear                  → 1 s entry / 500 ms reversal
+  → primary + protection preclear               → 1 s entry / protected 500 ms reversal
   → STAGED / ARMED / BLOCKED                     → fresh-ticket lookup
   → age-indexed remaining-excursion curve        → cached-veto + bounded dynamic risk
   → immutable 3 s magazine                       → authoritative consider() bind
@@ -51,7 +51,7 @@ Action Hunter focus + cached forecast         250 ms price/flow tape
 
 `StagedCandidate`, `ArmedTicket`, `HotTrigger`, and `FireDecision` have immutable IDs and causal
 lineage. Defaults are a 5,000 ms magazine quote TTL, 330,000 ms provider-Greek TTL, 3,000 ms consider/ticket TTL,
-250 ms feature buckets, 1,000 ms new-entry persistence, 500 ms opposing-position reversal
+250 ms feature buckets, 1,000 ms new-entry persistence, 500 ms eligible loss-protection reversal
 persistence, 500 ms release, a 30-second absolute entry-age cap,
 an entry in the first 20% of predicted duration, and at least 60 seconds of predicted remainder.
 Any stale or future timestamp blocks the candidate; the hot loop never waits for a refresh.
@@ -80,9 +80,19 @@ direction, then blends acceleration and participation as confirmation. Accelerat
 range cannot fire. The default confirmation remains one second so a single noisy print does not
 become a trade.
 
-When that persistent signal opposes an open Wave, confirmation contracts to 500 ms. Management
-closes the old position before selection; a successfully closed position may be replaced on the
-same tick despite the normal symbol cooldown. No other gate is bypassed. The new trade still needs
+Every new root trade requires an already armed opposite-side protection candidate whose maximum
+risk is no larger than the root's. One daily-order slot is reserved while that root remains open.
+The protection state is persisted with the position and exposed to the cockpit and research ledger.
+It watches at −6% adverse excursion from the conservative post-fill liquidation baseline and
+becomes eligible only after two healthy one-second marks at or below −10%.
+
+When an eligible losing position receives a persistent opposing signal, confirmation contracts to
+500 ms. Management closes the old position before selection; a successfully closed position may be
+replaced on the same tick despite the normal symbol cooldown. The replacement must pass with fresh
+quotes, equal-or-smaller defined risk, and all other gates. If it cannot, the system stays flat.
+The chain permits exactly one reversal, preventing loss-driven ping-pong or martingale sizing. A
+generation-one reversal closes when combined root-plus-child after-cost P&L reaches +2% of the
+root's risk, or earlier under ordinary risk management. No other gate is bypassed. The new trade still needs
 fresh quotes, after-cost positive economics, capacity, loss and defined-risk headroom, and the final
 authoritative `consider()` result.
 

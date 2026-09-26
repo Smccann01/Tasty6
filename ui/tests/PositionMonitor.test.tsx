@@ -2,6 +2,7 @@ import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { PositionMonitor } from '../src/components/PositionMonitor'
+import { parseAuthoritativeView } from '../src/adapters/authoritativeAdapter'
 import { authoritativePositionTestView, controlPlaneTestView } from './support/authoritativeView'
 
 describe('PositionMonitor', () => {
@@ -13,7 +14,7 @@ describe('PositionMonitor', () => {
       ok: true,
       text: async () => JSON.stringify({ status: 'QUEUED' }),
     } as Response)
-    render(<PositionMonitor view={view} />)
+    render(<PositionMonitor view={parseAuthoritativeView(view)} />)
     await userEvent.click(screen.getByRole('button', { name: 'Close' }))
     const confirmClose = screen.getByRole('button', { name: 'Confirm close' })
     expect(confirmClose).toBeDisabled()
@@ -38,5 +39,26 @@ describe('PositionMonitor', () => {
     render(<PositionMonitor view={view} />)
     await userEvent.click(screen.getByRole('button', { name: /LIVE/ }))
     expect(screen.queryByRole('button', { name: 'Close' })).not.toBeInTheDocument()
+  })
+
+  it('shows the authoritative one-shot protection state on the open position', () => {
+    const view = authoritativePositionTestView()
+    view.positions[0].lossProtection = {
+      policyVersion: 'TASTY6_ONE_SHOT_LOSS_PROTECTION_V1',
+      reversalChainId: 'chain-1',
+      generation: 0,
+      maximumReversals: 1,
+      reversalsUsed: 0,
+      state: 'Primed',
+      oppositeDirection: 'DOWN',
+      primedCandidateId: 'bear-candidate',
+      primedAt: '2026-09-26T14:30:00Z',
+      watchReturnOnRisk: -0.06,
+      triggerReturnOnRisk: -0.10,
+      latestAdverseExcursionReturnOnRisk: null,
+      recoveryTargetPnl: 2.04,
+    }
+    render(<PositionMonitor view={parseAuthoritativeView(view)} />)
+    expect(screen.getByText(/Protection Primed · 0\/1 · DOWN @ -10%/)).toBeInTheDocument()
   })
 })

@@ -1147,6 +1147,30 @@ function position(value: unknown): value is PositionView {
     && optionalTimestampOrNull(item.probabilityUpdatedAt)
     && (!hasProbabilityEvidence
       || (item.probabilityUpdatedAt !== undefined && item.probabilityUpdatedAt !== null))
+    && (item.lossProtection === undefined
+      || item.lossProtection === null
+      || lossProtection(item.lossProtection))
+}
+
+function lossProtection(value: unknown): boolean {
+  if (!record(value)) return false
+  const states = new Set(['Primed', 'LossWatch', 'Eligible', 'ReversalRequested', 'Reversed', 'Recovered', 'Flattened', 'Exhausted'])
+  return nonEmpty(value.policyVersion)
+    && nonEmpty(value.reversalChainId)
+    && nonnegativeInteger(value.generation)
+    && nonnegativeInteger(value.maximumReversals)
+    && nonnegativeInteger(value.reversalsUsed)
+    && value.maximumReversals === 1
+    && value.reversalsUsed <= value.maximumReversals
+    && typeof value.state === 'string'
+    && states.has(value.state)
+    && (value.oppositeDirection === 'UP' || value.oppositeDirection === 'DOWN')
+    && nonEmpty(value.primedCandidateId)
+    && validTimestamp(value.primedAt)
+    && finite(value.watchReturnOnRisk)
+    && finite(value.triggerReturnOnRisk)
+    && finiteOrNull(value.latestAdverseExcursionReturnOnRisk)
+    && finite(value.recoveryTargetPnl)
 }
 
 function positionMark(value: unknown): value is PositionMarkView {

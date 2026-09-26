@@ -41,15 +41,15 @@ use tasty6_platform::{
 };
 use tasty6_positions::{
     ExecutionInstruction, ExitTrigger, ManagedPosition, ManagerAction, MarkHealth, PositionManager,
-    PositionMark, PositionPolicy, PositionStatus, PositionUpdate, ReturnReference,
-    simulated_position_from_fill,
+    PositionMark, PositionPolicy, PositionStatus, PositionUpdate, ProtectionExitReason,
+    ReturnReference, simulated_position_from_fill,
 };
 use tasty6_prediction::{
     BaselineModel, BaselinePrediction, PredictionConfig, PriceSample, evaluate_baselines,
 };
 use tasty6_replay::{
-    MarketSnapshot, ReplayUiProjection, ReplayUiProjectionBuilder, SnapshotBuilder, UiPosition,
-    UiPositionLeg, UiPositionMark,
+    MarketSnapshot, ReplayUiProjection, ReplayUiProjectionBuilder, SnapshotBuilder,
+    UiLossProtection, UiPosition, UiPositionLeg, UiPositionMark,
 };
 use tasty6_simulation::{
     SimExchange, SimExecutionEvent, SimFillPolicy, SimMarketQuote, reconstruct_execution,
@@ -106,7 +106,7 @@ const COUNTERFACTUAL_SAMPLING_POLICY_VERSION: &str = "TASTY6_COUNTERFACTUAL_STRA
 const ADMISSION_EXPLORATION_POLICY_VERSION: &str = "TASTY6_ADMISSION_EXPLORATION_V1";
 const ADMISSION_EXPLORATION_SAMPLING_POLICY_VERSION: &str =
     "TASTY6_ADMISSION_EXPLORATION_BEST_EDGE_V1";
-const FAST_WAVE_RUNTIME_VERSION: &str = "FAST_WAVE_RUNTIME_V3_DIRECTIONAL_BREAKOUT_SIM";
+const FAST_WAVE_RUNTIME_VERSION: &str = "FAST_WAVE_RUNTIME_V4_ONE_SHOT_LOSS_PROTECTION";
 const FAST_WAVE_DECISION_HISTORY_LIMIT: usize = 256;
 const FAST_BREAKOUT_HARD_OPPOSITION_PROBABILITY: f64 = 0.65;
 const FAST_WAVE_PENDING_AUDIT_LIMIT: usize = 4_096;
@@ -425,11 +425,11 @@ const RECOVERY_PREDICTION_WARMUP_SECONDS: i64 = 60;
 const UI_RECOVERY_MOVER_WINDOW_SECONDS: i64 = 600;
 
 const OPERATING_POLICY_BUNDLE_VERSION: &str =
-    "TASTY6_OPERATING_POLICY_BUNDLE_V4_ENTRY_HEADROOM_ATTRIBUTION";
-const SIM_EXECUTION_POLICY_VERSION: &str = "TASTY6_SIM_FAST_DIRECTIONAL_POLICY_V4";
-const POSITION_POLICY_VERSION: &str = "TASTY6_POSITION_POLICY_ENTRY_REFERENCED_STOP_V2";
+    "TASTY6_OPERATING_POLICY_BUNDLE_V5_ONE_SHOT_LOSS_PROTECTION";
+const SIM_EXECUTION_POLICY_VERSION: &str = "TASTY6_SIM_FAST_DIRECTIONAL_POLICY_V5";
+const POSITION_POLICY_VERSION: &str = "TASTY6_POSITION_POLICY_LOSS_PROTECTION_V3";
 const FORECAST_TRADE_POLICY_VERSION: &str =
-    "TASTY6_FORECAST_TRADE_POLICY_V3_ENTRY_REFERENCED_FAST_REVERSAL";
+    "TASTY6_FORECAST_TRADE_POLICY_V4_ONE_SHOT_LOSS_PROTECTION";
 const FORECAST_HOLD_FLOOR_SECONDS: i64 = 180;
 const FORECAST_HOLD_CEILING_SECONDS: i64 = 900;
 const FORECAST_INVALIDATION_MARKS: u8 = 2;
@@ -437,6 +437,13 @@ const FORECAST_INVALIDATION_GRACE_SECONDS: i64 = 90;
 const FORECAST_PROFIT_TARGET_RETURN_ON_RISK: f64 = 0.30;
 const FORECAST_STOP_LOSS_RETURN_ON_RISK: f64 = -0.20;
 const FORECAST_ABSOLUTE_STOP_LOSS_RETURN_ON_RISK: f64 = -0.40;
+const LOSS_PROTECTION_WATCH_RETURN_ON_RISK: f64 = -0.06;
+const LOSS_PROTECTION_TRIGGER_RETURN_ON_RISK: f64 = -0.10;
+const LOSS_PROTECTION_RELEASE_RETURN_ON_RISK: f64 = -0.06;
+const LOSS_PROTECTION_CONFIRM_MARKS: u8 = 2;
+const LOSS_PROTECTION_MAX_REVERSALS: u8 = 1;
+const LOSS_PROTECTION_RECOVERY_TARGET_RETURN_ON_ROOT_RISK: f64 = 0.02;
+const LOSS_PROTECTION_POLICY_VERSION: &str = "TASTY6_ONE_SHOT_LOSS_PROTECTION_V1";
 const LIVE_EXIT_POLICY_VERSION: &str = "target30_stop20_entry_ref_abs40_confirm2_v2";
 const RANKING_WEIGHT_EXPECTED_VALUE: f64 = 0.45;
 const RANKING_WEIGHT_DIRECTIONAL_EDGE: f64 = 0.20;
@@ -955,6 +962,7 @@ struct FastWarmProjection {
 struct FastWarmOutput {
     magazine: MagazineSnapshot,
     entries: BTreeMap<String, FastMagazineEntry>,
+    protection_entries: BTreeMap<String, FastMagazineEntry>,
     evidence: Vec<SimulationEvidence>,
     projections: BTreeMap<String, FastWarmProjection>,
     oi_landscapes: BTreeMap<String, OiLandscape>,
@@ -982,6 +990,13 @@ struct FastRuntimeDecision {
     raw_crossing_to_qualified_ms: u64,
     ingest_to_decision_ms: u64,
     hot_evaluation_micros: u64,
+}
+
+#[derive(Clone, Debug)]
+struct LossProtectionClosure {
+    parent_position_id: String,
+    protection: RuntimeLossProtection,
+    original_realized_pnl_micros: i64,
 }
 
 fn candidate_decision_trace(
@@ -1078,6 +1093,7 @@ struct FastEntryRuntime {
     generation: u64,
     magazine: Option<MagazineSnapshot>,
     entries: BTreeMap<String, FastMagazineEntry>,
+    protection_entries: BTreeMap<String, FastMagazineEntry>,
     trigger: HotTriggerEngine,
     latest_triggers: BTreeMap<String, HotTrigger>,
     prices: BTreeMap<String, VecDeque<PriceSample>>,
@@ -1113,6 +1129,7 @@ impl Default for FastEntryRuntime {
             generation: 0,
             magazine: None,
             entries: BTreeMap::new(),
+            protection_entries: BTreeMap::new(),
             trigger: HotTriggerEngine::new(HotTriggerPolicy::default()),
             latest_triggers: BTreeMap::new(),
             prices: BTreeMap::new(),
@@ -1305,6 +1322,8 @@ struct RuntimeOrderEvidence {
     wave_id: Option<WaveId>,
     #[serde(default)]
     trade_learning_context: Option<RuntimeTradeLearningContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    loss_protection: Option<RuntimeLossProtection>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1314,6 +1333,45 @@ struct RuntimeTradeLearningContext {
     wave_age_ms: i64,
     remaining_move_bps: f64,
     decision_latency_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum LossProtectionState {
+    Primed,
+    LossWatch,
+    Eligible,
+    ReversalRequested,
+    Reversed,
+    Recovered,
+    Flattened,
+    Exhausted,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct RuntimeLossProtection {
+    policy_version: String,
+    reversal_chain_id: String,
+    root_position_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_position_id: Option<String>,
+    generation: u8,
+    maximum_reversals: u8,
+    reversals_used: u8,
+    opposite_direction: WaveDirection,
+    primed_candidate_id: String,
+    primed_at: DateTime<Utc>,
+    state: LossProtectionState,
+    loss_marks: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    latest_adverse_excursion_return_on_risk: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activated_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activated_loss_return_on_risk: Option<f64>,
+    root_maximum_loss_micros: i64,
+    original_realized_pnl_micros: i64,
+    recovery_target_pnl_micros: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1339,6 +1397,8 @@ struct RuntimePositionEvidence {
     wave_id: Option<WaveId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exit_spread_cost_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    loss_protection: Option<RuntimeLossProtection>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1385,6 +1445,8 @@ struct ResearchTradeProjection {
     entry_liquidation_return_on_risk: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stop_loss_return_on_risk: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    loss_protection: Option<RuntimeLossProtection>,
     prediction_id: String,
     candidate_id: String,
     policy_version: String,
@@ -1601,6 +1663,8 @@ struct LiveSimulationRuntime {
     funnel_counts: BTreeMap<String, u64>,
     #[serde(default)]
     forced_position_ids: BTreeSet<String>,
+    #[serde(default, skip_serializing)]
+    forced_protection_exits: BTreeMap<String, ProtectionExitReason>,
     exchange: SimExchange,
     manager: PositionManager,
     quotes: BTreeMap<String, SimMarketQuote>,
@@ -1629,8 +1693,10 @@ struct LiveSimulationRuntime {
     forced_wave_id: Option<WaveId>,
     #[serde(default, skip_serializing)]
     forced_trade_learning_context: Option<RuntimeTradeLearningContext>,
-    /// A confirmed opposite Wave may replace a position on the same tick. This only suppresses
-    /// the symbol cooldown; every liquidity, freshness, loss, slot, and portfolio gate remains.
+    #[serde(default, skip_serializing)]
+    forced_loss_protection: Option<RuntimeLossProtection>,
+    /// An eligible one-shot loss-protection chain may replace its closed root on the same tick.
+    /// This only suppresses the symbol cooldown; every other execution and risk gate remains.
     #[serde(default, skip_serializing)]
     forced_reversal: bool,
     #[serde(default, skip_serializing)]
@@ -1650,6 +1716,22 @@ impl LiveSimulationRuntime {
         self.new_entries_paused || self.audit_backpressure_paused
     }
 
+    fn reserved_loss_protection_orders(&self) -> u64 {
+        u64::try_from(
+            self.positions
+                .values()
+                .filter(|state| {
+                    state.position.status != PositionStatus::Closed
+                        && state.loss_protection.as_ref().is_some_and(|protection| {
+                            protection.generation == 0
+                                && protection.reversals_used < protection.maximum_reversals
+                        })
+                })
+                .count(),
+        )
+        .unwrap_or(u64::MAX)
+    }
+
     fn new(execution_policy: SimExecutionPolicy) -> Result<Self> {
         Ok(Self {
             execution_policy,
@@ -1659,6 +1741,7 @@ impl LiveSimulationRuntime {
             audit_backpressure_paused: false,
             funnel_counts: BTreeMap::new(),
             forced_position_ids: BTreeSet::new(),
+            forced_protection_exits: BTreeMap::new(),
             exchange: SimExchange::new(simulation_fill_policy(
                 "conservative_natural_side_live_sim_v1",
             ))?,
@@ -1681,6 +1764,7 @@ impl LiveSimulationRuntime {
             forced_candidate_id: None,
             forced_wave_id: None,
             forced_trade_learning_context: None,
+            forced_loss_protection: None,
             forced_reversal: false,
             last_rejection: None,
             selection_rejections: BTreeMap::new(),
@@ -1811,6 +1895,22 @@ impl LiveSimulationRuntime {
             self.record_selection_rejection("AUDIT_BACKPRESSURE_PAUSED_NEW_ENTRIES");
             return Ok(());
         }
+        if self.forced_reversal
+            && !self
+                .forced_loss_protection
+                .as_ref()
+                .is_some_and(|protection| {
+                    protection.policy_version == LOSS_PROTECTION_POLICY_VERSION
+                        && protection.generation == 1
+                        && protection.maximum_reversals == LOSS_PROTECTION_MAX_REVERSALS
+                        && protection.reversals_used == protection.maximum_reversals
+                        && protection.parent_position_id.is_some()
+                        && !protection.root_position_id.is_empty()
+                })
+        {
+            self.record_selection_rejection("LOSS_PROTECTION_CHAIN_AUTHORITY_MISSING");
+            return Ok(());
+        }
         if !forecast_accepted {
             self.increment_funnel("FORECAST_REJECTED", 1);
             self.record_selection_rejection("FORECAST_NOT_ACCEPTED");
@@ -1854,8 +1954,18 @@ impl LiveSimulationRuntime {
             self.record_selection_rejection("MAXIMUM_OPEN_POSITIONS_REACHED");
             return Ok(());
         }
-        if self.selected_orders >= self.execution_policy.maximum_daily_selected_orders {
-            self.record_selection_rejection("DAILY_ORDER_LIMIT_REACHED");
+        let required_order_capacity = if self.forced_reversal { 1 } else { 2 };
+        if self
+            .selected_orders
+            .saturating_add(self.reserved_loss_protection_orders())
+            .saturating_add(required_order_capacity)
+            > self.execution_policy.maximum_daily_selected_orders
+        {
+            self.record_selection_rejection(if self.forced_reversal {
+                "DAILY_ORDER_LIMIT_REACHED"
+            } else {
+                "PROTECTION_ORDER_CAPACITY_UNAVAILABLE"
+            });
             return Ok(());
         }
         if self.closed_pnls.iter().copied().sum::<i64>()
@@ -2058,6 +2168,13 @@ impl LiveSimulationRuntime {
             "conservative_natural_side_live_sim_v1",
         );
         let order_id = request.order_id;
+        let mut loss_protection = self.forced_loss_protection.clone();
+        if let Some(protection) = loss_protection.as_mut()
+            && protection.generation == 0
+            && protection.root_position_id.is_empty()
+        {
+            protection.root_position_id = format!("SIM/{order_id}");
+        }
         let events = self.exchange.submit(request)?;
         self.orders.insert(
             order_id,
@@ -2070,6 +2187,7 @@ impl LiveSimulationRuntime {
                 teacher_seek_bonus: seek_bonus,
                 wave_id: self.forced_wave_id,
                 trade_learning_context: self.forced_trade_learning_context.clone(),
+                loss_protection,
             },
         );
         self.pending_symbols.insert(symbol.to_owned());
@@ -2167,8 +2285,21 @@ impl LiveSimulationRuntime {
         if open_positions.len() >= self.execution_policy.maximum_open_positions {
             reasons.push("MAXIMUM_OPEN_POSITIONS_REACHED".to_owned());
         }
-        if self.selected_orders >= self.execution_policy.maximum_daily_selected_orders {
-            reasons.push("DAILY_ORDER_LIMIT_REACHED".to_owned());
+        let required_order_capacity = if allow_reversal_cooldown_bypass { 1 } else { 2 };
+        if self
+            .selected_orders
+            .saturating_add(self.reserved_loss_protection_orders())
+            .saturating_add(required_order_capacity)
+            > self.execution_policy.maximum_daily_selected_orders
+        {
+            reasons.push(
+                if allow_reversal_cooldown_bypass {
+                    "DAILY_ORDER_LIMIT_REACHED"
+                } else {
+                    "PROTECTION_ORDER_CAPACITY_UNAVAILABLE"
+                }
+                .to_owned(),
+            );
         }
         if self.closed_pnls.iter().copied().sum::<i64>()
             <= -self.execution_policy.maximum_daily_loss_micros
@@ -2480,6 +2611,7 @@ impl LiveSimulationRuntime {
                 health,
                 signal_valid: None,
                 portfolio_risk_exit: false,
+                protection_exit: None,
                 confirm_stop: true,
             })?;
             let state = self
@@ -2736,7 +2868,6 @@ impl LiveSimulationRuntime {
             .reason_codes
             .iter()
             .any(|reason| reason == "TRIGGER_RELEASED");
-        let signal_direction = trigger.action.direction();
         let mut position_ids = self
             .positions
             .iter()
@@ -2744,11 +2875,7 @@ impl LiveSimulationRuntime {
                 state.position.status != PositionStatus::Closed
                     && state.wave_id.is_some()
                     && state.position.symbol == trigger.symbol
-                    && (released
-                        || (signal_direction != WaveDirection::None
-                            && state.structure_kind.is_some_and(|kind| {
-                                spread_wave_direction(kind) != signal_direction
-                            })))
+                    && released
             })
             .map(|(position_id, _)| position_id.clone())
             .collect::<Vec<_>>();
@@ -2818,6 +2945,83 @@ impl LiveSimulationRuntime {
             });
         }
         Ok(position_ids)
+    }
+
+    fn apply_loss_protection(
+        &mut self,
+        trigger: &HotTrigger,
+    ) -> Result<Option<LossProtectionClosure>> {
+        let direction = trigger.action.direction();
+        if direction == WaveDirection::None {
+            return Ok(None);
+        }
+        let candidate = self
+            .positions
+            .iter()
+            .find(|(_, state)| {
+                state.position.status != PositionStatus::Closed
+                    && state.position.symbol == trigger.symbol
+                    && state
+                        .structure_kind
+                        .is_some_and(|kind| spread_wave_direction(kind) != direction)
+                    && state.loss_protection.as_ref().is_some_and(|protection| {
+                        protection.generation == 0
+                            && protection.reversals_used < protection.maximum_reversals
+                            && protection.state == LossProtectionState::Eligible
+                    })
+            })
+            .map(|(position_id, state)| {
+                (
+                    position_id.clone(),
+                    state.loss_protection.clone().expect("filtered protection"),
+                )
+            });
+        let Some((position_id, mut protection)) = candidate else {
+            return Ok(None);
+        };
+        self.forced_position_ids.insert(position_id.clone());
+        self.forced_protection_exits
+            .insert(position_id.clone(), ProtectionExitReason::LossReversal);
+        self.mark_open_positions(trigger.observed_at)?;
+        self.forced_position_ids.remove(&position_id);
+        self.forced_protection_exits.remove(&position_id);
+        let Some(state) = self.positions.get_mut(&position_id) else {
+            return Ok(None);
+        };
+        if state.position.status != PositionStatus::Closed {
+            return Ok(None);
+        }
+        let original_realized_pnl_micros = state
+            .latest
+            .as_ref()
+            .map_or(0, |update| update.decision.after_cost_pnl_micros);
+        protection.state = LossProtectionState::ReversalRequested;
+        protection.original_realized_pnl_micros = original_realized_pnl_micros;
+        protection.recovery_target_pnl_micros =
+            loss_protection_recovery_target(protection.root_maximum_loss_micros);
+        state.loss_protection = Some(protection.clone());
+        Ok(Some(LossProtectionClosure {
+            parent_position_id: position_id,
+            protection,
+            original_realized_pnl_micros,
+        }))
+    }
+
+    fn finalize_loss_protection_attempt(
+        &mut self,
+        closure: &LossProtectionClosure,
+        submitted: bool,
+    ) {
+        if let Some(state) = self.positions.get_mut(&closure.parent_position_id)
+            && let Some(protection) = state.loss_protection.as_mut()
+        {
+            protection.reversals_used = protection.maximum_reversals;
+            protection.state = if submitted {
+                LossProtectionState::Reversed
+            } else {
+                LossProtectionState::Flattened
+            };
+        }
     }
 
     fn prune_archived_closed_positions(&mut self) -> usize {
@@ -2937,6 +3141,7 @@ impl LiveSimulationRuntime {
                     stop_loss_marks: 0,
                     wave_id: order.wave_id,
                     exit_spread_cost_micros: None,
+                    loss_protection: order.loss_protection.clone(),
                 },
             );
             self.pending_symbols.remove(&order.symbol);
@@ -2955,7 +3160,8 @@ impl LiveSimulationRuntime {
             .map(|(position_id, _)| position_id.clone())
             .collect::<Vec<_>>();
         for position_id in open_ids {
-            let force_close = self.forced_position_ids.contains(&position_id);
+            let externally_forced = self.forced_position_ids.contains(&position_id);
+            let requested_protection_exit = self.forced_protection_exits.get(&position_id).copied();
             let snapshot = {
                 let Some(state) = self.positions.get(&position_id) else {
                     continue;
@@ -2971,7 +3177,7 @@ impl LiveSimulationRuntime {
             // Position decisions need prompt marks, but evaluating on every market event creates
             // no additional decision quality and amplifies both CPU and evidence storage. One
             // authoritative decision per position/second is sufficient for this SIM policy.
-            if !force_close && last_manager_second == Some(at.timestamp()) {
+            if !externally_forced && last_manager_second == Some(at.timestamp()) {
                 continue;
             }
             let Some((close_cash_flow_micros, source_timestamp)) =
@@ -3005,13 +3211,11 @@ impl LiveSimulationRuntime {
             let grace_seconds = self.forecast_trade_policy.invalidation_grace_seconds;
             let marks_needed = self.forecast_trade_policy.invalidation_marks;
             let in_invalidation_grace = (at - position.opened_at).num_seconds() < grace_seconds;
-            let return_on_risk = {
-                let pnl = position
-                    .entry_cash_flow_micros
-                    .saturating_add(close_cash_flow_micros)
-                    .saturating_sub(position.exit_fees_micros);
-                pnl as f64 / position.maximum_loss_micros.max(1) as f64
-            };
+            let pnl_micros = position
+                .entry_cash_flow_micros
+                .saturating_add(close_cash_flow_micros)
+                .saturating_sub(position.exit_fees_micros);
+            let return_on_risk = pnl_micros as f64 / position.maximum_loss_micros.max(1) as f64;
             let (signal_valid, confirm_stop) = {
                 let state = self
                     .positions
@@ -3045,6 +3249,40 @@ impl LiveSimulationRuntime {
                                     / state.position.maximum_loss_micros.max(1) as f64
                         }),
                 };
+                if health == MarkHealth::Healthy
+                    && let Some(protection) = state.loss_protection.as_mut()
+                    && protection.generation == 0
+                    && protection.reversals_used < protection.maximum_reversals
+                    && matches!(
+                        protection.state,
+                        LossProtectionState::Primed
+                            | LossProtectionState::LossWatch
+                            | LossProtectionState::Eligible
+                    )
+                    && let Some(adverse_return) = stop_return_on_risk
+                {
+                    protection.latest_adverse_excursion_return_on_risk = Some(adverse_return);
+                    if adverse_return <= LOSS_PROTECTION_TRIGGER_RETURN_ON_RISK {
+                        protection.loss_marks = protection.loss_marks.saturating_add(1);
+                        if protection.loss_marks >= LOSS_PROTECTION_CONFIRM_MARKS {
+                            protection.state = LossProtectionState::Eligible;
+                            protection.activated_at.get_or_insert(at);
+                            protection
+                                .activated_loss_return_on_risk
+                                .get_or_insert(adverse_return);
+                        } else {
+                            protection.state = LossProtectionState::LossWatch;
+                        }
+                    } else if adverse_return > LOSS_PROTECTION_RELEASE_RETURN_ON_RISK {
+                        protection.loss_marks = 0;
+                        protection.state = LossProtectionState::Primed;
+                        protection.activated_at = None;
+                        protection.activated_loss_return_on_risk = None;
+                    } else if adverse_return <= LOSS_PROTECTION_WATCH_RETURN_ON_RISK {
+                        protection.loss_marks = 0;
+                        protection.state = LossProtectionState::LossWatch;
+                    }
+                }
                 // Entry friction is captured in the immutable post-fill baseline, so ordinary
                 // adverse movement no longer needs the 90-second forecast-invalidation grace.
                 // Two consecutive one-second marks still suppress single-tick quote noise.
@@ -3062,6 +3300,18 @@ impl LiveSimulationRuntime {
                 };
                 (signal_valid, confirm_stop)
             };
+            let recovery_exit = self.positions.get(&position_id).is_some_and(|state| {
+                state.loss_protection.as_ref().is_some_and(|protection| {
+                    protection.generation == 1
+                        && protection
+                            .original_realized_pnl_micros
+                            .saturating_add(pnl_micros)
+                            >= protection.recovery_target_pnl_micros
+                })
+            });
+            let protection_exit = requested_protection_exit
+                .or(recovery_exit.then_some(ProtectionExitReason::ChainRecovery));
+            let force_close = externally_forced || recovery_exit;
             let mark = PositionMark {
                 position_id: position_id.clone(),
                 snapshot_id: SnapshotId::derived(&format!("position-mark/{position_id}/{at}")),
@@ -3072,7 +3322,8 @@ impl LiveSimulationRuntime {
                 underlying_price_micros,
                 health,
                 signal_valid,
-                portfolio_risk_exit: force_close,
+                portfolio_risk_exit: force_close && protection_exit.is_none(),
+                protection_exit,
                 confirm_stop,
             };
             let update = self.manager.apply_mark(mark)?;
@@ -3110,10 +3361,28 @@ impl LiveSimulationRuntime {
             if !same_history_bucket || lifecycle_transition {
                 self.pending_position_updates.push(update.clone());
             }
-            if was_open && state.position.status == PositionStatus::Closed {
+            let closed_transition = was_open && state.position.status == PositionStatus::Closed;
+            if closed_transition {
                 state.exit_spread_cost_micros = close_spread_cost_micros;
+                if let Some(protection) = state.loss_protection.as_mut() {
+                    if protection_exit == Some(ProtectionExitReason::ChainRecovery) {
+                        protection.state = LossProtectionState::Recovered;
+                    } else if protection_exit == Some(ProtectionExitReason::LossReversal)
+                        && protection.state != LossProtectionState::ReversalRequested
+                    {
+                        protection.state = LossProtectionState::Flattened;
+                    } else if protection.generation == 1 {
+                        protection.state = LossProtectionState::Exhausted;
+                    }
+                }
                 self.closed_pnls.push(update.decision.after_cost_pnl_micros);
+            }
+            let is_closed = state.position.status == PositionStatus::Closed;
+            if closed_transition {
                 self.increment_funnel("CLOSED", 1);
+            }
+            if is_closed {
+                self.forced_protection_exits.remove(&position_id);
             }
         }
         Ok(())
@@ -3280,6 +3549,7 @@ impl LiveSimulationRuntime {
                     entry_liquidation_return_on_risk: entry_liquidation_pnl
                         .map(|pnl| pnl as f64 / position.maximum_loss_micros.max(1) as f64),
                     stop_loss_return_on_risk: state.policy.stop_loss_return_on_risk,
+                    loss_protection: state.loss_protection.clone(),
                     prediction_id: position.prediction_id.to_string(),
                     candidate_id: position.candidate_id.to_string(),
                     policy_version: position.exit_policy_version.clone(),
@@ -3454,6 +3724,59 @@ impl LiveSimulationRuntime {
         let count_optional = |field: fn(&ResearchTradeProjection) -> Option<i64>| {
             u64::try_from(trades.iter().filter_map(field).count()).unwrap_or(u64::MAX)
         };
+        let protected = trades
+            .iter()
+            .filter(|trade| trade.loss_protection.is_some())
+            .collect::<Vec<_>>();
+        let mut protection_chains = BTreeMap::<String, Vec<&ResearchTradeProjection>>::new();
+        for &trade in &protected {
+            let protection = trade.loss_protection.as_ref().expect("filtered protection");
+            protection_chains
+                .entry(protection.reversal_chain_id.clone())
+                .or_default()
+                .push(trade);
+        }
+        let chain_rows = protection_chains
+            .iter()
+            .map(|(chain_id, chain)| {
+                let pnl = chain
+                    .iter()
+                    .filter_map(|trade| trade.pnl_micros)
+                    .sum::<i64>();
+                let reversed = chain.iter().any(|trade| {
+                    trade
+                        .loss_protection
+                        .as_ref()
+                        .is_some_and(|protection| protection.generation == 1)
+                });
+                let recovered = chain.iter().any(|trade| {
+                    trade.loss_protection.as_ref().is_some_and(|protection| {
+                        protection.generation == 1
+                            && protection.state == LossProtectionState::Recovered
+                    })
+                });
+                json!({
+                    "chainId": chain_id,
+                    "trades": chain.len(),
+                    "reversed": reversed,
+                    "recovered": recovered,
+                    "totalPnlMicros": pnl,
+                    "profitable": pnl > 0,
+                })
+            })
+            .collect::<Vec<_>>();
+        let reversed_chains = chain_rows
+            .iter()
+            .filter(|row| row["reversed"] == true)
+            .count();
+        let recovered_chains = chain_rows
+            .iter()
+            .filter(|row| row["recovered"] == true)
+            .count();
+        let profitable_chains = chain_rows
+            .iter()
+            .filter(|row| row["profitable"] == true)
+            .count();
         json!({
             "authority": "OBSERVED_SIM_TRADE_EVIDENCE",
             "completedTrades": completed,
@@ -3476,6 +3799,15 @@ impl LiveSimulationRuntime {
                 "entryRoundTripSpreadCostObservations": count_optional(|trade| trade.entry_round_trip_spread_cost_micros),
                 "exitSpreadCostMicros": sum_optional(|trade| trade.exit_spread_cost_micros),
                 "exitSpreadCostObservations": count_optional(|trade| trade.exit_spread_cost_micros)
+            },
+            "lossProtection": {
+                "policyVersion": LOSS_PROTECTION_POLICY_VERSION,
+                "protectedTradeRecords": protected.len(),
+                "chains": chain_rows.len(),
+                "reversedChains": reversed_chains,
+                "recoveredChains": recovered_chains,
+                "profitableChains": profitable_chains,
+                "chainEvidence": chain_rows,
             }
         })
     }
@@ -4805,6 +5137,7 @@ impl SessionEngine {
             match completed {
                 Ok(output) => {
                     self.fast_entry.entries = output.entries;
+                    self.fast_entry.protection_entries = output.protection_entries;
                     self.fast_entry.magazine = Some(output.magazine);
                     self.fast_entry.latest_evidence = output.evidence;
                     for item in &self.fast_entry.latest_evidence {
@@ -5085,10 +5418,11 @@ impl SessionEngine {
         let wave_forecast = wave_evaluation
             .as_ref()
             .and_then(|evaluation| evaluation.forecast.clone());
+        let protection_closure = self.simulation.apply_loss_protection(&trigger)?;
         let managed_positions = self
             .simulation
             .apply_fast_wave_management(&trigger, wave_forecast.as_ref())?;
-        let reversal_ready = !managed_positions.is_empty()
+        let reversal_ready = protection_closure.is_some()
             && !self.simulation.positions.values().any(|state| {
                 state.position.status != PositionStatus::Closed && state.position.symbol == symbol
             });
@@ -5121,18 +5455,29 @@ impl SessionEngine {
             }
             return Ok(());
         }
-        let entry = self
-            .fast_entry
-            .magazine
-            .as_ref()
-            .and_then(|magazine| magazine.ticket(&symbol, direction, event.decision_timestamp))
-            .and_then(|ticket| {
-                self.fast_entry
-                    .entries
-                    .get(&ticket.armed_ticket_id.to_string())
-            })
-            .cloned();
+        let entry = if reversal_ready {
+            self.fast_entry
+                .protection_entries
+                .get(&protection_entry_key(&symbol, direction))
+                .filter(|entry| event.decision_timestamp <= entry.ticket.armed_until)
+                .cloned()
+        } else {
+            self.fast_entry
+                .magazine
+                .as_ref()
+                .and_then(|magazine| magazine.ticket(&symbol, direction, event.decision_timestamp))
+                .and_then(|ticket| {
+                    self.fast_entry
+                        .entries
+                        .get(&ticket.armed_ticket_id.to_string())
+                })
+                .cloned()
+        };
         let Some(entry) = entry else {
+            if let Some(closure) = protection_closure.as_ref() {
+                self.simulation
+                    .finalize_loss_protection_attempt(closure, false);
+            }
             self.record_fast_decision(
                 event.session_id,
                 FastRuntimeDecision {
@@ -5151,6 +5496,65 @@ impl SessionEngine {
             );
             return Ok(());
         };
+        if let Some(closure) = protection_closure.as_ref()
+            && entry.evaluation.candidate.max_loss_micros
+                > closure.protection.root_maximum_loss_micros
+        {
+            self.simulation
+                .finalize_loss_protection_attempt(closure, false);
+            self.record_fast_decision(
+                event.session_id,
+                FastRuntimeDecision {
+                    trigger: trigger.clone(),
+                    fire: None,
+                    runtime_disposition: "FLAT_PROTECTED".to_owned(),
+                    runtime_reasons: vec!["REVERSAL_RISK_EXCEEDS_ROOT_RISK".to_owned()],
+                    submitted: false,
+                    raw_crossing_to_qualified_ms: u64::try_from(trigger.persistence_ms)
+                        .unwrap_or_default(),
+                    ingest_to_decision_ms: u64::try_from(hot_path_started.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
+                    hot_evaluation_micros: u64::try_from(hot_path_started.elapsed().as_micros())
+                        .unwrap_or(u64::MAX),
+                },
+            );
+            return Ok(());
+        }
+        let primed_opposite = (!reversal_ready && !open_symbol)
+            .then(|| {
+                self.fast_entry
+                    .protection_entries
+                    .get(&protection_entry_key(
+                        &symbol,
+                        opposite_wave_direction(direction),
+                    ))
+                    .filter(|protection| {
+                        event.decision_timestamp <= protection.ticket.armed_until
+                            && protection.evaluation.candidate.max_loss_micros
+                                <= entry.evaluation.candidate.max_loss_micros
+                    })
+                    .cloned()
+            })
+            .flatten();
+        if !reversal_ready && !open_symbol && primed_opposite.is_none() {
+            self.record_fast_decision(
+                event.session_id,
+                FastRuntimeDecision {
+                    trigger: trigger.clone(),
+                    fire: None,
+                    runtime_disposition: "HOLD".to_owned(),
+                    runtime_reasons: vec!["LOSS_PROTECTION_NOT_PRIMED".to_owned()],
+                    submitted: false,
+                    raw_crossing_to_qualified_ms: u64::try_from(trigger.persistence_ms)
+                        .unwrap_or_default(),
+                    ingest_to_decision_ms: u64::try_from(hot_path_started.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
+                    hot_evaluation_micros: u64::try_from(hot_path_started.elapsed().as_micros())
+                        .unwrap_or(u64::MAX),
+                },
+            );
+            return Ok(());
+        }
         let (consider_passed, consider_reasons) = self.simulation.dynamic_candidate_gate(
             &symbol,
             &entry.evaluation,
@@ -5228,12 +5632,12 @@ impl SessionEngine {
         let mut runtime_reasons = consider_reasons;
         if !managed_positions.is_empty() {
             runtime_reasons.push(format!(
-                "OPPOSITE_TRIGGER_EXIT_REQUESTED_FOR_{}_POSITIONS",
+                "WAVE_MANAGEMENT_EXIT_REQUESTED_FOR_{}_POSITIONS",
                 managed_positions.len()
             ));
         }
         if reversal_ready {
-            runtime_reasons.push("FAST_REVERSAL_COOLDOWN_BYPASS_READY".to_owned());
+            runtime_reasons.push("ONE_SHOT_LOSS_PROTECTION_READY".to_owned());
         }
         if decision.disposition == FireDisposition::FireSim {
             let submit_started = Instant::now();
@@ -5251,6 +5655,51 @@ impl SessionEngine {
                 decision_latency_ms: decision.decision_latency_ms.max(0),
             });
             self.simulation.forced_reversal = reversal_ready;
+            let loss_protection = if let Some(closure) = protection_closure.as_ref() {
+                let mut protection = closure.protection.clone();
+                protection.parent_position_id = Some(closure.parent_position_id.clone());
+                protection.generation = 1;
+                protection.reversals_used = protection.maximum_reversals;
+                protection.opposite_direction = opposite_wave_direction(direction);
+                protection.primed_candidate_id =
+                    entry.evaluation.candidate.candidate_id.to_string();
+                protection.primed_at = event.decision_timestamp;
+                protection.state = LossProtectionState::Reversed;
+                protection.original_realized_pnl_micros = closure.original_realized_pnl_micros;
+                Some(protection)
+            } else {
+                primed_opposite.as_ref().map(|protection_entry| {
+                    let root_risk = entry.evaluation.candidate.max_loss_micros.max(1);
+                    RuntimeLossProtection {
+                        policy_version: LOSS_PROTECTION_POLICY_VERSION.to_owned(),
+                        reversal_chain_id: format!(
+                            "LOSS-PROTECTION/{symbol}/{wave_id}/{}",
+                            event.decision_timestamp.timestamp_millis()
+                        ),
+                        root_position_id: String::new(),
+                        parent_position_id: None,
+                        generation: 0,
+                        maximum_reversals: LOSS_PROTECTION_MAX_REVERSALS,
+                        reversals_used: 0,
+                        opposite_direction: opposite_wave_direction(direction),
+                        primed_candidate_id: protection_entry
+                            .evaluation
+                            .candidate
+                            .candidate_id
+                            .to_string(),
+                        primed_at: event.decision_timestamp,
+                        state: LossProtectionState::Primed,
+                        loss_marks: 0,
+                        latest_adverse_excursion_return_on_risk: None,
+                        activated_at: None,
+                        activated_loss_return_on_risk: None,
+                        root_maximum_loss_micros: root_risk,
+                        original_realized_pnl_micros: 0,
+                        recovery_target_pnl_micros: loss_protection_recovery_target(root_risk),
+                    }
+                })
+            };
+            self.simulation.forced_loss_protection = loss_protection;
             let breakout_family = [entry.evaluation.candidate.kind];
             let submission = self.simulation.consider_with_wave(
                 &symbol,
@@ -5267,7 +5716,14 @@ impl SessionEngine {
             self.simulation.forced_wave_id = None;
             self.simulation.forced_trade_learning_context = None;
             self.simulation.forced_reversal = false;
-            submission?;
+            self.simulation.forced_loss_protection = None;
+            if let Err(error) = submission {
+                if let Some(closure) = protection_closure.as_ref() {
+                    self.simulation
+                        .finalize_loss_protection_attempt(closure, false);
+                }
+                return Err(error);
+            }
             submitted = self.simulation.selected_orders > selected_before;
             if submitted {
                 self.fast_entry.latency.record_submit(
@@ -5282,6 +5738,15 @@ impl SessionEngine {
             } else {
                 runtime_reasons.push("FINAL_CONSIDER_REJECTED".to_owned());
             }
+        }
+        if let Some(closure) = protection_closure.as_ref() {
+            self.simulation
+                .finalize_loss_protection_attempt(closure, submitted);
+            runtime_reasons.push(if submitted {
+                "ONE_SHOT_LOSS_PROTECTION_REVERSED".to_owned()
+            } else {
+                "ONE_SHOT_LOSS_PROTECTION_FLAT_NO_REENTRY".to_owned()
+            });
         }
         self.record_fast_decision(
             event.session_id,
@@ -6199,6 +6664,7 @@ impl SessionEngine {
                 "authority": FAST_WAVE_AUTHORITY,
                 "activationState": if self.fast_wave_activation.is_some() { "QUALIFIED_SIM_ACTIVE" } else { "SIM_LEARNING_ACTIVE" },
                 "magazine": self.fast_entry.magazine,
+                "protectionShelves": self.fast_entry.protection_entries.len(),
                 "actionFocus": self.fast_entry.focus,
                 "actionScores": self.fast_entry.action_scores,
                 "oiLandscapes": self.fast_entry.oi_landscapes,
@@ -7410,6 +7876,17 @@ impl SessionEngine {
                 ),
                 "forecastTrade": forecast_trade_control_view(&self.simulation.forecast_trade_policy),
                 "compiledForecastTrade": forecast_trade_control_view(&ForecastTradePolicy::default()),
+                "lossProtection": {
+                    "policyVersion": LOSS_PROTECTION_POLICY_VERSION,
+                    "watchReturnOnRisk": LOSS_PROTECTION_WATCH_RETURN_ON_RISK,
+                    "triggerReturnOnRisk": LOSS_PROTECTION_TRIGGER_RETURN_ON_RISK,
+                    "releaseReturnOnRisk": LOSS_PROTECTION_RELEASE_RETURN_ON_RISK,
+                    "confirmationMarks": LOSS_PROTECTION_CONFIRM_MARKS,
+                    "oppositeTriggerPersistenceMs": HotTriggerPolicy::default().reversal_persistence_ms,
+                    "maximumReversals": LOSS_PROTECTION_MAX_REVERSALS,
+                    "recoveryTargetReturnOnRootRisk": LOSS_PROTECTION_RECOVERY_TARGET_RETURN_ON_ROOT_RISK,
+                    "executionOrder": ["CLOSE_ROOT", "FINAL_GATE_OPPOSITE", "SUBMIT_REVERSAL"],
+                },
                 "overlay": overlay_control_view(self.simulation.execution_overlay.as_ref()),
                 "tradeLearner": self.simulation.trade_learner_activation.as_ref().map(|activation| json!({
                     "activationId": activation.activation_id,
@@ -7470,6 +7947,7 @@ impl SessionEngine {
                 "magazineGeneration": self.fast_entry.magazine.as_ref().map(|magazine| magazine.generation_id),
                 "magazineBuiltAt": self.fast_entry.magazine.as_ref().map(|magazine| magazine.built_at),
                 "armed": self.fast_entry.magazine.as_ref().map_or(0, |magazine| magazine.tickets.iter().filter(|ticket| ticket.armed_at <= now && now <= ticket.armed_until).count()),
+                "protectionShelves": self.fast_entry.protection_entries.len(),
                 "staged": self.fast_entry.magazine.as_ref().map_or(0, |magazine| magazine.staged.len()),
                 "blocked": self.fast_entry.magazine.as_ref().map_or(0, |magazine| magazine.blocked.len()),
                 "blockReasons": fast_block_reasons,
@@ -8913,6 +9391,25 @@ fn runtime_position_ui(state: &RuntimePositionEvidence) -> Option<UiPosition> {
         probability_stop_before_target: Some(state.probability_stop),
         probability_authority_level: Some("SCENARIO_EVALUATED".to_owned()),
         probability_updated_at: Some(state.scenario_updated_at),
+        loss_protection: state
+            .loss_protection
+            .as_ref()
+            .map(|protection| UiLossProtection {
+                policy_version: protection.policy_version.clone(),
+                reversal_chain_id: protection.reversal_chain_id.clone(),
+                generation: protection.generation,
+                maximum_reversals: protection.maximum_reversals,
+                reversals_used: protection.reversals_used,
+                state: loss_protection_state_ui_label(protection.state).to_owned(),
+                opposite_direction: wave_direction_label(protection.opposite_direction).to_owned(),
+                primed_candidate_id: protection.primed_candidate_id.clone(),
+                primed_at: protection.primed_at,
+                watch_return_on_risk: LOSS_PROTECTION_WATCH_RETURN_ON_RISK,
+                trigger_return_on_risk: LOSS_PROTECTION_TRIGGER_RETURN_ON_RISK,
+                latest_adverse_excursion_return_on_risk: protection
+                    .latest_adverse_excursion_return_on_risk,
+                recovery_target_pnl: protection.recovery_target_pnl_micros as f64 / 1_000_000.0,
+            }),
     })
 }
 
@@ -8949,6 +9446,45 @@ const fn spread_wave_direction(value: SpreadKind) -> WaveDirection {
         SpreadKind::BullCallDebit | SpreadKind::BullPutCredit => WaveDirection::Up,
         SpreadKind::BearPutDebit | SpreadKind::BearCallCredit => WaveDirection::Down,
     }
+}
+
+fn protection_entry_key(symbol: &str, direction: WaveDirection) -> String {
+    format!("{}|{direction:?}", symbol.to_ascii_uppercase())
+}
+
+const fn opposite_wave_direction(direction: WaveDirection) -> WaveDirection {
+    match direction {
+        WaveDirection::Up => WaveDirection::Down,
+        WaveDirection::Down => WaveDirection::Up,
+        WaveDirection::None => WaveDirection::None,
+    }
+}
+
+const fn wave_direction_label(direction: WaveDirection) -> &'static str {
+    match direction {
+        WaveDirection::Up => "UP",
+        WaveDirection::Down => "DOWN",
+        WaveDirection::None => "NONE",
+    }
+}
+
+const fn loss_protection_state_ui_label(state: LossProtectionState) -> &'static str {
+    match state {
+        LossProtectionState::Primed => "Primed",
+        LossProtectionState::LossWatch => "LossWatch",
+        LossProtectionState::Eligible => "Eligible",
+        LossProtectionState::ReversalRequested => "ReversalRequested",
+        LossProtectionState::Reversed => "Reversed",
+        LossProtectionState::Recovered => "Recovered",
+        LossProtectionState::Flattened => "Flattened",
+        LossProtectionState::Exhausted => "Exhausted",
+    }
+}
+
+const fn loss_protection_recovery_target(root_maximum_loss_micros: i64) -> i64 {
+    // The V1 policy freezes the recovery objective at exactly 2% of root risk. Integer division
+    // keeps fixed-point money deterministic and avoids converting authoritative micros to f64.
+    root_maximum_loss_micros / 50
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -9072,6 +9608,7 @@ fn build_fast_magazine(input: FastWarmInput) -> Result<FastWarmOutput> {
     let mut staged_candidates = Vec::new();
     let mut blocked = Vec::new();
     let mut entries = BTreeMap::new();
+    let mut protection_entries = BTreeMap::new();
     let mut family_counts = BTreeMap::<(String, WaveDirection), usize>::new();
     for item in &evidence {
         let mut ranked = item.fast_evaluations.iter().collect::<Vec<_>>();
@@ -9163,6 +9700,35 @@ fn build_fast_magazine(input: FastWarmInput) -> Result<FastWarmOutput> {
                 },
                 input.built_at,
             );
+            // Loss protection is constructed at the same time as the primary magazine. Once an
+            // original position has lost enough to invalidate its premise, the old directional
+            // opinion cannot prevent the one permitted protective flip; data health, consider(),
+            // freshness, economics, and risk still bind. This shelf is protection-only and cannot
+            // authorize an ordinary entry.
+            let mut protection_staged = staged.clone();
+            protection_staged.cached_veto_accepted = item.probability_up.is_some();
+            if let ArmResult::Armed(ticket) =
+                arm_candidate(protection_staged, input.built_at, policy)
+            {
+                let key = protection_entry_key(&item.symbol, direction);
+                protection_entries
+                    .entry(key)
+                    .or_insert_with(|| FastMagazineEntry {
+                        ticket,
+                        evaluation: evaluation.clone(),
+                        probability_up: item.probability_up,
+                        horizon_seconds: item.horizon_seconds,
+                        veto: CachedVeto {
+                            accepted: true,
+                            data_healthy: true,
+                            observed_at: item.forecast_observed_at,
+                            reason_codes: vec![
+                                "LOSS_PROTECTION_DIRECTIONAL_VETO_INVALIDATED_DATA_HEALTHY"
+                                    .to_owned(),
+                            ],
+                        },
+                    });
+            }
             match arm_candidate(staged, input.built_at, policy) {
                 ArmResult::Armed(ticket) => {
                     entries.insert(
@@ -9206,6 +9772,7 @@ fn build_fast_magazine(input: FastWarmInput) -> Result<FastWarmOutput> {
             authority: FAST_WAVE_AUTHORITY.to_owned(),
         },
         entries,
+        protection_entries,
         evidence,
         projections,
         oi_landscapes,
@@ -9514,6 +10081,8 @@ const fn exit_trigger_label(value: ExitTrigger) -> &'static str {
         ExitTrigger::TimeExit => "TIME_EXIT",
         ExitTrigger::ExpirationRisk => "EXPIRATION_RISK",
         ExitTrigger::PortfolioRisk => "PORTFOLIO_RISK",
+        ExitTrigger::LossProtection => "LOSS_PROTECTION",
+        ExitTrigger::ProtectionRecovery => "PROTECTION_RECOVERY",
         ExitTrigger::DataUnhealthy => "DATA_UNHEALTHY",
         ExitTrigger::AlreadyClosed => "ALREADY_CLOSED",
     }
@@ -12188,6 +12757,32 @@ mod tests {
         )
     }
 
+    fn loss_protection_for_test(
+        at: DateTime<Utc>,
+        root_maximum_loss_micros: i64,
+    ) -> RuntimeLossProtection {
+        RuntimeLossProtection {
+            policy_version: LOSS_PROTECTION_POLICY_VERSION.to_owned(),
+            reversal_chain_id: "loss-chain-test".to_owned(),
+            root_position_id: String::new(),
+            parent_position_id: None,
+            generation: 0,
+            maximum_reversals: LOSS_PROTECTION_MAX_REVERSALS,
+            reversals_used: 0,
+            opposite_direction: WaveDirection::Down,
+            primed_candidate_id: "primed-bear".to_owned(),
+            primed_at: at,
+            state: LossProtectionState::Primed,
+            loss_marks: 0,
+            latest_adverse_excursion_return_on_risk: None,
+            activated_at: None,
+            activated_loss_return_on_risk: None,
+            root_maximum_loss_micros,
+            original_realized_pnl_micros: 0,
+            recovery_target_pnl_micros: loss_protection_recovery_target(root_maximum_loss_micros),
+        }
+    }
+
     fn arm_consider_quotes(
         runtime: &mut LiveSimulationRuntime,
         candidate: &SpreadCandidate,
@@ -12407,7 +13002,7 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_reversal_bypasses_only_symbol_cooldown() {
+    fn loss_protection_reversal_bypasses_only_symbol_cooldown() {
         let at = Utc.with_ymd_and_hms(2026, 9, 18, 15, 0, 0).unwrap();
         let mut runtime = LiveSimulationRuntime::new(SimExecutionPolicy::default()).unwrap();
         runtime.last_market_at = Some(at);
@@ -12428,6 +13023,31 @@ mod tests {
             .consider(
                 "AMD",
                 Some(0.62),
+                std::slice::from_ref(&evaluation),
+                true,
+                &[SpreadKind::BullCallDebit],
+                300,
+                RunDirection::None,
+            )
+            .unwrap();
+        assert_eq!(
+            runtime
+                .selection_rejections
+                .get("LOSS_PROTECTION_CHAIN_AUTHORITY_MISSING"),
+            Some(&1)
+        );
+        assert!(runtime.orders.is_empty());
+        let mut protection = loss_protection_for_test(at, evaluation.candidate.max_loss_micros);
+        protection.root_position_id = "SIM/root-position".to_owned();
+        protection.parent_position_id = Some("SIM/root-position".to_owned());
+        protection.generation = 1;
+        protection.reversals_used = protection.maximum_reversals;
+        protection.state = LossProtectionState::Reversed;
+        runtime.forced_loss_protection = Some(protection);
+        runtime
+            .consider(
+                "AMD",
+                Some(0.62),
                 &[evaluation],
                 true,
                 &[SpreadKind::BullCallDebit],
@@ -12436,6 +13056,133 @@ mod tests {
             )
             .unwrap();
         assert_eq!(runtime.selected_orders, 1);
+    }
+
+    #[test]
+    fn loss_protection_arms_on_fill_and_permits_exactly_one_close_then_reverse() {
+        let at = Utc.with_ymd_and_hms(2026, 9, 18, 15, 0, 0).unwrap();
+        let mut runtime = LiveSimulationRuntime::new(SimExecutionPolicy::default()).unwrap();
+        runtime.last_market_at = Some(at);
+        runtime
+            .underlying_prices
+            .insert("AMD".to_owned(), 186_000_000);
+        let evaluation = directional_evaluation();
+        let candidate = evaluation.candidate.clone();
+        let protection = loss_protection_for_test(at, candidate.max_loss_micros);
+        runtime.forced_loss_protection = Some(protection);
+        arm_consider_quotes(&mut runtime, &candidate, at);
+        runtime
+            .consider(
+                "AMD",
+                Some(0.62),
+                &[evaluation],
+                true,
+                &[SpreadKind::BullCallDebit],
+                300,
+                RunDirection::None,
+            )
+            .unwrap();
+        runtime.forced_loss_protection = None;
+        let order = runtime.orders.values().next().expect("protected order");
+        assert_eq!(order.loss_protection.as_ref().unwrap().maximum_reversals, 1);
+
+        for quote in [
+            sim_quote_for_entry_gate(
+                &candidate.long_leg.symbol,
+                1_980_000,
+                1_990_000,
+                at + ChronoDuration::milliseconds(30),
+            ),
+            sim_quote_for_entry_gate(
+                &candidate.short_leg.symbol,
+                1_000_000,
+                1_010_000,
+                at + ChronoDuration::milliseconds(31),
+            ),
+            sim_quote_for_entry_gate(
+                &candidate.long_leg.symbol,
+                1_980_000,
+                1_990_000,
+                at + ChronoDuration::milliseconds(36),
+            ),
+        ] {
+            let events = runtime.exchange.on_quote(quote).unwrap();
+            runtime.consume_execution_events(events).unwrap();
+        }
+        assert_eq!(
+            runtime.positions.len(),
+            1,
+            "order events: {:?}",
+            runtime
+                .orders
+                .values()
+                .flat_map(|order| order.events.iter().map(|event| (
+                    event.state,
+                    event.reason_codes.clone(),
+                    event.fill.as_ref().map(|fill| fill.net_price_micros)
+                )))
+                .collect::<Vec<_>>()
+        );
+
+        for second in [1_i64, 2] {
+            let marked_at = at + ChronoDuration::seconds(second);
+            runtime.quotes.insert(
+                candidate.long_leg.symbol.clone(),
+                sim_quote_for_entry_gate(
+                    &candidate.long_leg.symbol,
+                    1_870_000,
+                    1_880_000,
+                    marked_at,
+                ),
+            );
+            runtime.quotes.insert(
+                candidate.short_leg.symbol.clone(),
+                sim_quote_for_entry_gate(
+                    &candidate.short_leg.symbol,
+                    1_000_000,
+                    1_010_000,
+                    marked_at,
+                ),
+            );
+            runtime.mark_open_positions(marked_at).unwrap();
+        }
+        let open = runtime
+            .positions
+            .values()
+            .find(|state| state.position.status != PositionStatus::Closed)
+            .unwrap();
+        assert_eq!(
+            open.loss_protection.as_ref().unwrap().state,
+            LossProtectionState::Eligible
+        );
+
+        let trigger_at = at + ChronoDuration::seconds(2);
+        let trigger = HotTrigger {
+            hot_trigger_id: tasty6_core::HotTriggerId::derived("loss-protection-trigger"),
+            source_snapshot_id: SnapshotId::derived("loss-protection-snapshot"),
+            symbol: "AMD".to_owned(),
+            observed_at: trigger_at,
+            ignition_at: trigger_at - ChronoDuration::milliseconds(500),
+            action: HotTriggerAction::FireDown,
+            score: -2.0,
+            persistence_ms: 500,
+            reason_codes: vec!["OPPOSITE_BREAKOUT_CONFIRMED".to_owned()],
+            trigger_version: HOT_TRIGGER_VERSION.to_owned(),
+            authority: FAST_WAVE_AUTHORITY.to_owned(),
+        };
+        let closure = runtime
+            .apply_loss_protection(&trigger)
+            .unwrap()
+            .expect("eligible loss must close before reversal");
+        assert_eq!(closure.protection.maximum_reversals, 1);
+        assert!(runtime.apply_loss_protection(&trigger).unwrap().is_none());
+        runtime.finalize_loss_protection_attempt(&closure, true);
+        let root = runtime.positions.get(&closure.parent_position_id).unwrap();
+        assert_eq!(root.loss_protection.as_ref().unwrap().reversals_used, 1);
+        assert_eq!(
+            root.loss_protection.as_ref().unwrap().state,
+            LossProtectionState::Reversed
+        );
     }
 
     #[test]
@@ -13885,6 +14632,7 @@ mod tests {
             entry_liquidation_pnl_micros: None,
             entry_liquidation_return_on_risk: None,
             stop_loss_return_on_risk: None,
+            loss_protection: None,
             prediction_id: format!("prediction-{id}"),
             candidate_id: format!("candidate-{id}"),
             policy_version: "test-policy-v1".to_owned(),

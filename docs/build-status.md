@@ -2,6 +2,26 @@
 
 Acceptance gates are recorded here. A later failure or contract change reopens affected gates.
 
+## 2026-09-26 One-shot loss protection V5
+
+- Every automatic hot-path root entry now requires a fresh opposite-side protection ticket at no
+  more than the root's defined risk. The daily-order check reserves capacity for that ticket while
+  the root is open.
+- Protection is based on post-fill adverse excursion, not opening spread friction: watch begins at
+  −6%, and two healthy one-second marks at or below −10% make the root eligible. A 500 ms opposite
+  breakout closes the root first and only then performs the final gate and SIM submission.
+- A persisted chain permits exactly one reversal. Generation one cannot reverse, cannot increase
+  root risk, and closes when combined after-cost chain P&L reaches +2% of root risk or an ordinary
+  risk exit fires. A stale, missing, oversized, or rejected reversal leaves the account flat.
+- TastyCast's old directional opinion may not veto protection after observed loss invalidates the
+  premise, but data health, ticket/quote freshness, economics, `consider()`, order capacity, daily
+  loss, overlap, and portfolio risk remain binding.
+- The position projection and cockpit expose protection state, direction, trigger, generation, and
+  reversal usage. Research attribution groups root and child by chain and reports reversed,
+  recovered, and profitable chains using observed after-cost SIM P&L.
+- Focused position-manager and end-to-end session-engine lifecycle tests cover close-before-reverse
+  and the one-reversal ceiling. Broker-write capability remains `NONE`.
+
 ## 2026-09-26 Fast directional and reversal policy V4
 
 - Fast shelves now use separate direction-conditioned ScenarioSets instead of valuing both sides

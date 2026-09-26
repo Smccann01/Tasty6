@@ -230,6 +230,14 @@ function PositionRow({
       <td>
         <strong>{position.symbol}</strong>
         <small>{position.structure}</small>
+        {position.lossProtection && (
+          <small className="position-protection">
+            Protection {position.lossProtection.state.replace(/([a-z])([A-Z])/g, '$1 $2')}
+            {' · '}{position.lossProtection.reversalsUsed}/{position.lossProtection.maximumReversals}
+            {' · '}{position.lossProtection.oppositeDirection}
+            {' @ '}{(position.lossProtection.triggerReturnOnRisk * 100).toFixed(0)}%
+          </small>
+        )}
         <code>{position.positionId}</code>
       </td>
       <td>{position.quantity}</td>

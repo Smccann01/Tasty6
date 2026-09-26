@@ -1066,6 +1066,7 @@ td button { border: 0; padding: 3px 6px; color: #e5edf3; background: transparent
 .position-scroll td:first-child { display: grid; gap: 2px; min-width: 210px; }
 .position-scroll td:first-child strong { color: #e1e9f0; font-size: 12px; }
 .position-scroll td small { display: block; color: #647689; font-size: 8px; }
+.position-scroll td small.position-protection { width: fit-content; margin-top: 2px; border: 1px solid #73501f; border-radius: 999px; padding: 2px 6px; color: #ffb55d; background: rgba(95, 54, 12, .24); font-weight: 850; letter-spacing: .045em; }
 .position-scroll td code { color: #3f5162; font-size: 7px; }
 .position-status { display: block; color: #9eb0c1; font-size: 8px; font-weight: 850; letter-spacing: .07em; }
 .manager-action { display: inline-flex; border: 1px solid #344657; border-radius: 999px; padding: 3px 6px; color: #9db0c2; background: #111b25; font-size: 7px; font-weight: 900; letter-spacing: .06em; white-space: nowrap; }
@@ -1529,6 +1530,7 @@ footer { max-width: 1680px; margin: 0 auto; padding: 14px 28px 24px; display: fl
 :root[data-theme="light"] .probability-history small,
 :root[data-theme="light"] .position-scroll td small,
 :root[data-theme="light"] .position-record-summary { color: var(--muted); }
+:root[data-theme="light"] .position-scroll td small.position-protection { color: #9a4d00; border-color: #fdba74; background: #fff7ed; }
 :root[data-theme="light"] .position-source { color: #1d4ed8; background: #eff6ff; border-color: #bfdbfe; }
 :root[data-theme="light"] .position-source.source-live { color: #b91c1c; background: #fef2f2; border-color: #fecaca; }
 :root[data-theme="light"] .maturity-metrics > div { background: #ffffff; border-color: var(--line); }

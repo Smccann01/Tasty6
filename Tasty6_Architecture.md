@@ -1276,7 +1276,7 @@ independent clocks:
 | Clock | Responsibility | Frozen cadence/budget |
 |---|---|---|
 | Warm | consume prepared causal projections; build option/OI terrain, ScenarioSet, all four vertical families, exact evaluations, static `consider()` preclear, and immutable magazine on a background worker | coalescing publication cadence; never grants freshness beyond each ticket TTL |
-| Hot | update 250 ms price/flow buckets, detect a causal range breakout with aligned velocity, update Action Hunter's 20/5/3 focus, enforce one-second new-entry or 500 ms opposing-position persistence, select a prebuilt ticket, and run bounded quote/risk/remaining-move gates | invoked immediately after market/simulation ingestion and before snapshot, mover, prediction, persistence, UI, or fast-entry journal writes |
+| Hot | update 250 ms price/flow buckets, detect a causal range breakout with aligned velocity, update Action Hunter's 20/5/3 focus, enforce one-second new-entry or 500 ms eligible loss-protection persistence, select a prebuilt ticket, and run bounded quote/risk/remaining-move gates | invoked immediately after market/simulation ingestion and before snapshot, mover, prediction, persistence, UI, or fast-entry journal writes |
 
 The warm path retains up to four candidates for each symbol and direction. Every candidate binds the
 source snapshot/evaluation, exact contract IDs and quantities, bid/ask timestamps, Greek timestamps,
@@ -1299,7 +1299,7 @@ The hot actor has no TastyCast, V4, GBDT, TimesFM, chain crawl, Pareto search, o
 It emits `FIRE_UP`, `FIRE_DOWN`, or `HOLD` only after price breaks beyond a causal pre-ignition
 range with aligned velocity. Noise-normalized breakout strength dominates the score; acceleration,
 underlying/option participation, delta flow, and optional IV acceleration confirm it. The trigger
-uses 250 ms buckets, one-second persistence, a 500 ms opposing-position reversal persistence, a
+uses 250 ms buckets, one-second persistence, a 500 ms loss-protection reversal persistence, a
 500 ms maximum sample gap, and a 500 ms release. A
 fire requires a direction-matched live ticket, no hard cached TastyCast opposition, a two-second live quote last-look for every leg,
 sufficient remaining excursion and time, first-20%-of-wave entry, no prior fire for the WaveId, and
@@ -1310,14 +1310,21 @@ the two values cannot drift independently. The authoritative SIM state then exec
 and drained by the publication cycle instead of blocking the market-event path.
 
 Fast fills use the attached canonical Wave `WaveId` and `wave_started_at` when a direction-matched
-Wave evaluation is already available, otherwise a deterministic local ignition identity. A
-confirmed opposing breakout exits the old position first and may bypass only the 15-minute symbol
-cooldown for its same-tick replacement. It cannot bypass freshness, economics, `consider()`, loss,
-capacity, liquidity, or portfolio-risk gates. The
+Wave evaluation is already available, otherwise a deterministic local ignition identity. Every
+root fill carries a persisted `TASTY6_ONE_SHOT_LOSS_PROTECTION_V1` chain and starts only when a
+fresh opposite-side ticket is available at no more than the root's defined risk. Adverse excursion
+from the post-fill liquidation baseline enters watch at −6% and becomes reversal-eligible after two
+healthy marks at or below −10%. A confirmed 500 ms opposing breakout then exits the old position
+first and may bypass only the 15-minute symbol cooldown for its same-tick replacement. Generation
+one consumes the chain's sole reversal and cannot reverse again. A missing or rejected replacement
+leaves the book flat. It cannot bypass freshness, economics, `consider()`, loss, capacity,
+liquidity, or portfolio-risk gates. The
 canonical start controls the late-entry gate, so a newly observed local trigger cannot reset an old
 wave's age. Risk exits are processed before the hot signal. Cached WaveForecast health additionally
 drives continuation collapse, remaining-reward collapse, exhaustion, and reversal exits; trigger
-release/opposition remains a faster local exit input. The existing position manager owns the actual
+release remains a faster local exit input. A generation-one position closes when root plus child
+after-cost P&L reaches +2% of root risk, while ordinary risk exits remain authoritative. The
+existing position manager owns the actual
 option mark and exit, and the time policy is capped at 600 seconds for all WaveId positions.
 
 Profitability-probability estimation, calibration, storage, ranking, and gating have been removed

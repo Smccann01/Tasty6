@@ -169,6 +169,28 @@ pub struct UiPosition {
     pub probability_authority_level: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probability_updated_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss_protection: Option<UiLossProtection>,
+}
+
+/// Auditable one-shot protection attached to a simulated position. Generation zero is the
+/// original trade; generation one is its sole permitted reversal.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiLossProtection {
+    pub policy_version: String,
+    pub reversal_chain_id: String,
+    pub generation: u8,
+    pub maximum_reversals: u8,
+    pub reversals_used: u8,
+    pub state: String,
+    pub opposite_direction: String,
+    pub primed_candidate_id: String,
+    pub primed_at: DateTime<Utc>,
+    pub watch_return_on_risk: f64,
+    pub trigger_return_on_risk: f64,
+    pub latest_adverse_excursion_return_on_risk: Option<f64>,
+    pub recovery_target_pnl: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

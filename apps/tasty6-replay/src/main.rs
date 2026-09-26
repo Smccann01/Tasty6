@@ -514,6 +514,7 @@ fn position_ui_projection(accumulator: PositionProjectionAccumulator) -> tasty6_
         probability_stop_before_target: None,
         probability_authority_level: None,
         probability_updated_at: None,
+        loss_protection: None,
     }
 }
 
@@ -574,6 +575,8 @@ const fn exit_trigger_label(trigger: tasty6_positions::ExitTrigger) -> &'static 
         tasty6_positions::ExitTrigger::TimeExit => "TIME_EXIT",
         tasty6_positions::ExitTrigger::ExpirationRisk => "EXPIRATION_RISK",
         tasty6_positions::ExitTrigger::PortfolioRisk => "PORTFOLIO_RISK",
+        tasty6_positions::ExitTrigger::LossProtection => "LOSS_PROTECTION",
+        tasty6_positions::ExitTrigger::ProtectionRecovery => "PROTECTION_RECOVERY",
         tasty6_positions::ExitTrigger::DataUnhealthy => "DATA_UNHEALTHY",
         tasty6_positions::ExitTrigger::AlreadyClosed => "ALREADY_CLOSED",
     }

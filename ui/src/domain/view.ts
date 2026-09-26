@@ -483,6 +483,23 @@ export interface PositionView {
   probabilityStopBeforeTarget?: number | null
   probabilityAuthorityLevel?: EvidenceAuthorityLevel | null
   probabilityUpdatedAt?: string | null
+  lossProtection?: LossProtectionView | null
+}
+
+export interface LossProtectionView {
+  policyVersion: string
+  reversalChainId: string
+  generation: number
+  maximumReversals: number
+  reversalsUsed: number
+  state: 'Primed' | 'LossWatch' | 'Eligible' | 'ReversalRequested' | 'Reversed' | 'Recovered' | 'Flattened' | 'Exhausted'
+  oppositeDirection: 'UP' | 'DOWN'
+  primedCandidateId: string
+  primedAt: string
+  watchReturnOnRisk: number
+  triggerReturnOnRisk: number
+  latestAdverseExcursionReturnOnRisk: number | null
+  recoveryTargetPnl: number
 }
 
 export interface PositionMarkView {
