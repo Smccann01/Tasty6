@@ -173,7 +173,7 @@ FAST_ACTIVATION="${LEARNING_ROOT}/fast-wave-activation.json"
 if [[ -f "${FAST_ACTIVATION}" ]]; then
   info 'fast-wave activation file is present; runtime must still validate it before SIM authority'
 else
-  info 'fast-wave activation absent: Fast Wave will remain SHADOW_ONLY'
+  info 'fast-wave activation absent: bounded SIM_LEARNING_ACTIVE is enabled; broker writes remain disabled'
 fi
 
 # ---------------------------------------------------------------------------

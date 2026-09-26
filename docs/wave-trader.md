@@ -46,7 +46,7 @@ Action Hunter focus + cached forecast         250 ms price/flow tape
   → STAGED / ARMED / BLOCKED                     → fresh-ticket lookup
   → age-indexed remaining-excursion curve        → cached-veto + bounded dynamic risk
   → immutable 3 s magazine                       → authoritative consider() bind
-                                                  → governed SIM submit or shadow record
+                                                  → bounded SIM learning submit
 ```
 
 `StagedCandidate`, `ArmedTicket`, `HotTrigger`, and `FireDecision` have immutable IDs and causal
@@ -62,12 +62,20 @@ late-entry clock; a later local trigger cannot make an old wave young again.
 
 The executable magazine uses only the four vertical families already supported by the session
 engine. Single calls and puts remain research expressions until they have a first-class execution
-contract. Both directional shelves are built even while the cached veto is closed; `ABSTAIN` leaves
-them staged/blocked and can never arm or fire them. Each warm preclear runs the unchanged
-`consider()` against a cloned current SIM state with direction-local evidence. The fire tick runs a
-small dynamic risk check, then the real state binds the exact candidate through unchanged
-`consider()`. This preserves pause, overlap, slot, loss, defined-risk, cooldown, teacher, liquidity,
-fill-uncertainty, and liquidation-buffer gates without cloning the runtime on the hot path.
+contract. Both directional shelves are built continuously. An ordinary cached TastyCast `ABSTAIN`
+does not close them; a recent forecast is a veto only when it strongly opposes the breakout
+direction. Each warm preclear runs `consider()` against a cloned current SIM state with
+direction-local evidence. Modeled POP is retained as research evidence but has no admission or
+ranking authority. The fire tick runs a small dynamic risk check, then the real state binds the
+breakout-selected family through `consider()`. This preserves pause, overlap, slot, loss,
+defined-risk, cooldown, teacher, liquidity, fill-uncertainty, positive after-cost economics, and
+liquidation-buffer gates without cloning the runtime on the hot path.
+
+The hot trigger is causal and breakout-first. It compares the current price with a pre-ignition
+reference range, noise-normalizes the distance outside that range, requires velocity in the same
+direction, then blends acceleration and participation as confirmation. Acceleration inside the old
+range cannot fire. The default confirmation remains one second so a single noisy print does not
+become a trade.
 
 `<state-dir>/fast-entry.json` publishes the current magazine, Action Hunter focus, blocked rows,
 recent trigger/fire decisions, worker health, shadow/submission counts, deliberate confirmation time,
@@ -149,10 +157,11 @@ cargo run -p tasty6-wave-app --bin tasty6-fast-qualify -- \
 The `FastEntryQualificationReport` gates p95 ingest-to-decision, p99 hot evaluation, p95
 qualified-to-submit, first-20%-of-wave fill rate, capture improvement versus control, false fires,
 MAE, expectancy, and tail loss. Its content-bound `FastWaveActivation` must freeze
-`FAST_WAVE_HOT_TRIGGER_V1`, `FAST_WAVE_MAGAZINE_V2`, and `FAST_WAVE_FIRE_V2`; pass it separately with
-`--fast-wave-activation <artifact>`. Generic `WaveActivation` JSON no longer deserializes as this
-authority. Until the fast campaign qualifies, the magazine and fire decisions run in shadow while
-the original selection path remains the control.
+`FAST_WAVE_DIRECTIONAL_BREAKOUT_TRIGGER_V2`, `FAST_WAVE_MAGAZINE_V2`, and `FAST_WAVE_FIRE_V2`; pass
+it separately with `--fast-wave-activation <artifact>`. Generic `WaveActivation` JSON does not
+deserialize as this authority. Without the artifact the engine is `SIM_LEARNING_ACTIVE` and may
+submit bounded SIM breakout trades. With a valid artifact it is `QUALIFIED_SIM_ACTIVE`. Both modes
+remain broker-disabled; qualification changes evidence status, not live-write capability.
 
 The OpenAI workflows read `OPENAI_API_KEY` only from the environment and use the Responses API with
 `store: false` and strict schemas:

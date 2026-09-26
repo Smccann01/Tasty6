@@ -6,16 +6,11 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const TRADE_QUALIFICATION_POLICY_V1: &str = "TASTY6_TRADE_QUALIFICATION_SHADOW_V1";
-const PROBABILITY_COMPARISON_EPSILON: f64 = 1.0e-12;
+pub const TRADE_QUALIFICATION_POLICY_V1: &str = "TASTY6_TRADE_QUALIFICATION_DIRECTIONAL_EV_V2";
 // DXLink's authoritative option-Greek events arrive on an approximately five-minute cadence.
 // Quotes remain independently strict; this buffer prevents a healthy provider cadence from
 // creating a four-minute qualification blackout between Greek observations.
 const LIVE_PROVIDER_GREEKS_MAX_AGE_SECONDS: i64 = 330;
-
-fn probability_at_least(value: f64, threshold: f64) -> bool {
-    value.is_finite() && value + PROBABILITY_COMPARISON_EPSILON >= threshold
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -108,7 +103,6 @@ pub struct TradeQualificationResult {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TradeQualificationPolicy {
     pub minimum_direction_probability: f64,
-    pub minimum_modeled_probability_profit: f64,
     pub minimum_expected_return_on_risk: f64,
     pub minimum_directional_delta: f64,
     pub minimum_liquidity_score: f64,
@@ -122,7 +116,6 @@ impl TradeQualificationPolicy {
     pub const fn shadow_v1() -> Self {
         Self {
             minimum_direction_probability: 0.58,
-            minimum_modeled_probability_profit: 0.55,
             minimum_expected_return_on_risk: 0.02,
             minimum_directional_delta: 0.05,
             minimum_liquidity_score: 50.0,
@@ -168,29 +161,25 @@ pub fn qualify_trade(
 
     let scenario_pass = input.expected_pnl > 0.0
         && input.expected_return_on_risk >= policy.minimum_expected_return_on_risk
-        && probability_at_least(
-            input.modeled_probability_profit,
-            policy.minimum_modeled_probability_profit,
-        )
         && input
             .probability_target
             .zip(input.probability_stop)
             .is_none_or(|(target, stop)| target >= stop);
+    let target_edge = input
+        .probability_target
+        .zip(input.probability_stop)
+        .map_or(0.5, |(target, stop)| (0.5 + target - stop).clamp(0.0, 1.0));
     push_check(
         &mut checks,
         &mut reasons,
         "SCENARIO_ECONOMICS",
         scenario_pass,
-        f64::midpoint(
-            input.modeled_probability_profit,
-            input.expected_return_on_risk.max(0.0),
-        )
-        .clamp(0.0, 1.0),
+        f64::midpoint(input.expected_return_on_risk.max(0.0), target_edge).clamp(0.0, 1.0),
         format!(
-            "POP {:.1}% · EV ${:.2} · EV/risk {:.1}%",
-            input.modeled_probability_profit * 100.0,
+            "EV ${:.2} · EV/risk {:.1}% · POP {:.1}% research-only",
             input.expected_pnl,
-            input.expected_return_on_risk * 100.0
+            input.expected_return_on_risk * 100.0,
+            input.modeled_probability_profit * 100.0,
         ),
     );
 

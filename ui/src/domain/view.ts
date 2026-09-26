@@ -686,7 +686,7 @@ export interface ResearchReportView {
 }
 
 export interface ControlPlaneSimExecutionView {
-  minimumModeledProbabilityProfit: number
+  probabilityProfitAuthority: 'RESEARCH_ONLY_NO_EXECUTION_GATE'
   minimumReturnOnRisk: number
   minimumExpectedPnl?: number
   minimumLiquidityScore: number
@@ -710,7 +710,7 @@ export interface ControlPlaneForecastTradeView {
   invalidationGraceSeconds?: number
   ranking: {
     expectedValue: number
-    probabilityProfit: number
+    directionalEdge: number
     returnOnRisk: number
     liquidity: number
   }
@@ -768,7 +768,7 @@ export interface CompatibilityCounterfactualPopulationView {
 
 export interface AdmissionExplorationPopulationView extends CompatibilityCounterfactualPopulationView {
   censored: number
-  promotionState: 'SHADOW_ONLY_COLLECTING_EVIDENCE' | 'REVIEW_ELIGIBLE'
+  promotionState: 'SHADOW_ONLY_COLLECTING_EVIDENCE' | 'REVIEW_ELIGIBLE' | 'RETIRED_POP_FLOOR_RESEARCH_ONLY'
 }
 
 export interface ControlPlanePolicyView {
@@ -803,14 +803,14 @@ export interface DecisionFunnelView {
 
 export interface CounterfactualPolicyView {
   policy: string
-  minimumPop: number
+  minimumDirectionalEdge: number
   minimumReturnOnRisk: number
   eligibleNow: number
 }
 
 export interface FastEntryControlView {
   runtimeVersion: string
-  activationState: 'SHADOW_ONLY' | 'QUALIFIED_SIM_ACTIVE'
+  activationState: 'SIM_LEARNING_ACTIVE' | 'QUALIFIED_SIM_ACTIVE'
   focus: {
     watch: string[]
     hot: string[]

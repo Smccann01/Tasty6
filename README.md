@@ -108,28 +108,20 @@ It combines bounded action scanning, causal flow windows, OI terrain, stateful w
 short-horizon barrier races, real-contract selection, risk-first management, and post-hoc labels.
 The fast-entry slice keeps up to four exact vertical candidates per symbol and side staged on an
 independent warm worker. The worker owns ScenarioSet construction, four-family spread generation,
-evaluation, and static `consider()` preclear; `ABSTAIN` blocks arming but no longer prevents both
-sides from being constructed. Only fresh quotes, Greeks, a cached TastyCast acceptance, and a
-successful preclear can produce a three-second `ARMED` ticket. The market-event hot path uses price
-velocity/acceleration, underlying and option volume velocity, call/put delta flow, optional IV
-acceleration, and one-second persistence; it never waits for a forecast, chain crawl, foundation
-model, structure search, or audit write. At fire time a bounded dynamic portfolio check runs before
-the authoritative `consider()` binds the exact candidate for SIM submission. Filled fast entries
-prefer the canonical sidecar `WaveId` when available, consume cached Wave health for continuation,
-remaining-reward, exhaustion, and reversal exits, and retain the hard 600-second ceiling.
+evaluation, and static `consider()` preclear. Ordinary TastyCast abstention no longer blocks a
+directional ticket; only a fresh cached forecast that strongly opposes the breakout can veto it.
+The market-event hot path requires an actual break beyond a causal pre-ignition range, aligned
+velocity, and one second of persistence. It never waits for forecast inference, chain crawling,
+structure search, or audit writes. At fire time fresh quotes, remaining excursion, positive
+after-cost economics, and bounded portfolio risk must still pass before the authoritative
+`consider()` binds the exact candidate for SIM submission.
 
-Admission has two deliberately separate lanes. Operating SIM remains fail-closed behind calibrated
-POP, positive EV, risk, teacher, freshness, and `consider()` gates. A bounded
-`ADMISSION_EXPLORATION` lane samples candidates that pass the full shadow economics/freshness
-qualification but are blocked by the calibrated-POP floor. Those orders use an isolated research
-exchange, never enter Daily P&L, and have no broker or operating authority. Completed outcomes feed
-a structure × horizon × regime after-cost edge artifact; promotion remains manual and requires at
-least 100 samples across five trading days with a positive conservative 95% lower bound.
-
-This changed entry timing requires its own `FastWaveActivation` artifact, bound to
-`FAST_WAVE_HOT_TRIGGER_V1`, `FAST_WAVE_MAGAZINE_V2`, and `FAST_WAVE_FIRE_V2`. An older Wave
-activation cannot authorize it. Without that separately qualified artifact, fast decisions are
-journaled as shadow evidence while the existing TastyCast path remains the operating control. See
+Modeled POP remains recorded for calibration and trade attribution, but it has no entry-gate or
+ranking authority. The former POP-floor admission-exploration sampler is retired; directional
+breakout SIM trades now supply the learner with the relevant completed-trade evidence directly.
+Missing fast qualification activates the bounded `SIM_LEARNING_ACTIVE` lane rather than a no-op
+shadow lane. A valid `FastWaveActivation` marks the same broker-disabled path as
+`QUALIFIED_SIM_ACTIVE`; neither state grants live broker-write authority. See
 [`docs/wave-trader.md`](docs/wave-trader.md).
 
 OpenAI tactical and post-session research workflows are optional, read-only, schema-constrained,

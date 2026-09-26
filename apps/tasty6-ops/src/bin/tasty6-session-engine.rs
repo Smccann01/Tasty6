@@ -28,14 +28,14 @@ use tasty6_options::{
     CompatibilityObjective, ContractProjectionInput, ContractUiProjection, ExitPolicy,
     ForecastCompatibilityActivation, ForecastCompatibilityPolicy, ForecastCompatibilitySummary,
     ForecastFit, GreekExposure, GreekScenario, LegSide, ModelAuthority, OptionAnalyticsSnapshot,
-    OptionModelPolicy, OptionQuote, OptionRight, PriceEffect, QualificationDisposition,
-    SIM_POP_CALIBRATION_VERSION, ScenarioPath, ScenarioSet, ScenarioStep, SpreadCandidate,
-    SpreadEvaluation, SpreadGenerationConfig, SpreadKind, StrategyOpportunityUiView,
-    TradeDirection, TradeQualificationInput, TradeQualificationPolicy, apply_barrier_calibration,
+    OptionModelPolicy, OptionQuote, OptionRight, PriceEffect, SIM_POP_CALIBRATION_VERSION,
+    ScenarioPath, ScenarioSet, ScenarioStep, SpreadCandidate, SpreadEvaluation,
+    SpreadGenerationConfig, SpreadKind, StrategyOpportunityUiView, TradeDirection,
+    TradeQualificationInput, TradeQualificationPolicy, apply_barrier_calibration,
     apply_forecast_cycle, assess_forecast_compatibility, evaluate_spreads, fit_sim_pop_curve,
     generate_spreads, model_option_scenario, project_contracts_for_ui,
     project_strategy_opportunities, project_uncalibrated_spreads_for_ui, qualify_trade,
-    score_shadow_hierarchy, selection_pop,
+    score_shadow_hierarchy,
 };
 use tasty6_platform::{
     PerformanceMode, PerformanceMonitor, format_accelerator_status, probe_accelerator_maybe_skipped,
@@ -74,7 +74,7 @@ use tasty6_wave::{
     Direction as WaveDirection, DynamicFireState, FAST_WAVE_AUTHORITY, FIRE_POLICY_VERSION,
     FastEntryLatencyMetrics, FastWaveActivation, FireDecision, FireDisposition, FireGatePolicy,
     FlowPersistence, FocusAllocation, FocusPolicy, HOT_TRIGGER_VERSION, HotFeatureSample,
-    HotTrigger, HotTriggerEngine, HotTriggerPolicy, MAGAZINE_POLICY_VERSION,
+    HotTrigger, HotTriggerAction, HotTriggerEngine, HotTriggerPolicy, MAGAZINE_POLICY_VERSION,
     MagazineFreshnessPolicy, MagazineSnapshot, OiLandscape, OiLandscapePolicy, OiStrike,
     OptionFlowFeatures, RemainingExcursionCurve, StagedCandidate, TradeLearnerActivation,
     UnderlyingFeatures, WAVE_AUTHORITY, WaveActivation, WaveEvaluation, WaveForecast, WaveHealth,
@@ -96,7 +96,6 @@ const RESEARCH_TRADE_ARCHIVE_LIMIT: usize = 50_000;
 const MAX_RESEARCH_TRADE_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_STRIKE_EVIDENCE_REPORT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_COUNTERFACTUAL_CANDIDATES_PER_FORECAST: usize = 2;
-const MAX_ADMISSION_EXPLORATION_CANDIDATES_PER_FORECAST: usize = 1;
 const MAX_COUNTERFACTUAL_OPEN_OR_PENDING: usize = 8;
 const MAX_ADMISSION_EXPLORATION_OPEN_OR_PENDING: usize = 4;
 const MAX_COUNTERFACTUAL_SEEN: usize = 5_000;
@@ -104,15 +103,22 @@ const COUNTERFACTUAL_POLICY_VERSION: &str = "TASTY6_COMPATIBILITY_COUNTERFACTUAL
 const COUNTERFACTUAL_AUTHORITY: &str = "RESEARCH_ONLY_NO_EXECUTION_AUTHORITY";
 const STRIKE_CAMPAIGN_ID: &str = "TASTYCAST_V3_1_CAMPAIGN_001";
 const COUNTERFACTUAL_SAMPLING_POLICY_VERSION: &str = "TASTY6_COUNTERFACTUAL_STRATIFIED_HASH_V2";
-const ADMISSION_EXPLORATION_CAMPAIGN_ID: &str = "TASTY6_ADMISSION_EXPLORATION_001";
 const ADMISSION_EXPLORATION_POLICY_VERSION: &str = "TASTY6_ADMISSION_EXPLORATION_V1";
 const ADMISSION_EXPLORATION_SAMPLING_POLICY_VERSION: &str =
     "TASTY6_ADMISSION_EXPLORATION_BEST_EDGE_V1";
-const ADMISSION_EXPLORATION_POP_CEILING: f64 = 0.55;
-const FAST_WAVE_RUNTIME_VERSION: &str = "FAST_WAVE_RUNTIME_V2_TWO_CLOCK";
+const FAST_WAVE_RUNTIME_VERSION: &str = "FAST_WAVE_RUNTIME_V3_DIRECTIONAL_BREAKOUT_SIM";
 const FAST_WAVE_DECISION_HISTORY_LIMIT: usize = 256;
+const FAST_BREAKOUT_HARD_OPPOSITION_PROBABILITY: f64 = 0.65;
 const FAST_WAVE_PENDING_AUDIT_LIMIT: usize = 4_096;
 const FAST_WAVE_TRACE_SYMBOL_LIMIT: usize = 32;
+
+fn cached_breakout_veto_accepts(probability_up: Option<f64>, direction: WaveDirection) -> bool {
+    probability_up.is_some_and(|probability_up| match direction {
+        WaveDirection::Up => probability_up >= 1.0 - FAST_BREAKOUT_HARD_OPPOSITION_PROBABILITY,
+        WaveDirection::Down => probability_up <= FAST_BREAKOUT_HARD_OPPOSITION_PROBABILITY,
+        WaveDirection::None => false,
+    })
+}
 
 const fn arm_block_reason_code(reason: &ArmBlockReason) -> &'static str {
     match reason {
@@ -356,11 +362,12 @@ struct Arguments {
     /// Optional state directory published by the SIM/research-only Wave Trader sidecar.
     #[arg(long)]
     wave_state_dir: Option<PathBuf>,
-    /// Optional governed Wave activation. Without it Wave evidence remains display/shadow only.
+    /// Optional governed Wave activation. Without it Wave executes only in the bounded SIM
+    /// learning lane and can never reach a broker.
     #[arg(long)]
     wave_activation: Option<PathBuf>,
-    /// Separately-qualified activation for prebuilt fast entries. Ordinary Wave activation does
-    /// not authorize this changed entry timing.
+    /// Separately-qualified activation promoting prebuilt fast entries from SIM learning to the
+    /// qualified SIM operating lane. Neither state grants broker-write capability.
     #[arg(long)]
     fast_wave_activation: Option<PathBuf>,
     /// Optional human-reviewed learner policy. Its authority is limited to blocking qualified
@@ -408,10 +415,11 @@ const LIVE_TAIL_THRESHOLD_SECONDS: i64 = 5;
 const RECOVERY_PREDICTION_WARMUP_SECONDS: i64 = 60;
 const UI_RECOVERY_MOVER_WINDOW_SECONDS: i64 = 600;
 
-const OPERATING_POLICY_BUNDLE_VERSION: &str = "TASTY6_OPERATING_POLICY_BUNDLE_V1";
-const SIM_EXECUTION_POLICY_VERSION: &str = "TASTY6_SIM_EXECUTION_POLICY_V1";
+const OPERATING_POLICY_BUNDLE_VERSION: &str =
+    "TASTY6_OPERATING_POLICY_BUNDLE_V2_DIRECTIONAL_BREAKOUT";
+const SIM_EXECUTION_POLICY_VERSION: &str = "TASTY6_SIM_DIRECTIONAL_BREAKOUT_POLICY_V2";
 const POSITION_POLICY_VERSION: &str = "TASTY6_POSITION_POLICY_FIXED_CONTROL_V1";
-const FORECAST_TRADE_POLICY_VERSION: &str = "TASTY6_FORECAST_TRADE_POLICY_V1";
+const FORECAST_TRADE_POLICY_VERSION: &str = "TASTY6_FORECAST_TRADE_POLICY_V2_DIRECTIONAL_BREAKOUT";
 const FORECAST_HOLD_FLOOR_SECONDS: i64 = 180;
 const FORECAST_HOLD_CEILING_SECONDS: i64 = 900;
 const FORECAST_INVALIDATION_MARKS: u8 = 2;
@@ -419,23 +427,16 @@ const FORECAST_INVALIDATION_GRACE_SECONDS: i64 = 90;
 const FORECAST_PROFIT_TARGET_RETURN_ON_RISK: f64 = 0.30;
 const FORECAST_STOP_LOSS_RETURN_ON_RISK: f64 = -0.20;
 const LIVE_EXIT_POLICY_VERSION: &str = "target30_stop20_grace90_confirm2_v1";
-const RANKING_WEIGHT_EXPECTED_VALUE: f64 = 0.35;
-const RANKING_WEIGHT_PROBABILITY_PROFIT: f64 = 0.30;
+const RANKING_WEIGHT_EXPECTED_VALUE: f64 = 0.45;
+const RANKING_WEIGHT_DIRECTIONAL_EDGE: f64 = 0.20;
 const RANKING_WEIGHT_RETURN_ON_RISK: f64 = 0.25;
 const RANKING_WEIGHT_LIQUIDITY: f64 = 0.10;
 const SIM_OVERLAY_AUTHORITY: &str = "SESSION_SCOPED_SIM_OVERLAY_V1";
 const SIM_TEACHER_VERSION: &str = "TASTY6_SIM_TEACHER_V1";
 const OPTION_AUTHORITY_POLICY_VERSION: &str = "TASTY6_OPTION_AUTHORITY_STRICT_V1";
-const PROBABILITY_COMPARISON_EPSILON: f64 = 1.0e-12;
-
-fn probability_below(value: f64, threshold: f64) -> bool {
-    !value.is_finite() || value + PROBABILITY_COMPARISON_EPSILON < threshold
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct SimExecutionPolicy {
     policy_version: String,
-    minimum_modeled_probability_profit: f64,
     minimum_expected_pnl_micros: f64,
     minimum_return_on_risk: f64,
     minimum_liquidity_score: f64,
@@ -453,7 +454,6 @@ impl Default for SimExecutionPolicy {
     fn default() -> Self {
         Self {
             policy_version: SIM_EXECUTION_POLICY_VERSION.to_owned(),
-            minimum_modeled_probability_profit: 0.55,
             minimum_expected_pnl_micros: 0.0,
             minimum_return_on_risk: 0.05,
             minimum_liquidity_score: 40.0,
@@ -480,7 +480,7 @@ struct ForecastTradePolicy {
     #[serde(default = "default_forecast_invalidation_grace_seconds")]
     invalidation_grace_seconds: i64,
     ranking_expected_value: f64,
-    ranking_probability_profit: f64,
+    ranking_directional_edge: f64,
     ranking_return_on_risk: f64,
     ranking_liquidity: f64,
 }
@@ -561,24 +561,6 @@ impl SimTeacherState {
         })
     }
 
-    fn max_trusted_raw_pop(&self, now: DateTime<Utc>) -> Option<f64> {
-        self.lessons
-            .iter()
-            .filter(|lesson| {
-                teacher_lesson_live(lesson, now) && lesson.kind == "MAX_TRUSTED_RAW_POP"
-            })
-            .filter_map(|lesson| lesson.max_trusted_raw_pop)
-            .min_by(f64::total_cmp)
-    }
-
-    fn min_selection_pop(&self, now: DateTime<Utc>) -> Option<f64> {
-        self.lessons
-            .iter()
-            .filter(|lesson| teacher_lesson_live(lesson, now) && lesson.kind == "MIN_SELECTION_POP")
-            .filter_map(|lesson| lesson.min_selection_pop)
-            .max_by(f64::total_cmp)
-    }
-
     fn min_target_edge(&self, now: DateTime<Utc>) -> Option<f64> {
         self.lessons
             .iter()
@@ -647,7 +629,7 @@ impl Default for ForecastTradePolicy {
             invalidation_marks: FORECAST_INVALIDATION_MARKS,
             invalidation_grace_seconds: FORECAST_INVALIDATION_GRACE_SECONDS,
             ranking_expected_value: RANKING_WEIGHT_EXPECTED_VALUE,
-            ranking_probability_profit: RANKING_WEIGHT_PROBABILITY_PROFIT,
+            ranking_directional_edge: RANKING_WEIGHT_DIRECTIONAL_EDGE,
             ranking_return_on_risk: RANKING_WEIGHT_RETURN_ON_RISK,
             ranking_liquidity: RANKING_WEIGHT_LIQUIDITY,
         }
@@ -920,97 +902,6 @@ fn counterfactual_entry_evidence(
     }
 }
 
-/// Builds one bounded, deterministic research-only sample from candidates that passed every
-/// shadow economics/freshness check but would be rejected by the operating calibrated-POP floor.
-/// This lane cannot submit to the authoritative SIM book; it exists to learn whether the POP
-/// calibration is suppressing genuinely positive after-cost expectancy.
-#[allow(clippy::cast_precision_loss)]
-fn select_admission_exploration_samples(
-    projection: &ReplayUiProjection,
-    opportunities: &[StrategyOpportunityUiView],
-    evaluations: &[SpreadEvaluation],
-) -> Vec<CounterfactualCandidate> {
-    let horizon_seconds = projection.horizon_minutes.unwrap_or(5).saturating_mul(60);
-    let regime = counterfactual_regime(projection);
-    let acceptance_id =
-        forecast_acceptance_id(projection).unwrap_or("RESEARCH_CONTROL_NO_ACCEPTED_FORECAST");
-    let mut eligible = opportunities
-        .iter()
-        .filter(|opportunity| {
-            opportunity
-                .trade_qualification
-                .as_ref()
-                .is_some_and(|result| result.disposition == QualificationDisposition::ShadowPass)
-                && opportunity
-                    .calibrated_probability_profit
-                    .is_some_and(|probability| probability < ADMISSION_EXPLORATION_POP_CEILING)
-        })
-        .filter_map(|opportunity| {
-            evaluations
-                .iter()
-                .find(|evaluation| {
-                    evaluation.candidate.candidate_id.to_string() == opportunity.candidate_id
-                })
-                .map(|evaluation| (opportunity, evaluation))
-        })
-        .collect::<Vec<_>>();
-    eligible.sort_by(|(left, _), (right, _)| {
-        let left_edge = left
-            .trade_qualification
-            .as_ref()
-            .map_or(f64::NEG_INFINITY, |value| value.stressed_expected_pnl);
-        let right_edge = right
-            .trade_qualification
-            .as_ref()
-            .map_or(f64::NEG_INFINITY, |value| value.stressed_expected_pnl);
-        right_edge
-            .total_cmp(&left_edge)
-            .then_with(|| left.candidate_id.cmp(&right.candidate_id))
-    });
-    let eligible_count = eligible.len();
-    let take = eligible_count.min(MAX_ADMISSION_EXPLORATION_CANDIDATES_PER_FORECAST);
-    eligible
-        .into_iter()
-        .take(take)
-        .map(|(opportunity, evaluation)| {
-            let compatibility_id = format!(
-                "ADMISSION_EXPLORATION/{acceptance_id}/{}",
-                opportunity.candidate_id
-            );
-            let sampling_hash = hex::encode(Sha256::digest(
-                format!(
-                    "{ADMISSION_EXPLORATION_CAMPAIGN_ID}|{compatibility_id}|{ADMISSION_EXPLORATION_SAMPLING_POLICY_VERSION}"
-                )
-                .as_bytes(),
-            ));
-            CounterfactualCandidate {
-                compatibility_id,
-                candidate: evaluation.candidate.clone(),
-                sampling: CounterfactualSamplingMetadata {
-                    campaign_id: ADMISSION_EXPLORATION_CAMPAIGN_ID.to_owned(),
-                    eligible_rejected_count: u64::try_from(eligible_count).unwrap_or(u64::MAX),
-                    eligible_stratum_count: u64::try_from(eligible_count).unwrap_or(u64::MAX),
-                    sampled_count: u64::try_from(take).unwrap_or(u64::MAX),
-                    inclusion_probability: take as f64 / eligible_count as f64,
-                    sampling_policy_version: ADMISSION_EXPLORATION_SAMPLING_POLICY_VERSION
-                        .to_owned(),
-                    sampling_hash,
-                    structure_family: opportunity.kind.to_owned(),
-                    barrier_distance_bucket: "NOT_APPLICABLE".to_owned(),
-                    objective: "CALIBRATE_AFTER_COST_EDGE".to_owned(),
-                },
-                lane: CounterfactualLane::AdmissionExploration,
-                entry_evidence: counterfactual_entry_evidence(
-                    evaluation,
-                    Some(opportunity),
-                    horizon_seconds,
-                    &regime,
-                ),
-            }
-        })
-        .collect()
-}
-
 #[derive(Clone)]
 struct SimulationEvidence {
     symbol: String,
@@ -1022,8 +913,6 @@ struct SimulationEvidence {
     advised_kinds: Vec<SpreadKind>,
     horizon_seconds: u32,
     run_state: RunDirection,
-    wave_activation_required: bool,
-    wave_candidate_key: Option<String>,
     forecast_observed_at: DateTime<Utc>,
     predicted_move_bps: f64,
 }
@@ -1033,9 +922,7 @@ struct FastMagazineEntry {
     ticket: ArmedTicket,
     evaluation: SpreadEvaluation,
     probability_up: Option<f64>,
-    advised_kinds: Vec<SpreadKind>,
     horizon_seconds: u32,
-    run_state: RunDirection,
     veto: CachedVeto,
 }
 
@@ -1959,11 +1846,6 @@ impl LiveSimulationRuntime {
                 }
             }
         };
-        let teacher_min_pop = self.teacher.min_selection_pop(at);
-        let min_pop = teacher_min_pop.map_or(
-            self.execution_policy.minimum_modeled_probability_profit,
-            |floor| floor.max(self.execution_policy.minimum_modeled_probability_profit),
-        );
         let mut eligible = Vec::new();
         for evaluation in evaluations {
             let reason = if wave_candidate_key
@@ -1986,12 +1868,6 @@ impl LiveSimulationRuntime {
                 spread_kind_label(evaluation.candidate.kind),
             ) {
                 Some("QUALIFIED_LEARNER_STRUCTURE_BLOCKED")
-            } else if self
-                .teacher
-                .max_trusted_raw_pop(at)
-                .is_some_and(|cap| evaluation.probability_profit > cap)
-            {
-                Some("TEACHER_RAW_POP_CAPPED")
             } else if self.teacher.min_target_edge(at).is_some_and(|edge| {
                 evaluation.probability_target - evaluation.probability_stop < edge
             }) {
@@ -2000,14 +1876,6 @@ impl LiveSimulationRuntime {
                 <= self.execution_policy.minimum_expected_pnl_micros
             {
                 Some("NON_POSITIVE_EXPECTED_PNL")
-            } else if probability_below(selection_pop(evaluation), min_pop) {
-                if teacher_min_pop
-                    .is_some_and(|floor| probability_below(selection_pop(evaluation), floor))
-                {
-                    Some("TEACHER_SELECTION_POP_BELOW")
-                } else {
-                    Some("MODELED_POP_BELOW_LIMIT")
-                }
             } else if evaluation.expected_return_on_risk
                 < self.execution_policy.minimum_return_on_risk
             {
@@ -3900,38 +3768,36 @@ impl LiveOptionSurfaces {
         };
         let horizon_seconds = projection.horizon_minutes.unwrap_or(5).saturating_mul(60);
         let regime = counterfactual_regime(projection);
-        let mut counterfactual_spread_evaluations: Vec<CounterfactualCandidate> =
-            counterfactual_source
-                .iter()
-                .filter_map(|evaluation| {
-                    counterfactual_samples
-                        .get(&evaluation.candidate.candidate_id.to_string())
-                        .and_then(|sampling| {
-                            let compatibility_id = forecast_compatibility
-                                .as_ref()?
-                                .evidence
-                                .iter()
-                                .find(|item| {
-                                    item.candidate_id
-                                        == evaluation.candidate.candidate_id.to_string()
-                                })?
-                                .compatibility_id
-                                .clone();
-                            Some(CounterfactualCandidate {
-                                compatibility_id,
-                                candidate: evaluation.candidate.clone(),
-                                sampling: sampling.clone(),
-                                lane: CounterfactualLane::Compatibility,
-                                entry_evidence: counterfactual_entry_evidence(
-                                    evaluation,
-                                    None,
-                                    horizon_seconds,
-                                    &regime,
-                                ),
-                            })
+        let counterfactual_spread_evaluations: Vec<CounterfactualCandidate> = counterfactual_source
+            .iter()
+            .filter_map(|evaluation| {
+                counterfactual_samples
+                    .get(&evaluation.candidate.candidate_id.to_string())
+                    .and_then(|sampling| {
+                        let compatibility_id = forecast_compatibility
+                            .as_ref()?
+                            .evidence
+                            .iter()
+                            .find(|item| {
+                                item.candidate_id == evaluation.candidate.candidate_id.to_string()
+                            })?
+                            .compatibility_id
+                            .clone();
+                        Some(CounterfactualCandidate {
+                            compatibility_id,
+                            candidate: evaluation.candidate.clone(),
+                            sampling: sampling.clone(),
+                            lane: CounterfactualLane::Compatibility,
+                            entry_evidence: counterfactual_entry_evidence(
+                                evaluation,
+                                None,
+                                horizon_seconds,
+                                &regime,
+                            ),
                         })
-                })
-                .collect();
+                    })
+            })
+            .collect();
         let simulation_spread_evaluations =
             if compatibility_policy.mode == CompatibilityGateMode::Soft {
                 spread_evaluations
@@ -3998,11 +3864,6 @@ impl LiveOptionSurfaces {
             opportunity.shadow_hierarchical_score =
                 Some(score_shadow_hierarchy(opportunity, forecast_quality));
         }
-        counterfactual_spread_evaluations.extend(select_admission_exploration_samples(
-            projection,
-            &strategy_opportunities,
-            &spread_evaluations,
-        ));
         let spreads = if forecast_accepted {
             project_uncalibrated_spreads_for_ui(
                 prediction_id,
@@ -4941,9 +4802,6 @@ impl SessionEngine {
             .focus
             .as_ref()
             .is_some_and(|focus| focus.attack.iter().any(|candidate| candidate == &symbol));
-        if !attack_eligible && !open_symbol {
-            return Ok(());
-        }
         if !self.fast_entry.magazine.as_ref().is_some_and(|magazine| {
             magazine
                 .tickets
@@ -4968,6 +4826,12 @@ impl SessionEngine {
         self.dirty = true;
         self.performance
             .record("fast_hot_trigger", trigger_started.elapsed());
+        // The attention allocator controls routine compute, but a causally confirmed breakout is
+        // itself sufficient to enter the attack path. This prevents a slow absolute attention
+        // score from suppressing the directional event it was intended to discover.
+        if trigger.action == HotTriggerAction::Hold && !attack_eligible && !open_symbol {
+            return Ok(());
+        }
         let wave_evaluation = self
             .fast_entry
             .warm_projections
@@ -5120,48 +4984,49 @@ impl SessionEngine {
             ));
         }
         if decision.disposition == FireDisposition::FireSim {
-            if self.fast_wave_activation.is_some() {
-                let submit_started = Instant::now();
-                let selected_before = self.simulation.selected_orders;
-                self.simulation.forced_candidate_id =
-                    Some(entry.evaluation.candidate.candidate_id.to_string());
-                self.simulation.forced_wave_id = Some(wave_id);
-                self.simulation.forced_trade_learning_context = Some(RuntimeTradeLearningContext {
-                    trigger_score: trigger.score,
-                    trigger_persistence_ms: trigger.persistence_ms.max(0),
-                    wave_age_ms: (event.decision_timestamp - wave_started_at)
-                        .num_milliseconds()
-                        .max(0),
-                    remaining_move_bps: remaining.conservative_move_bps,
-                    decision_latency_ms: decision.decision_latency_ms.max(0),
-                });
-                let submission = self.simulation.consider_with_wave(
-                    &symbol,
-                    entry.probability_up,
-                    std::slice::from_ref(&entry.evaluation),
-                    entry.veto.accepted,
-                    &entry.advised_kinds,
-                    entry.horizon_seconds,
-                    entry.run_state,
-                    false,
-                    None,
+            let submit_started = Instant::now();
+            let selected_before = self.simulation.selected_orders;
+            self.simulation.forced_candidate_id =
+                Some(entry.evaluation.candidate.candidate_id.to_string());
+            self.simulation.forced_wave_id = Some(wave_id);
+            self.simulation.forced_trade_learning_context = Some(RuntimeTradeLearningContext {
+                trigger_score: trigger.score,
+                trigger_persistence_ms: trigger.persistence_ms.max(0),
+                wave_age_ms: (event.decision_timestamp - wave_started_at)
+                    .num_milliseconds()
+                    .max(0),
+                remaining_move_bps: remaining.conservative_move_bps,
+                decision_latency_ms: decision.decision_latency_ms.max(0),
+            });
+            let breakout_family = [entry.evaluation.candidate.kind];
+            let submission = self.simulation.consider_with_wave(
+                &symbol,
+                entry.probability_up,
+                std::slice::from_ref(&entry.evaluation),
+                entry.veto.accepted,
+                &breakout_family,
+                entry.horizon_seconds,
+                RunDirection::None,
+                false,
+                None,
+            );
+            self.simulation.forced_candidate_id = None;
+            self.simulation.forced_wave_id = None;
+            self.simulation.forced_trade_learning_context = None;
+            submission?;
+            submitted = self.simulation.selected_orders > selected_before;
+            if submitted {
+                self.fast_entry.latency.record_submit(
+                    u64::try_from(submit_started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 );
-                self.simulation.forced_candidate_id = None;
-                self.simulation.forced_wave_id = None;
-                self.simulation.forced_trade_learning_context = None;
-                submission?;
-                submitted = self.simulation.selected_orders > selected_before;
-                if submitted {
-                    self.fast_entry.latency.record_submit(
-                        u64::try_from(submit_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    );
-                    self.fast_entry.fired_waves.insert(wave_key);
-                    runtime_reasons.push("FAST_SIM_ORDER_SUBMITTED".to_owned());
+                self.fast_entry.fired_waves.insert(wave_key);
+                runtime_reasons.push(if self.fast_wave_activation.is_some() {
+                    "FAST_QUALIFIED_SIM_ORDER_SUBMITTED".to_owned()
                 } else {
-                    runtime_reasons.push("FINAL_CONSIDER_REJECTED".to_owned());
-                }
+                    "FAST_SIM_LEARNING_ORDER_SUBMITTED".to_owned()
+                });
             } else {
-                runtime_reasons.push("FAST_WAVE_SHADOW_UNQUALIFIED".to_owned());
+                runtime_reasons.push("FINAL_CONSIDER_REJECTED".to_owned());
             }
         }
         self.record_fast_decision(
@@ -5172,7 +5037,7 @@ impl SessionEngine {
                 runtime_disposition: if submitted {
                     "SIM_SUBMITTED".to_owned()
                 } else {
-                    "SHADOW_OR_HOLD".to_owned()
+                    "LEARNING_OR_HOLD".to_owned()
                 },
                 runtime_reasons,
                 submitted,
@@ -5902,30 +5767,18 @@ impl SessionEngine {
             .as_ref()
             .map(|magazine| magazine.generation_id);
         if simulation_active
-            && self.fast_wave_activation.is_none()
             && current_generation.is_some()
             && self.fast_entry.control_generation_processed != current_generation
         {
             let selection_started = Instant::now();
             for evidence in &simulation_evidence {
-                self.simulation.consider_with_wave(
-                    &evidence.symbol,
-                    evidence.probability_up,
-                    &evidence.evaluations,
-                    evidence.forecast_accepted,
-                    &evidence.advised_kinds,
-                    evidence.horizon_seconds,
-                    evidence.run_state,
-                    evidence.wave_activation_required,
-                    evidence.wave_candidate_key.as_deref(),
-                )?;
                 if evidence.forecast_accepted {
                     self.simulation
                         .consider_counterfactuals(&evidence.counterfactuals)?;
                 }
             }
             self.performance
-                .record("candidate_selection", selection_started.elapsed());
+                .record("counterfactual_selection", selection_started.elapsed());
             self.fast_entry.control_generation_processed = current_generation;
         }
         if let Some(session_id) = self.last_session_id {
@@ -6060,7 +5913,7 @@ impl SessionEngine {
                 "schemaVersion": 1,
                 "runtimeVersion": FAST_WAVE_RUNTIME_VERSION,
                 "authority": FAST_WAVE_AUTHORITY,
-                "activationState": if self.fast_wave_activation.is_some() { "QUALIFIED_SIM_ACTIVE" } else { "SHADOW_ONLY" },
+                "activationState": if self.fast_wave_activation.is_some() { "QUALIFIED_SIM_ACTIVE" } else { "SIM_LEARNING_ACTIVE" },
                 "magazine": self.fast_entry.magazine,
                 "actionFocus": self.fast_entry.focus,
                 "actionScores": self.fast_entry.action_scores,
@@ -6113,7 +5966,7 @@ impl SessionEngine {
                 "recovering_from_source_history": self.recovering_from_source_history,
                 "performance_mode": performance_mode,
                 "simulation_active": simulation_active,
-                "fast_wave_activation": if self.fast_wave_activation.is_some() { "QUALIFIED_SIM_ACTIVE" } else { "SHADOW_ONLY" },
+                "fast_wave_activation": if self.fast_wave_activation.is_some() { "QUALIFIED_SIM_ACTIVE" } else { "SIM_LEARNING_ACTIVE" },
                 "fast_magazine_armed": self.fast_entry.magazine.as_ref().map_or(0, |magazine| magazine.tickets.iter().filter(|ticket| ticket.armed_at <= now && now <= ticket.armed_until).count()),
                 "fast_magazine_expired": self.fast_entry.magazine.as_ref().map_or(0, |magazine| magazine.tickets.iter().filter(|ticket| now > ticket.armed_until).count()),
                 "fast_magazine_staged": self.fast_entry.magazine.as_ref().map_or(0, |magazine| magazine.staged.len()),
@@ -7145,12 +6998,13 @@ impl SessionEngine {
             .values()
             .filter(|state| state.position.status != PositionStatus::Closed)
             .count();
-        let eligible_for = |minimum_pop: f64, minimum_ror: f64| {
+        let eligible_for = |minimum_directional_edge: f64, minimum_ror: f64| {
             evidence
                 .iter()
                 .flat_map(|item| &item.evaluations)
                 .filter(|evaluation| {
-                    evaluation.probability_profit >= minimum_pop
+                    evaluation.probability_target - evaluation.probability_stop
+                        >= minimum_directional_edge
                         && evaluation.expected_return_on_risk >= minimum_ror
                         && evaluation.expected_pnl_micros > 0.0
                         && evaluation.candidate.liquidity_score
@@ -7286,9 +7140,9 @@ impl SessionEngine {
                 "rejectionReasons": self.simulation.selection_rejections,
             },
             "counterfactuals": [
-                {"policy": "POP55_ROR5", "minimumPop": 0.55, "minimumReturnOnRisk": 0.05, "eligibleNow": eligible_for(0.55, 0.05)},
-                {"policy": "POP60_ROR5", "minimumPop": 0.60, "minimumReturnOnRisk": 0.05, "eligibleNow": eligible_for(0.60, 0.05)},
-                {"policy": "POP65_ROR8", "minimumPop": 0.65, "minimumReturnOnRisk": 0.08, "eligibleNow": eligible_for(0.65, 0.08)},
+                {"policy": "EDGE10_ROR2", "minimumDirectionalEdge": 0.10, "minimumReturnOnRisk": 0.02, "eligibleNow": eligible_for(0.10, 0.02)},
+                {"policy": "EDGE20_ROR5", "minimumDirectionalEdge": 0.20, "minimumReturnOnRisk": 0.05, "eligibleNow": eligible_for(0.20, 0.05)},
+                {"policy": "EDGE30_ROR8", "minimumDirectionalEdge": 0.30, "minimumReturnOnRisk": 0.08, "eligibleNow": eligible_for(0.30, 0.08)},
             ],
             "compatibilityCounterfactualPopulation": {
                 "authority": COUNTERFACTUAL_AUTHORITY,
@@ -7310,13 +7164,13 @@ impl SessionEngine {
                 "censored": self.simulation.counterfactual.admission_exploration_censored,
                 "open": self.simulation.counterfactual.positions.values().filter(|state| state.lane == CounterfactualLane::AdmissionExploration).count(),
                 "pending": self.simulation.counterfactual.orders.iter().filter(|(order_id, order)| order.lane == CounterfactualLane::AdmissionExploration && !self.simulation.counterfactual.opened_orders.contains(order_id)).count(),
-                "promotionState": "SHADOW_ONLY_COLLECTING_EVIDENCE",
+                "promotionState": "RETIRED_POP_FLOOR_RESEARCH_ONLY",
             },
             "managementShadow": management_shadow,
             "pendingOrders": pending_orders,
             "fastEntry": {
                 "runtimeVersion": FAST_WAVE_RUNTIME_VERSION,
-                "activationState": if self.fast_wave_activation.is_some() { "QUALIFIED_SIM_ACTIVE" } else { "SHADOW_ONLY" },
+                "activationState": if self.fast_wave_activation.is_some() { "QUALIFIED_SIM_ACTIVE" } else { "SIM_LEARNING_ACTIVE" },
                 "focus": self.fast_entry.focus,
                 "actionScores": self.fast_entry.action_scores,
                 "oiLandscapeSymbols": self.fast_entry.oi_landscapes.keys().collect::<Vec<_>>(),
@@ -8749,8 +8603,6 @@ fn build_fast_magazine(input: FastWarmInput) -> Result<FastWarmOutput> {
             advised_kinds: structure_advice_spread_kinds(&projection),
             horizon_seconds: forecast_horizon_seconds(&projection),
             run_state: projection_run_direction(&projection),
-            wave_activation_required: input.wave_activation.is_some(),
-            wave_candidate_key: qualified_wave.map(|(candidate, _)| candidate),
             forecast_observed_at: projection.decision_timestamp,
             predicted_move_bps: forecast_predicted_move_bps(&projection),
         });
@@ -8828,20 +8680,9 @@ fn build_fast_magazine(input: FastWarmInput) -> Result<FastWarmOutput> {
                     },
                     |forecast| RemainingExcursionCurve::from_wave_forecast(&forecast),
                 );
-            let accepted_direction = match item.run_state {
-                RunDirection::RunUp => WaveDirection::Up,
-                RunDirection::RunDown => WaveDirection::Down,
-                RunDirection::None => {
-                    item.probability_up
-                        .map_or(WaveDirection::None, |probability| {
-                            if probability >= 0.5 {
-                                WaveDirection::Up
-                            } else {
-                                WaveDirection::Down
-                            }
-                        })
-                }
-            };
+            // TastyCast remains a hard safety veto for missing data or strong opposition, but an
+            // ordinary low-confidence ABSTAIN no longer suppresses a causal breakout SIM trial.
+            let cached_veto_accepted = cached_breakout_veto_accepts(item.probability_up, direction);
             let staged = StagedCandidate::new(
                 input.generation_id,
                 evaluation.evaluation_id,
@@ -8854,7 +8695,7 @@ fn build_fast_magazine(input: FastWarmInput) -> Result<FastWarmOutput> {
                 evaluation.expected_return_on_risk,
                 remaining_move_required_bps,
                 remaining_excursion,
-                item.forecast_accepted && direction == accepted_direction,
+                cached_veto_accepted,
                 ConsiderSnapshot {
                     gate_decision_id: GateDecisionId::derived(&format!(
                         "fast-consider/{}/{}",
@@ -8876,17 +8717,18 @@ fn build_fast_magazine(input: FastWarmInput) -> Result<FastWarmOutput> {
                             ticket: ticket.clone(),
                             evaluation: evaluation.clone(),
                             probability_up: item.probability_up,
-                            advised_kinds: item.advised_kinds.clone(),
                             horizon_seconds: item.horizon_seconds,
-                            run_state: item.run_state,
                             veto: CachedVeto {
-                                accepted: item.forecast_accepted,
+                                accepted: cached_veto_accepted,
                                 data_healthy: item.probability_up.is_some(),
                                 observed_at: item.forecast_observed_at,
-                                reason_codes: if item.forecast_accepted {
-                                    vec!["CACHED_TASTYCAST_ACCEPT".to_owned()]
+                                reason_codes: if cached_veto_accepted {
+                                    vec![
+                                        "CACHED_TASTYCAST_NO_HARD_DIRECTIONAL_OPPOSITION"
+                                            .to_owned(),
+                                    ]
                                 } else {
-                                    vec!["CACHED_TASTYCAST_ABSTAIN".to_owned()]
+                                    vec!["CACHED_TASTYCAST_HARD_DIRECTIONAL_OPPOSITION".to_owned()]
                                 },
                             },
                         },
@@ -8963,7 +8805,7 @@ fn action_snapshot_from_hot(
         underlying: UnderlyingFeatures {
             price_velocity_z: sample.price_velocity_z,
             price_acceleration_z: sample.price_acceleration_z,
-            short_return_bps: sample.price_velocity_z * 10.0,
+            short_return_bps: sample.breakout_distance_bps,
             realized_volatility_z: sample.price_velocity_z.abs(),
             realized_volatility_acceleration_z: sample.price_acceleration_z.abs(),
             trade_count_velocity_z: sample.underlying_volume_velocity_z,
@@ -8973,8 +8815,8 @@ fn action_snapshot_from_hot(
             relative_volume_z: sample.underlying_volume_velocity_z,
             spread_change_z: 0.0,
             distance_from_vwap_bps: 0.0,
-            distance_from_opening_range_bps: 0.0,
-            market_relative_return_bps: sample.price_velocity_z * 10.0,
+            distance_from_opening_range_bps: sample.breakout_distance_bps,
+            market_relative_return_bps: sample.breakout_distance_bps,
             sector_relative_return_bps: 0.0,
             peer_relative_return_bps: 0.0,
         },
@@ -8996,7 +8838,7 @@ fn action_snapshot_from_hot(
             quote_stability_score: 100.0,
         },
         oi_landscape,
-        feature_version: "ACTION_HUNTER_HOT_FEATURES_V1".to_owned(),
+        feature_version: "ACTION_HUNTER_DIRECTIONAL_BREAKOUT_FEATURES_V2".to_owned(),
         config_hash: config_hash.clone(),
     };
     snapshot.action_snapshot_id = action_snapshot_id(&snapshot);
@@ -9040,6 +8882,49 @@ fn hot_feature_sample(
     if samples.len() < 4 {
         return None;
     }
+    // Hold the reference range one persistence window behind the current tick. A breakout can
+    // therefore persist for the required second without moving the goalpost on every new high or
+    // low, while every reference point still predates the decision.
+    let breakout_cutoff = observed_at - ChronoDuration::milliseconds(1_000);
+    let reference = samples
+        .iter()
+        .filter(|sample| sample.timestamp < breakout_cutoff)
+        .collect::<Vec<_>>();
+    if reference.len() < 3 {
+        return None;
+    }
+    let prior_high = reference
+        .iter()
+        .map(|sample| sample.price)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let prior_low = reference
+        .iter()
+        .map(|sample| sample.price)
+        .fold(f64::INFINITY, f64::min);
+    let breakout_distance_bps = if price > prior_high && prior_high > 0.0 {
+        10_000.0 * (price / prior_high - 1.0)
+    } else if price < prior_low && prior_low > 0.0 {
+        10_000.0 * (price / prior_low - 1.0)
+    } else {
+        0.0
+    };
+    let reference_changes = reference
+        .windows(2)
+        .filter(|pair| pair[0].price > 0.0)
+        .map(|pair| 10_000.0 * (pair[1].price / pair[0].price - 1.0))
+        .collect::<Vec<_>>();
+    let noise_scale = if reference_changes.is_empty() {
+        0.25
+    } else {
+        (reference_changes
+            .iter()
+            .map(|change| change.powi(2))
+            .sum::<f64>()
+            / reference_changes.len() as f64)
+            .sqrt()
+            .max(0.25)
+    };
+    let breakout_strength = (breakout_distance_bps / noise_scale).clamp(-8.0, 8.0);
     let velocities = samples
         .iter()
         .collect::<Vec<_>>()
@@ -9117,6 +9002,8 @@ fn hot_feature_sample(
         observed_at,
         price_velocity_z: velocity_z,
         price_acceleration_z: acceleration_z,
+        breakout_distance_bps,
+        breakout_strength,
         underlying_volume_velocity_z,
         option_volume_velocity_z,
         delta_flow_imbalance,
@@ -9896,7 +9783,7 @@ fn spread_cycle_score(
     let target_stop_edge =
         f64::midpoint(item.probability_target - item.probability_stop, 1.0).clamp(0.0, 1.0);
     policy.ranking_expected_value * normalize_scores(item.expected_pnl_micros, &expected_values)
-        + policy.ranking_probability_profit * (0.70 * selection_pop(item) + 0.30 * target_stop_edge)
+        + policy.ranking_directional_edge * target_stop_edge
         + policy.ranking_return_on_risk * normalize_scores(item.expected_return_on_risk, &returns)
         + policy.ranking_liquidity * (item.candidate.liquidity_score / 100.0).clamp(0.0, 1.0)
 }
@@ -9904,7 +9791,7 @@ fn spread_cycle_score(
 #[allow(clippy::cast_precision_loss)]
 fn sim_execution_control_view(policy: &SimExecutionPolicy) -> Value {
     json!({
-        "minimumModeledProbabilityProfit": policy.minimum_modeled_probability_profit,
+        "probabilityProfitAuthority": "RESEARCH_ONLY_NO_EXECUTION_GATE",
         "minimumExpectedPnl": policy.minimum_expected_pnl_micros / 1_000_000.0,
         "minimumReturnOnRisk": policy.minimum_return_on_risk,
         "minimumLiquidityScore": policy.minimum_liquidity_score,
@@ -9930,7 +9817,7 @@ fn forecast_trade_control_view(policy: &ForecastTradePolicy) -> Value {
         "invalidationGraceSeconds": policy.invalidation_grace_seconds,
         "ranking": {
             "expectedValue": policy.ranking_expected_value,
-            "probabilityProfit": policy.ranking_probability_profit,
+            "directionalEdge": policy.ranking_directional_edge,
             "returnOnRisk": policy.ranking_return_on_risk,
             "liquidity": policy.ranking_liquidity,
         },
@@ -10005,12 +9892,6 @@ fn merge_sim_execution_overlay(
     let mut fields = serde_json::Map::new();
     for (key, value) in object {
         match key.as_str() {
-            "minimumModeledProbabilityProfit" => {
-                let next = overlay_finite(value, key)?;
-                overlay_range(key, next, 0.35, 0.75)?;
-                policy.minimum_modeled_probability_profit = next;
-                fields.insert(key.clone(), json!(next));
-            }
             "minimumExpectedPnl" => {
                 let dollars = overlay_finite(value, key)?;
                 overlay_range(key, dollars, -100.0, 50.0)?;
@@ -10153,14 +10034,14 @@ fn merge_forecast_trade_overlay(
             "ranking" => {
                 let ranking = merge_forecast_ranking(value)?;
                 policy.ranking_expected_value = ranking.0;
-                policy.ranking_probability_profit = ranking.1;
+                policy.ranking_directional_edge = ranking.1;
                 policy.ranking_return_on_risk = ranking.2;
                 policy.ranking_liquidity = ranking.3;
                 fields.insert(
                     key.clone(),
                     json!({
                         "expectedValue": ranking.0,
-                        "probabilityProfit": ranking.1,
+                        "directionalEdge": ranking.1,
                         "returnOnRisk": ranking.2,
                         "liquidity": ranking.3,
                     }),
@@ -10188,11 +10069,11 @@ fn merge_forecast_ranking(value: &Value) -> Result<(f64, f64, f64, f64)> {
             .context("ranking.expectedValue is required")?,
         "ranking.expectedValue",
     )?;
-    let probability_profit = overlay_finite(
+    let directional_edge = overlay_finite(
         ranking
-            .get("probabilityProfit")
-            .context("ranking.probabilityProfit is required")?,
-        "ranking.probabilityProfit",
+            .get("directionalEdge")
+            .context("ranking.directionalEdge is required")?,
+        "ranking.directionalEdge",
     )?;
     let return_on_risk = overlay_finite(
         ranking
@@ -10207,27 +10088,22 @@ fn merge_forecast_ranking(value: &Value) -> Result<(f64, f64, f64, f64)> {
         "ranking.liquidity",
     )?;
     overlay_range("ranking.expectedValue", expected_value, 0.0, 1.0)?;
-    overlay_range("ranking.probabilityProfit", probability_profit, 0.0, 1.0)?;
+    overlay_range("ranking.directionalEdge", directional_edge, 0.0, 1.0)?;
     overlay_range("ranking.returnOnRisk", return_on_risk, 0.0, 1.0)?;
     overlay_range("ranking.liquidity", liquidity, 0.0, 1.0)?;
-    let sum = expected_value + probability_profit + return_on_risk + liquidity;
+    let sum = expected_value + directional_edge + return_on_risk + liquidity;
     if (sum - 1.0).abs() > 1e-9 {
         bail!("forecastTrade ranking weights must sum to 1.0");
     }
     if ranking.keys().any(|key| {
         !matches!(
             key.as_str(),
-            "expectedValue" | "probabilityProfit" | "returnOnRisk" | "liquidity"
+            "expectedValue" | "directionalEdge" | "returnOnRisk" | "liquidity"
         )
     }) {
         bail!("forecastTrade ranking has an unsupported field");
     }
-    Ok((
-        expected_value,
-        probability_profit,
-        return_on_risk,
-        liquidity,
-    ))
+    Ok((expected_value, directional_edge, return_on_risk, liquidity))
 }
 
 fn overlay_finite(value: &Value, field: &str) -> Result<f64> {
@@ -10989,7 +10865,7 @@ mod tests {
     fn decision_trace_primary_blocker_is_deterministic_and_specific() {
         let blockers = vec![
             decision_blocker(
-                "MODELED_POP_BELOW_LIMIT",
+                "NON_POSITIVE_EXPECTED_PNL",
                 DecisionTraceLane::Warm,
                 DecisionTraceStage::Armed,
                 Vec::new(),
@@ -11029,7 +10905,7 @@ mod tests {
         assert!(
             blockers
                 .iter()
-                .any(|item| item.code == "MODELED_POP_BELOW_LIMIT")
+                .any(|item| item.code == "NON_POSITIVE_EXPECTED_PNL")
         );
     }
 
@@ -11128,14 +11004,14 @@ mod tests {
         let mut prices = BTreeMap::new();
         let mut flows = VecDeque::new();
         let mut last = None;
-        for tick in 0_u32..4 {
+        for tick in 0_u32..8 {
             let at = start + ChronoDuration::milliseconds(i64::from(tick) * 250);
-            let surge = if tick == 3 { 20.0 } else { 1.0 };
+            let surge = if tick == 7 { 20.0 } else { 1.0 };
             flows.push_back(FastFlowBucket {
                 bucket: at.timestamp_millis().div_euclid(250),
                 underlying_volume: surge,
                 option_volume: surge,
-                option_trades: if tick == 3 { 20 } else { 1 },
+                option_trades: if tick == 7 { 20 } else { 1 },
                 delta_flow: surge * 0.6,
                 iv_sum: 0.2 + f64::from(tick) * 0.02,
                 iv_count: 1,
@@ -11149,8 +11025,10 @@ mod tests {
                 Some(&flows),
             );
         }
-        let sample = last.expect("four causal buckets must produce hot features");
+        let sample = last.expect("a causal pre-breakout range must produce hot features");
         assert!(sample.price_acceleration_z > 0.0);
+        assert!(sample.breakout_distance_bps > 0.0);
+        assert!(sample.breakout_strength > 0.0);
         assert!(sample.underlying_volume_velocity_z > 0.0);
         assert!(sample.option_volume_velocity_z > 0.0);
         assert!(sample.delta_flow_imbalance > 0.0);
@@ -11166,6 +11044,8 @@ mod tests {
             observed_at,
             price_velocity_z: 4.0,
             price_acceleration_z: 4.0,
+            breakout_distance_bps: 8.0,
+            breakout_strength: 4.0,
             underlying_volume_velocity_z: 4.0,
             option_volume_velocity_z: 4.0,
             delta_flow_imbalance: 1.0,
@@ -11263,39 +11143,37 @@ mod tests {
         let (policy, fields) = merge_sim_execution_overlay(
             &compiled,
             &json!({
-                "minimumModeledProbabilityProfit": 0.62,
+                "minimumLiquidityScore": 60.0,
                 "maximumOpenPositions": 3,
                 "maximumDailySelectedOrders": 12,
             }),
         )
         .unwrap();
-        assert_eq!(policy.minimum_modeled_probability_profit, 0.62);
+        assert_eq!(policy.minimum_liquidity_score, 60.0);
         assert_eq!(policy.maximum_open_positions, 3);
         assert_eq!(policy.maximum_daily_selected_orders, 12);
         assert_eq!(
             policy.maximum_candidate_loss_micros,
             compiled.maximum_candidate_loss_micros
         );
-        assert_eq!(fields["minimumModeledProbabilityProfit"], 0.62);
+        assert_eq!(fields["minimumLiquidityScore"], 60.0);
 
         let (eased, eased_fields) = merge_sim_execution_overlay(
             &compiled,
             &json!({
-                "minimumModeledProbabilityProfit": 0.40,
                 "minimumReturnOnRisk": -0.50,
                 "minimumExpectedPnl": -100.0,
             }),
         )
         .unwrap();
-        assert_eq!(eased.minimum_modeled_probability_profit, 0.40);
         assert_eq!(eased.minimum_return_on_risk, -0.50);
         assert_eq!(eased.minimum_expected_pnl_micros, -100_000_000.0);
-        assert_eq!(eased_fields["minimumModeledProbabilityProfit"], 0.40);
+        assert_eq!(eased_fields["minimumReturnOnRisk"], -0.50);
 
         assert!(
             merge_sim_execution_overlay(
                 &compiled,
-                &json!({ "minimumModeledProbabilityProfit": 0.34 })
+                &json!({ "minimumModeledProbabilityProfit": 0.55 })
             )
             .is_err()
         );
@@ -11328,7 +11206,7 @@ mod tests {
                     "stopLossReturnOnRisk": -0.15,
                     "ranking": {
                         "expectedValue": 0.40,
-                        "probabilityProfit": 0.30,
+                        "directionalEdge": 0.30,
                         "returnOnRisk": 0.20,
                         "liquidity": 0.10
                     }
@@ -11347,7 +11225,7 @@ mod tests {
                 &trade,
                 &json!({ "forecastTrade": { "ranking": {
                     "expectedValue": 0.50,
-                    "probabilityProfit": 0.30,
+                    "directionalEdge": 0.30,
                     "returnOnRisk": 0.20,
                     "liquidity": 0.10
                 }}})
@@ -11397,7 +11275,10 @@ mod tests {
     fn control_plane_publishes_runtime_execution_and_forecast_trade_knobs() {
         let policy = SimExecutionPolicy::default();
         let execution = sim_execution_control_view(&policy);
-        assert_eq!(execution["minimumModeledProbabilityProfit"], 0.55);
+        assert_eq!(
+            execution["probabilityProfitAuthority"],
+            "RESEARCH_ONLY_NO_EXECUTION_GATE"
+        );
         assert_eq!(execution["minimumLiquidationBufferReturnOnRisk"], -0.50);
         assert_eq!(execution["maximumDailySelectedOrders"], 48);
         let trade = forecast_trade_control_view(&ForecastTradePolicy::default());
@@ -11408,6 +11289,10 @@ mod tests {
         assert_eq!(
             trade["invalidationGraceSeconds"],
             FORECAST_INVALIDATION_GRACE_SECONDS
+        );
+        assert_eq!(
+            trade["ranking"]["directionalEdge"],
+            RANKING_WEIGHT_DIRECTIONAL_EDGE
         );
         assert_eq!(
             trade["ranking"]["expectedValue"],
@@ -11537,7 +11422,7 @@ mod tests {
     }
 
     #[test]
-    fn consider_run_up_rejects_zero_pop_and_negative_ev() {
+    fn consider_run_up_rejects_negative_ev_regardless_of_pop() {
         let at = Utc.with_ymd_and_hms(2026, 9, 18, 15, 0, 0).unwrap();
         let mut runtime = LiveSimulationRuntime::new(SimExecutionPolicy::default()).unwrap();
         runtime.last_market_at = Some(at);
@@ -11572,7 +11457,7 @@ mod tests {
     }
 
     #[test]
-    fn consider_run_up_uses_calibrated_pop_gate() {
+    fn consider_run_up_does_not_gate_on_calibrated_pop() {
         let at = Utc.with_ymd_and_hms(2026, 9, 18, 15, 0, 0).unwrap();
         let mut runtime = LiveSimulationRuntime::new(SimExecutionPolicy::default()).unwrap();
         runtime.last_market_at = Some(at);
@@ -11589,19 +11474,40 @@ mod tests {
                 RunDirection::RunUp,
             )
             .unwrap();
-        assert!(runtime.orders.is_empty());
-        assert_eq!(
-            runtime.selection_rejections.get("MODELED_POP_BELOW_LIMIT"),
-            Some(&1)
+        assert_eq!(runtime.orders.len(), 1);
+        assert!(
+            runtime
+                .selection_rejections
+                .get("MODELED_POP_BELOW_LIMIT")
+                .is_none()
         );
     }
 
     #[test]
-    fn consider_accepts_binary_rounding_at_pop_boundary() {
+    fn cached_forecast_only_vetoes_hard_breakout_opposition() {
+        assert!(cached_breakout_veto_accepts(Some(0.50), WaveDirection::Up));
+        assert!(cached_breakout_veto_accepts(
+            Some(0.50),
+            WaveDirection::Down
+        ));
+        assert!(!cached_breakout_veto_accepts(Some(0.20), WaveDirection::Up));
+        assert!(!cached_breakout_veto_accepts(
+            Some(0.80),
+            WaveDirection::Down
+        ));
+        assert!(!cached_breakout_veto_accepts(None, WaveDirection::Up));
+        assert!(!cached_breakout_veto_accepts(
+            Some(0.50),
+            WaveDirection::None
+        ));
+    }
+
+    #[test]
+    fn consider_treats_pop_as_research_only_at_any_boundary() {
         let at = Utc.with_ymd_and_hms(2026, 9, 18, 15, 0, 0).unwrap();
         let mut runtime = LiveSimulationRuntime::new(SimExecutionPolicy::default()).unwrap();
         runtime.last_market_at = Some(at);
-        let evaluation = calibrated_evaluation(0.90, 0.55 - f64::EPSILON);
+        let evaluation = calibrated_evaluation(0.90, 0.01);
         arm_consider_quotes(&mut runtime, &evaluation.candidate, at);
         runtime
             .consider(
@@ -11646,8 +11552,6 @@ mod tests {
             advised_kinds: vec![SpreadKind::BullCallDebit],
             horizon_seconds: 300,
             run_state: RunDirection::None,
-            wave_activation_required: false,
-            wave_candidate_key: None,
             forecast_observed_at: at,
             predicted_move_bps: 10.0,
         };
@@ -11931,7 +11835,7 @@ mod tests {
     }
 
     #[test]
-    fn teacher_min_selection_pop_uses_calibrated_floor() {
+    fn teacher_pop_lessons_are_research_only() {
         let at = Utc.with_ymd_and_hms(2026, 9, 18, 15, 0, 0).unwrap();
         let mut runtime = LiveSimulationRuntime::new(SimExecutionPolicy::default()).unwrap();
         runtime.last_market_at = Some(at);
@@ -11939,6 +11843,7 @@ mod tests {
         lesson.min_selection_pop = Some(0.65);
         runtime.teacher.lessons.push(lesson);
         let below = calibrated_evaluation(0.80, 0.60);
+        arm_consider_quotes(&mut runtime, &below.candidate, at);
         runtime
             .consider(
                 "AMD",
@@ -11950,13 +11855,13 @@ mod tests {
                 RunDirection::None,
             )
             .unwrap();
-        assert_eq!(
+        assert!(
             runtime
                 .selection_rejections
-                .get("TEACHER_SELECTION_POP_BELOW"),
-            Some(&1)
+                .get("TEACHER_SELECTION_POP_BELOW")
+                .is_none()
         );
-        assert!(runtime.orders.is_empty());
+        assert_eq!(runtime.orders.len(), 1);
     }
 
     #[test]
@@ -12834,20 +12739,17 @@ mod tests {
         let overlay = OperatorCommand {
             command_id: "overlay-1".to_owned(),
             command: "SET_SIM_OVERLAY".to_owned(),
-            reason: "tighten pop for the afternoon tape".to_owned(),
+            reason: "tighten liquidity for the afternoon tape".to_owned(),
             payload: Some(json!({
-                "minimumModeledProbabilityProfit": 0.62,
+                "minimumLiquidityScore": 60.0,
                 "maximumOpenPositions": 3
             })),
             ..command.clone()
         };
         engine.apply_operator_command(&overlay, now).unwrap();
         assert_eq!(
-            engine
-                .simulation
-                .execution_policy
-                .minimum_modeled_probability_profit,
-            0.62
+            engine.simulation.execution_policy.minimum_liquidity_score,
+            60.0
         );
         assert_eq!(engine.simulation.execution_policy.maximum_open_positions, 3);
         assert_eq!(
@@ -12913,11 +12815,8 @@ mod tests {
         engine.apply_operator_command(&clear, now).unwrap();
         assert!(engine.simulation.execution_overlay.is_none());
         assert_eq!(
-            engine
-                .simulation
-                .execution_policy
-                .minimum_modeled_probability_profit,
-            0.55
+            engine.simulation.execution_policy.minimum_liquidity_score,
+            40.0
         );
         assert_eq!(engine.simulation.execution_policy.maximum_open_positions, 5);
     }

@@ -1045,7 +1045,7 @@ mod tests {
         assert!(operator_command_supported("SUBMIT_SIM_CANDIDATE"));
         assert!(!operator_command_supported("ARM_LIVE"));
         assert!(overlay_payload_is_object(Some(&serde_json::json!({
-            "minimumModeledProbabilityProfit": 0.62
+            "minimumReturnOnRisk": 0.05
         }))));
         assert!(!overlay_payload_is_object(Some(&serde_json::json!({}))));
         assert!(!overlay_payload_is_object(Some(&serde_json::json!([]))));

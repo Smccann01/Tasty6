@@ -68,4 +68,4 @@ pub const OPERATING_HORIZONS_SECONDS: [u32; 6] = [30, 60, 120, 180, 300, 600];
 /// A Wave Trader position may never intentionally remain open beyond this age.
 pub const MAXIMUM_HOLD_SECONDS: u32 = 600;
 /// Versioned authority attached to the fast-entry slice. It does not grant broker writes.
-pub const FAST_WAVE_AUTHORITY: &str = "FAST_WAVE_V2_SIM_RESEARCH_ONLY_NO_BROKER_WRITE_AUTHORITY";
+pub const FAST_WAVE_AUTHORITY: &str = "FAST_WAVE_V3_SIM_LEARNING_NO_BROKER_WRITE_AUTHORITY";

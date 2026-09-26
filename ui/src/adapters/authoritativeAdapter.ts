@@ -368,7 +368,7 @@ function controlPlane(value: unknown): boolean {
     && Array.isArray(value.counterfactuals)
     && value.counterfactuals.every((item: unknown) => record(item)
       && nonEmpty(item.policy)
-      && probability(item.minimumPop)
+      && finite(item.minimumDirectionalEdge)
       && finite(item.minimumReturnOnRisk)
       && Number.isInteger(item.eligibleNow) && Number(item.eligibleNow) >= 0)
     && Array.isArray(value.managementShadow)
@@ -387,7 +387,7 @@ function fastEntry(value: unknown): boolean {
   if (value === undefined) return true
   if (!record(value)
     || !nonEmpty(value.runtimeVersion)
-    || !['SHADOW_ONLY', 'QUALIFIED_SIM_ACTIVE'].includes(String(value.activationState))
+    || !['SIM_LEARNING_ACTIVE', 'QUALIFIED_SIM_ACTIVE'].includes(String(value.activationState))
     || !nonEmpty(value.authority)
     || !Array.isArray(value.oiLandscapeSymbols)
     || !value.oiLandscapeSymbols.every(nonEmpty)
@@ -498,14 +498,14 @@ function forecastTrade(value: unknown): boolean {
     && (value.invalidationGraceSeconds === undefined
       || (Number.isInteger(value.invalidationGraceSeconds) && Number(value.invalidationGraceSeconds) >= 0))
     && probability(ranking.expectedValue)
-    && probability(ranking.probabilityProfit)
+    && probability(ranking.directionalEdge)
     && probability(ranking.returnOnRisk)
     && probability(ranking.liquidity)
 }
 
 function simExecutionShape(value: unknown): boolean {
   if (!record(value)) return false
-  return probability(value.minimumModeledProbabilityProfit)
+  return value.probabilityProfitAuthority === 'RESEARCH_ONLY_NO_EXECUTION_GATE'
     && finite(value.minimumReturnOnRisk)
     && (value.minimumExpectedPnl === undefined || finite(value.minimumExpectedPnl))
     && finite(value.minimumLiquidityScore)
@@ -565,7 +565,7 @@ function admissionExplorationPopulation(value: unknown): boolean {
   return compatibilityPopulation(value)
     && record(value)
     && Number.isInteger(value.censored) && Number(value.censored) >= 0
-    && ['SHADOW_ONLY_COLLECTING_EVIDENCE', 'REVIEW_ELIGIBLE'].includes(String(value.promotionState))
+    && ['SHADOW_ONLY_COLLECTING_EVIDENCE', 'REVIEW_ELIGIBLE', 'RETIRED_POP_FLOOR_RESEARCH_ONLY'].includes(String(value.promotionState))
 }
 
 function forecastAcceptance(value: unknown, predictionId: string | null): boolean {

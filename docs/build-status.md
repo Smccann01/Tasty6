@@ -2,6 +2,22 @@
 
 Acceptance gates are recorded here. A later failure or contract change reopens affected gates.
 
+## 2026-09-26 Directional-breakout SIM admission
+
+- Replaced fixed modeled-POP admission and ranking authority with causal range-breakout direction,
+  aligned velocity, target-vs-stop directional edge, positive after-cost expectancy, and the
+  existing portfolio-risk controls. POP remains recorded as research evidence only.
+- Retired new POP-floor admission-exploration samples. Completed historical samples remain
+  readable, while real bounded SIM breakout trades now provide the primary learning population.
+- A missing fast qualification no longer reduces the engine to a no-op shadow lane. It runs as
+  `SIM_LEARNING_ACTIVE`; a matching qualification reports `QUALIFIED_SIM_ACTIVE`. Both have broker
+  write capability `NONE`.
+- Ordinary cached TastyCast abstention no longer blocks a ticket. Only strong cached directional
+  opposition vetoes a breakout, and a missing forecast still fails closed.
+- Acceleration without a causal range break cannot fire. The trigger requires one second of
+  persistent breakout evidence, then final quote freshness, remaining excursion, after-cost
+  economics, `consider()`, and risk gates still apply.
+
 ## 2026-09-24 Authoritative why-no-trade decision trace
 
 - Added `FAST_WAVE_DECISION_TRACE_V1`, a no-authority read model correlating Action Hunter, the warm
@@ -31,8 +47,10 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
 - `TASTYCAST_STRUCTURE_ADVICE_V3_MAGAZINE_STAGING` opens direction-aligned, credit-first family
   staging for an accepted forecast even when legacy Run momentum disagrees. Run remains evidence;
   it no longer owns construction timing.
-- POP, after-cost expectancy, risk, cached-veto, fire freshness, and final `consider()` gates remain
-  unchanged. Fast Wave remains shadow-only pending its governed campaign.
+- This historical release still used POP and shadow-only Fast Wave. The current
+  `TASTY6_SIM_DIRECTIONAL_BREAKOUT_POLICY_V2` removes POP from execution authority and enables the
+  bounded SIM learning lane while retaining after-cost, freshness, risk, and final `consider()`
+  gates.
 
 ## 2026-09-24 Admission reachability and operator truthfulness repair
 
@@ -49,11 +67,10 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
 - The decision rail calls non-executing evidence an `Analyzed expression`. When no structure family
   is authorized, its default analysis stays on the forecast-aligned side and ranks shadow-pass
   evidence ahead of rejected alternatives.
-- Cockpit publishes the concrete Wave magazine block counts—such as POP, expectancy, quote
+- Cockpit publishes the concrete Wave magazine block counts—such as expectancy, quote
   freshness, and cached-veto failures—next to armed/staged/blocked state.
-- Fast Wave remains shadow-only until its governed campaign qualifies; no activation or broker
-  capability was added. The full Rust workspace, strict Clippy, 103 UI tests, and production UI
-  build pass.
+- Fast Wave was shadow-only in this repair. The current directional-breakout release enables
+  broker-disabled SIM learning without an activation; live broker capability is still absent.
 
 ## 2026-09-24 DXLink stale recovery and recorder isolation
 
@@ -132,7 +149,7 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
   manager remains dominant; cached Wave health now adds continuation, remaining-reward, exhaustion,
   and reversal exits before the 600-second ceiling.
 - Added `FastEntryQualificationReport`, `FastWaveActivation`, and `tasty6-fast-qualify`. Generic
-  Wave activation no longer authorizes changed entry timing. V2 requires
+  Wave activation no longer authorizes changed entry timing. The historical V2 contract required
   `FAST_WAVE_HOT_TRIGGER_V1`, `FAST_WAVE_MAGAZINE_V2`, and `FAST_WAVE_FIRE_V2` and remains SIM-only.
 - Separated deliberate confirmation from p95 ingest-to-decision, p99 hot-evaluation, and p95
   decision-to-submit metrics. Magazine health, Action focus, worker health, and latency are visible

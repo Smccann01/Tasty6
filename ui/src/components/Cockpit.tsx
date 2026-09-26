@@ -182,7 +182,7 @@ function CockpitInstruments({
       <section>
         <h3>SIM risk policy</h3>
         <dl>
-          <Row label="Modeled POP" value={`≥ ${percent(policy.minimumModeledProbabilityProfit)}`} />
+          <Row label="POP authority" value={policy.probabilityProfitAuthority.replaceAll('_', ' ')} />
           <Row label="EV / risk" value={`≥ ${percent(policy.minimumReturnOnRisk)}`} />
           {policy.minimumExpectedPnl !== undefined && (
             <Row label="Expected P&L" value={`≥ ${money(policy.minimumExpectedPnl)}`} />
@@ -209,8 +209,8 @@ function CockpitInstruments({
               value={`${trade.invalidationMarks} marks${trade.invalidationGraceSeconds !== undefined ? ` after ${trade.invalidationGraceSeconds}s grace` : ''}`}
             />
             <Row
-              label="Rank EV / POP / RoR / liq"
-              value={`${percent(trade.ranking.expectedValue)} / ${percent(trade.ranking.probabilityProfit)} / ${percent(trade.ranking.returnOnRisk)} / ${percent(trade.ranking.liquidity)}`}
+              label="Rank EV / direction / RoR / liq"
+              value={`${percent(trade.ranking.expectedValue)} / ${percent(trade.ranking.directionalEdge)} / ${percent(trade.ranking.returnOnRisk)} / ${percent(trade.ranking.liquidity)}`}
             />
           </dl>
         ) : <p>Forecast-trade knobs were not published by this producer.</p>}
@@ -329,12 +329,12 @@ function CockpitInstruments({
       <section>
         <h3>Eligible now · research comparison</h3>
         <table>
-          <thead><tr><th>Policy</th><th>POP</th><th>EV/R</th><th>Eligible</th></tr></thead>
+          <thead><tr><th>Policy</th><th>Direction edge</th><th>EV/R</th><th>Eligible</th></tr></thead>
           <tbody>
             {control.counterfactuals.map((item) => (
               <tr key={item.policy}>
                 <td>{item.policy}</td>
-                <td>{percent(item.minimumPop)}</td>
+                <td>{percent(item.minimumDirectionalEdge)}</td>
                 <td>{percent(item.minimumReturnOnRisk)}</td>
                 <td>{item.eligibleNow}</td>
               </tr>
@@ -404,8 +404,8 @@ function CockpitInstruments({
       )}
       {control.admissionExplorationPopulation && (
         <section>
-          <h3>Admission exploration · shadow</h3>
-          <p>Qualified economics blocked only by calibrated POP are sampled here. This lane has no operating or broker authority.</p>
+          <h3>Legacy POP exploration · research</h3>
+          <p>New POP-floor samples are retired. Retained outcomes remain available for historical learning and have no operating or broker authority.</p>
           <dl>
             <Row label="State" value={control.admissionExplorationPopulation.promotionState.replaceAll('_', ' ')} />
             <Row
@@ -624,7 +624,6 @@ function DecisionTraceDetail({ trace }: { trace: DecisionTraceView }) {
 type OverlayDraft = Record<(typeof OVERLAY_SLIDERS)[number]['key'], number>
 
 const OVERLAY_SLIDERS = [
-  { key: 'minimumModeledProbabilityProfit', label: 'Min modeled POP', min: 0.35, max: 0.75, step: 0.01, kind: 'percent' },
   { key: 'minimumReturnOnRisk', label: 'Min EV / risk', min: -0.50, max: 0.20, step: 0.01, kind: 'percent' },
   { key: 'minimumExpectedPnl', label: 'Min expected P&L', min: -100, max: 50, step: 5, kind: 'money' },
   { key: 'minimumLiquidityScore', label: 'Min liquidity', min: 20, max: 80, step: 1, kind: 'number' },
@@ -650,7 +649,6 @@ const CAP_KEYS = new Set<(typeof OVERLAY_SLIDERS)[number]['key']>([
 
 function overlayDraftFrom(policy: ControlPlaneSimExecutionView): OverlayDraft {
   return {
-    minimumModeledProbabilityProfit: policy.minimumModeledProbabilityProfit,
     minimumReturnOnRisk: policy.minimumReturnOnRisk,
     minimumExpectedPnl: policy.minimumExpectedPnl ?? 0,
     minimumLiquidityScore: policy.minimumLiquidityScore,
@@ -691,7 +689,7 @@ type TradeDraft = {
   invalidationMarks: number
   invalidationGraceSeconds: number
   rankingExpectedValue: number
-  rankingProbabilityProfit: number
+  rankingDirectionalEdge: number
   rankingReturnOnRisk: number
   rankingLiquidity: number
 }
@@ -707,7 +705,7 @@ const TRADE_SLIDERS = [
 
 const RANKING_SLIDERS = [
   { key: 'rankingExpectedValue', label: 'Rank EV', min: 0, max: 1, step: 0.01 },
-  { key: 'rankingProbabilityProfit', label: 'Rank POP', min: 0, max: 1, step: 0.01 },
+  { key: 'rankingDirectionalEdge', label: 'Rank directional edge', min: 0, max: 1, step: 0.01 },
   { key: 'rankingReturnOnRisk', label: 'Rank RoR', min: 0, max: 1, step: 0.01 },
   { key: 'rankingLiquidity', label: 'Rank liquidity', min: 0, max: 1, step: 0.01 },
 ] as const
@@ -720,8 +718,8 @@ function tradeDraftFrom(trade?: ControlPlaneForecastTradeView): TradeDraft {
     holdCeilingSeconds: trade?.holdCeilingSeconds ?? 900,
     invalidationMarks: trade?.invalidationMarks ?? 2,
     invalidationGraceSeconds: trade?.invalidationGraceSeconds ?? 90,
-    rankingExpectedValue: trade?.ranking.expectedValue ?? 0.35,
-    rankingProbabilityProfit: trade?.ranking.probabilityProfit ?? 0.30,
+    rankingExpectedValue: trade?.ranking.expectedValue ?? 0.45,
+    rankingDirectionalEdge: trade?.ranking.directionalEdge ?? 0.20,
     rankingReturnOnRisk: trade?.ranking.returnOnRisk ?? 0.25,
     rankingLiquidity: trade?.ranking.liquidity ?? 0.10,
   }
@@ -739,7 +737,7 @@ function overlayPayload(draft: OverlayDraft, trade: TradeDraft) {
       invalidationGraceSeconds: trade.invalidationGraceSeconds,
       ranking: {
         expectedValue: trade.rankingExpectedValue,
-        probabilityProfit: trade.rankingProbabilityProfit,
+        directionalEdge: trade.rankingDirectionalEdge,
         returnOnRisk: trade.rankingReturnOnRisk,
         liquidity: trade.rankingLiquidity,
       },
@@ -763,7 +761,7 @@ function CockpitControls({
   const [draft, setDraft] = useState(() => overlayDraftFrom(control.policy.simExecution))
   const [trade, setTrade] = useState(() => tradeDraftFrom(control.policy.forecastTrade))
   const compiled = control.policy.compiledSimExecution
-  const rankingSum = trade.rankingExpectedValue + trade.rankingProbabilityProfit + trade.rankingReturnOnRisk + trade.rankingLiquidity
+  const rankingSum = trade.rankingExpectedValue + trade.rankingDirectionalEdge + trade.rankingReturnOnRisk + trade.rankingLiquidity
   const overlayValid = Math.abs(rankingSum - 1) <= 1e-9
     && trade.holdFloorSeconds <= trade.holdCeilingSeconds
     && trade.profitTargetReturnOnRisk > Math.abs(trade.stopLossReturnOnRisk)

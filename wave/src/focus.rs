@@ -25,8 +25,8 @@ impl Default for FocusPolicy {
             attack_capacity: 3,
             watch_minimum_score: 40.0,
             hot_minimum_score: 60.0,
-            attack_minimum_score: 75.0,
-            allocator_version: "FOCUS_ALLOCATOR_V1".to_owned(),
+            attack_minimum_score: 70.0,
+            allocator_version: "FOCUS_ALLOCATOR_DIRECTIONAL_BREAKOUT_V2".to_owned(),
         }
     }
 }

@@ -6,7 +6,7 @@ use tasty6_core::{HotTriggerId, SnapshotId};
 
 use crate::{Direction, FAST_WAVE_AUTHORITY};
 
-pub const HOT_TRIGGER_VERSION: &str = "FAST_WAVE_HOT_TRIGGER_V1";
+pub const HOT_TRIGGER_VERSION: &str = "FAST_WAVE_DIRECTIONAL_BREAKOUT_TRIGGER_V2";
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HotTriggerPolicy {
@@ -16,6 +16,8 @@ pub struct HotTriggerPolicy {
     pub max_sample_gap_ms: i64,
     pub fire_score: f64,
     pub release_score: f64,
+    pub minimum_breakout_strength: f64,
+    pub minimum_velocity_alignment: f64,
 }
 
 impl Default for HotTriggerPolicy {
@@ -27,6 +29,8 @@ impl Default for HotTriggerPolicy {
             max_sample_gap_ms: 500,
             fire_score: 1.0,
             release_score: 0.35,
+            minimum_breakout_strength: 0.50,
+            minimum_velocity_alignment: 0.10,
         }
     }
 }
@@ -38,6 +42,10 @@ pub struct HotFeatureSample {
     pub observed_at: DateTime<Utc>,
     pub price_velocity_z: f64,
     pub price_acceleration_z: f64,
+    /// Signed distance beyond the causal pre-ignition range, in basis points.
+    pub breakout_distance_bps: f64,
+    /// Signed breakout distance normalized by recent one-tick price noise.
+    pub breakout_strength: f64,
     pub underlying_volume_velocity_z: f64,
     pub option_volume_velocity_z: f64,
     pub delta_flow_imbalance: f64,
@@ -48,12 +56,13 @@ impl HotFeatureSample {
     #[must_use]
     pub fn directional_score(&self) -> f64 {
         let iv = self.iv_acceleration_z.unwrap_or(0.0);
-        0.30 * self.price_velocity_z
-            + 0.30 * self.price_acceleration_z
-            + 0.15 * self.underlying_volume_velocity_z
-            + 0.10 * self.option_volume_velocity_z
-            + 0.12 * self.delta_flow_imbalance
-            + 0.03 * iv
+        0.40 * self.breakout_strength
+            + 0.20 * self.price_velocity_z
+            + 0.15 * self.price_acceleration_z
+            + 0.10 * self.underlying_volume_velocity_z
+            + 0.05 * self.option_volume_velocity_z
+            + 0.08 * self.delta_flow_imbalance
+            + 0.02 * iv
     }
 }
 
@@ -118,13 +127,7 @@ impl HotTriggerEngine {
     #[must_use]
     pub fn observe(&mut self, sample: &HotFeatureSample) -> HotTrigger {
         let score = sample.directional_score();
-        let desired = if score >= self.policy.fire_score {
-            Direction::Up
-        } else if score <= -self.policy.fire_score {
-            Direction::Down
-        } else {
-            Direction::None
-        };
+        let desired = desired_direction(&self.policy, sample, score);
         let bucket = sample
             .observed_at
             .timestamp_millis()
@@ -204,7 +207,11 @@ impl HotTriggerEngine {
                 action,
                 score,
                 persistence_ms,
-                "ACCELERATION_PERSISTED",
+                if desired == Direction::Up {
+                    "BREAKOUT_UP_PERSISTED"
+                } else {
+                    "BREAKOUT_DOWN_PERSISTED"
+                },
                 state.favorable_since,
             );
         }
@@ -216,6 +223,26 @@ impl HotTriggerEngine {
             "PERSISTENCE_NOT_MET",
             state.favorable_since,
         )
+    }
+}
+
+fn desired_direction(
+    policy: &HotTriggerPolicy,
+    sample: &HotFeatureSample,
+    score: f64,
+) -> Direction {
+    let breakout_up = sample.breakout_strength >= policy.minimum_breakout_strength
+        && sample.breakout_distance_bps > 0.0
+        && sample.price_velocity_z >= policy.minimum_velocity_alignment;
+    let breakout_down = sample.breakout_strength <= -policy.minimum_breakout_strength
+        && sample.breakout_distance_bps < 0.0
+        && sample.price_velocity_z <= -policy.minimum_velocity_alignment;
+    if breakout_up && score >= policy.fire_score {
+        Direction::Up
+    } else if breakout_down && score <= -policy.fire_score {
+        Direction::Down
+    } else {
+        Direction::None
     }
 }
 
@@ -260,6 +287,8 @@ mod tests {
             observed_at: at,
             price_velocity_z: velocity,
             price_acceleration_z: velocity,
+            breakout_distance_bps: velocity,
+            breakout_strength: velocity,
             underlying_volume_velocity_z: velocity,
             option_volume_velocity_z: velocity,
             delta_flow_imbalance: velocity,
@@ -293,6 +322,39 @@ mod tests {
         let trigger = engine.observe(&sample(start + chrono::Duration::milliseconds(750), -2.0));
         assert_eq!(trigger.action, HotTriggerAction::Hold);
         assert_eq!(trigger.persistence_ms, 0);
+    }
+
+    #[test]
+    fn acceleration_without_a_range_breakout_stays_on_hold() {
+        let start = Utc.timestamp_opt(1_750_000_000, 0).unwrap();
+        let mut engine = HotTriggerEngine::new(HotTriggerPolicy::default());
+        for tick in 0..=8 {
+            let mut current = sample(start + chrono::Duration::milliseconds(tick * 250), 3.0);
+            current.breakout_distance_bps = 0.0;
+            current.breakout_strength = 0.0;
+            let trigger = engine.observe(&current);
+            assert_eq!(trigger.action, HotTriggerAction::Hold);
+        }
+    }
+
+    #[test]
+    fn downside_breakout_fires_after_persistence() {
+        let start = Utc.timestamp_opt(1_750_000_000, 0).unwrap();
+        let mut engine = HotTriggerEngine::new(HotTriggerPolicy::default());
+        for tick in 0..4 {
+            let trigger = engine.observe(&sample(
+                start + chrono::Duration::milliseconds(tick * 250),
+                -2.0,
+            ));
+            assert_eq!(trigger.action, HotTriggerAction::Hold);
+        }
+        let trigger = engine.observe(&sample(start + chrono::Duration::milliseconds(1_000), -2.0));
+        assert_eq!(trigger.action, HotTriggerAction::FireDown);
+        assert!(
+            trigger
+                .reason_codes
+                .contains(&"BREAKOUT_DOWN_PERSISTED".to_owned())
+        );
     }
 
     #[test]

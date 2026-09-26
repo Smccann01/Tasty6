@@ -95,10 +95,9 @@ pub fn project_strategy_opportunities(
         .map(|item| item.expected_return_on_risk)
         .collect::<Vec<_>>();
     for opportunity in &mut opportunities {
-        opportunity.ranking_score = 0.35 * normalize(opportunity.expected_pnl, &expected_values)
-            + 0.30 * opportunity.modeled_probability_profit
-            + 0.25 * normalize(opportunity.expected_return_on_risk, &returns)
-            + 0.10 * (opportunity.liquidity_score / 100.0).clamp(0.0, 1.0);
+        opportunity.ranking_score = 0.50 * normalize(opportunity.expected_pnl, &expected_values)
+            + 0.35 * normalize(opportunity.expected_return_on_risk, &returns)
+            + 0.15 * (opportunity.liquidity_score / 100.0).clamp(0.0, 1.0);
     }
 
     label_maximum(&mut opportunities, "HIGHEST_POP", |item| {
@@ -354,9 +353,8 @@ pub fn score_shadow_hierarchy(
         .probability_target
         .zip(opportunity.probability_stop)
         .map_or(0.5, |(target, stop)| (0.5 + target - stop).clamp(0.0, 1.0));
-    let structure = (0.45 * opportunity.modeled_probability_profit
-        + 0.35 * opportunity.expected_return_on_risk.clamp(0.0, 1.0)
-        + 0.20 * target_advantage)
+    let structure = (0.60 * opportunity.expected_return_on_risk.clamp(0.0, 1.0)
+        + 0.40 * target_advantage)
         .clamp(0.0, 1.0);
     let execution = opportunity
         .trade_qualification

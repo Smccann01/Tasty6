@@ -97,7 +97,7 @@ describe('authoritative market application', () => {
     expect(await screen.findByRole('button', { name: 'Cockpit' })).toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: 'Cockpit' }))
     expect(screen.getByRole('heading', { name: 'Cockpit' })).toBeInTheDocument()
-    expect(screen.getAllByText('TASTY6_FORECAST_TRADE_POLICY_V1').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('TASTY6_FORECAST_TRADE_POLICY_V2_DIRECTIONAL_BREAKOUT').length).toBeGreaterThan(0)
     expect(screen.queryByText('Defined-risk optimizer unavailable')).not.toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: 'Back to market' }))
     expect(screen.getByText('Defined-risk optimizer unavailable')).toBeInTheDocument()

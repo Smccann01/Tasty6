@@ -16,7 +16,7 @@ describe('Cockpit', () => {
     const user = userEvent.setup()
     render(<Cockpit control={controlPlaneTestView()} positions={[]} onClose={() => undefined} />)
     expect(screen.getByRole('heading', { name: 'Cockpit' })).toBeInTheDocument()
-    expect(screen.getAllByText('TASTY6_FORECAST_TRADE_POLICY_V1').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('TASTY6_FORECAST_TRADE_POLICY_V2_DIRECTIONAL_BREAKOUT').length).toBeGreaterThan(0)
     expect(screen.getByText('180–900s')).toBeInTheDocument()
     expect(screen.getByText('No session overlay. Compiled defaults are in force for new SIM entries.')).toBeInTheDocument()
     const pause = screen.getByRole('button', { name: 'Pause New SIM Entries' })
@@ -37,8 +37,8 @@ describe('Cockpit', () => {
   it('shows the concrete reasons keeping the Wave magazine from arming', () => {
     const control = controlPlaneTestView()
     control.fastEntry = {
-      runtimeVersion: 'FAST_WAVE_RUNTIME_V2_TWO_CLOCK',
-      activationState: 'SHADOW_ONLY',
+      runtimeVersion: 'FAST_WAVE_RUNTIME_V3_DIRECTIONAL_BREAKOUT_SIM',
+      activationState: 'SIM_LEARNING_ACTIVE',
       focus: { watch: ['SPY'], hot: ['SPY'], attack: [], allocator_version: 'test-focus-v1' },
       oiLandscapeSymbols: ['SPY'],
       magazineGeneration: 'test-generation',
@@ -46,7 +46,7 @@ describe('Cockpit', () => {
       armed: 0,
       staged: 0,
       blocked: 8,
-      blockReasons: { MODELED_POP_BELOW_LIMIT: 4, NON_POSITIVE_EXPECTED_PNL: 4 },
+      blockReasons: { CACHED_VETO_CLOSED: 4, NON_POSITIVE_EXPECTED_PNL: 4 },
       decisionTraces: [{
         schemaVersion: 1,
         symbol: 'SPY',
@@ -62,8 +62,8 @@ describe('Cockpit', () => {
         recentTransitions: [],
         candidates: [{
           stagedCandidateId: 'staged-1', armedTicketId: null, direction: 'UP', structure: 'BULL_CALL_DEBIT', state: 'BLOCKED', quoteAgeMs: 1200, greeksAgeMs: 180000, considerAgeMs: 500, expectedNetEdge: 0.12,
-          blockers: [{ code: 'MODELED_POP_BELOW_LIMIT', class: 'POLICY', lane: 'WARM', stage: 'ARMED', facts: [], retryCondition: null, sourceId: 'staged-1', policyVersion: 'magazine-v1' }],
-          primaryBlocker: { code: 'MODELED_POP_BELOW_LIMIT', class: 'POLICY', lane: 'WARM', stage: 'ARMED', facts: [], retryCondition: null, sourceId: 'staged-1', policyVersion: 'magazine-v1' },
+          blockers: [{ code: 'CACHED_VETO_CLOSED', class: 'POLICY', lane: 'WARM', stage: 'ARMED', facts: [], retryCondition: null, sourceId: 'staged-1', policyVersion: 'magazine-v1' }],
+          primaryBlocker: { code: 'CACHED_VETO_CLOSED', class: 'POLICY', lane: 'WARM', stage: 'ARMED', facts: [], retryCondition: null, sourceId: 'staged-1', policyVersion: 'magazine-v1' },
         }],
         blockers: [{ code: 'PERSISTENCE_NOT_MET', class: 'TRIGGER', lane: 'WAVE', stage: 'TRIGGERED', facts: [{ name: 'persistence', observed: 750, required: 1000, unit: 'ms', value: null }], retryCondition: 'WAIT_FOR_PERSISTENT_IGNITION', sourceId: 'trigger-1', policyVersion: 'trigger-v1' }],
         primaryBlocker: { code: 'PERSISTENCE_NOT_MET', class: 'TRIGGER', lane: 'WAVE', stage: 'TRIGGERED', facts: [{ name: 'persistence', observed: 750, required: 1000, unit: 'ms', value: null }], retryCondition: 'WAIT_FOR_PERSISTENT_IGNITION', sourceId: 'trigger-1', policyVersion: 'trigger-v1' },
@@ -88,9 +88,9 @@ describe('Cockpit', () => {
     }
     const view = marketOnlyTestView()
     view.controlPlane = control
-    expect(parseAuthoritativeView(view).controlPlane?.fastEntry?.blockReasons.MODELED_POP_BELOW_LIMIT).toBe(4)
+    expect(parseAuthoritativeView(view).controlPlane?.fastEntry?.blockReasons.CACHED_VETO_CLOSED).toBe(4)
     render(<Cockpit control={control} positions={[]} onClose={() => undefined} />)
-    expect(screen.getAllByText('MODELED POP BELOW LIMIT').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('CACHED VETO CLOSED').length).toBeGreaterThan(0)
     expect(screen.getByText('NON POSITIVE EXPECTED PNL')).toBeInTheDocument()
     expect(screen.getByText('Why no trade? · authoritative decision trace')).toBeInTheDocument()
     expect(screen.getAllByText('PERSISTENCE NOT MET').length).toBeGreaterThan(0)
@@ -124,21 +124,21 @@ describe('Cockpit', () => {
       text: async () => JSON.stringify({ status: 'QUEUED' }),
     } as Response)
     render(<Cockpit control={controlPlaneTestView()} positions={[]} onClose={() => undefined} />)
-    await user.type(screen.getByPlaceholderText('Required audit reason'), 'tighten pop this session')
+    await user.type(screen.getByPlaceholderText('Required audit reason'), 'tighten liquidity this session')
     const apply = screen.getByRole('button', { name: 'Apply SIM overlay' })
     expect(apply).toBeEnabled()
     await user.click(apply)
     const body = JSON.parse(String(fetchSpy.mock.calls[0][1]?.body))
     expect(body.command).toBe('SET_SIM_OVERLAY')
-    expect(body.payload.minimumModeledProbabilityProfit).toBe(0.55)
+    expect(body.payload.minimumModeledProbabilityProfit).toBeUndefined()
     expect(body.payload.maximumOpenPositions).toBe(5)
     expect(body.payload.maximumDailySelectedOrders).toBe(48)
     expect(body.payload.forecastTrade.invalidationMarks).toBe(2)
     expect(body.payload.forecastTrade.invalidationGraceSeconds).toBe(90)
     expect(body.payload.forecastTrade.holdFloorSeconds).toBe(180)
     expect(body.payload.forecastTrade.ranking).toEqual({
-      expectedValue: 0.35,
-      probabilityProfit: 0.30,
+      expectedValue: 0.45,
+      directionalEdge: 0.20,
       returnOnRisk: 0.25,
       liquidity: 0.10,
     })

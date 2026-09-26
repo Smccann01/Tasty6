@@ -1171,12 +1171,12 @@ The session engine journals each compatibility population once per symbol and fo
 dedicated `forecast-compatibility.t6j`. The learning compiler imports these observations
 idempotently, joins them to matured barrier outcomes, and bounds the retained population. It reports
 prune rate, remote-barrier/false-prune counterfactuals, rejected positive modeled EV, and estimated
-scenario evaluations saved. A separate research-only simulator contains two named lanes.
-`COMPATIBILITY` samples at most two compatibility-rejected spreads per accepted forecast.
-`ADMISSION_EXPLORATION` samples at most one candidate that passed the complete shadow
-qualification—including positive stressed EV, directional Greeks, freshness, liquidity,
-fill-risk, and teacher exclusions—but is blocked by the operating calibrated-POP floor. Both use
-the conservative fill/fee model and fixed target/stop/time exits and journal completed outcomes to
+scenario evaluations saved. A separate research-only simulator retains two named lane schemas.
+`COMPATIBILITY` samples at most two compatibility-rejected spreads per accepted forecast. The
+former `ADMISSION_EXPLORATION` lane sampled candidates blocked only by the calibrated-POP floor;
+new sampling into that lane is retired under the directional-breakout policy, while retained
+outcomes remain readable for historical analysis. `COMPATIBILITY` uses the conservative fill/fee
+model and fixed target/stop/time exits and journals completed outcomes to
 `compatibility-counterfactuals.t6j` as `COUNTERFACTUAL_RESEARCH_TRADE_OUTCOME`. Their exchange,
 manager, limits, counters, and journal are isolated from operating SIM and Daily P&L. The compiler
 retains at most 100,000 such outcomes with entry raw/calibrated POP, modeled/stressed EV, return on
@@ -1187,8 +1187,9 @@ The compiler publishes `after-cost-edge-shadow.json` from completed admission-ex
 It reports global, structure, structure × horizon, and structure × horizon × regime estimates,
 shrinks sparse segments toward the global population, and includes a conservative 95% lower edge
 bound. `REVIEW_ELIGIBLE` requires at least 100 outcomes across five trading days and a positive
-lower bound. The artifact is `SHADOW_ONLY_NO_EXECUTION_AUTHORITY`: it cannot relax the operating POP
-gate or self-promote a setup.
+lower bound. The artifact is `SHADOW_ONLY_NO_EXECUTION_AUTHORITY`: it cannot alter
+directional-breakout SIM admission or self-promote a setup. Modeled POP remains an outcome feature
+only.
 
 `tasty6-compatibility-qualify` creates the only accepted promotion artifact. SOFT requires at least
 five SHADOW days, 1,000 observations, 100 matured proposed rejects, 200 samples per calibration bin,
@@ -1272,7 +1273,7 @@ independent clocks:
 | Clock | Responsibility | Frozen cadence/budget |
 |---|---|---|
 | Warm | consume prepared causal projections; build option/OI terrain, ScenarioSet, all four vertical families, exact evaluations, static `consider()` preclear, and immutable magazine on a background worker | coalescing publication cadence; never grants freshness beyond each ticket TTL |
-| Hot | update 250 ms price/flow buckets, update Action Hunter's 20/5/3 focus, enforce one-second persistence, select a prebuilt ticket, and run bounded quote/risk/remaining-move gates | invoked immediately after market/simulation ingestion and before snapshot, mover, prediction, persistence, UI, or fast-entry journal writes |
+| Hot | update 250 ms price/flow buckets, detect a causal range breakout with aligned velocity, update Action Hunter's 20/5/3 focus, enforce one-second persistence, select a prebuilt ticket, and run bounded quote/risk/remaining-move gates | invoked immediately after market/simulation ingestion and before snapshot, mover, prediction, persistence, UI, or fast-entry journal writes |
 
 The warm path retains up to four candidates for each symbol and direction. Every candidate binds the
 source snapshot/evaluation, exact contract IDs and quantities, bid/ask timestamps, Greek timestamps,
@@ -1282,16 +1283,17 @@ disposition. `arm_candidate` moves a row to `ARMED` only while quote age is at m
 Greeks age at most 330 seconds, and the consider snapshot and ticket are at most 3 seconds old.
 Rotten evidence becomes `BLOCKED`; there is no optimistic reuse.
 
-Fast construction is deliberately two-sided even while TastyCast is `ABSTAIN`. The veto controls
-`ARMED` and `FIRE`, not whether exact contracts and costs exist. This makes a veto transition a
-cheap state change rather than a post-ignition chain and structure rebuild.
+Fast construction is deliberately two-sided even while TastyCast is `ABSTAIN`. Ordinary abstention
+does not block `ARMED` or `FIRE`; a fresh cached forecast vetoes only a breakout direction that it
+strongly opposes. This makes a veto transition a cheap state change rather than a post-ignition
+chain and structure rebuild.
 
 The hot actor has no TastyCast, V4, GBDT, TimesFM, chain crawl, Pareto search, or learning compiler.
-It emits `FIRE_UP`, `FIRE_DOWN`, or `HOLD` from price/volume acceleration, option participation,
-call/put delta flow, and optional IV acceleration, with 250 ms buckets, one-second persistence, a
-500 ms maximum sample gap, and a 500 ms release. A fire requires a
-direction-matched live ticket, fresh cached TastyCast acceptance/data health, a two-second live
-quote last-look for every leg,
+It emits `FIRE_UP`, `FIRE_DOWN`, or `HOLD` only after price breaks beyond a causal pre-ignition
+range with aligned velocity. Noise-normalized breakout strength dominates the score; acceleration,
+underlying/option participation, delta flow, and optional IV acceleration confirm it. The trigger
+uses 250 ms buckets, one-second persistence, a 500 ms maximum sample gap, and a 500 ms release. A
+fire requires a direction-matched live ticket, no hard cached TastyCast opposition, a two-second live quote last-look for every leg,
 sufficient remaining excursion and time, first-20%-of-wave entry, no prior fire for the WaveId, and
 a bounded dynamic portfolio last-look. The authoritative SIM state then executes the unchanged
 `consider()` against the exact candidate; any race fails closed. Fast-entry audit writes are queued
@@ -1305,13 +1307,18 @@ drives continuation collapse, remaining-reward collapse, exhaustion, and reversa
 release/opposition remains a faster local exit input. The existing position manager owns the actual
 option mark and exit, and the time policy is capped at 600 seconds for all WaveId positions.
 
-This slice uses a separate activation input. `--fast-wave-activation` accepts only a governed
+Modeled probability of profit is retained in evidence for calibration and attribution, but it has
+no entry-gate or ranking authority. The authoritative order is breakout direction, ticket
+freshness, remaining excursion, positive after-cost economics, and portfolio risk.
+
+This slice accepts an optional separate qualification input. `--fast-wave-activation` accepts only a governed
 `FastWaveActivation` whose trigger, magazine, and fire-policy versions are exactly
-`FAST_WAVE_HOT_TRIGGER_V1`, `FAST_WAVE_MAGAZINE_V2`, and `FAST_WAVE_FIRE_V2`. It can be issued only
+`FAST_WAVE_DIRECTIONAL_BREAKOUT_TRIGGER_V2`, `FAST_WAVE_MAGAZINE_V2`, and `FAST_WAVE_FIRE_V2`. It can be issued only
 from a `FastEntryQualificationReport` that separately gates processing latency, early-wave fills,
 capture improvement, false fires, MAE, expectancy, and tail loss. With no matching
-artifact, the complete hot path runs as shadow evidence and the existing TastyCast selection remains
-the operating control. `<state-dir>/fast-entry.json` exposes the immutable magazine, recent
+artifact, the complete hot path runs as bounded `SIM_LEARNING_ACTIVE`; a matching artifact marks
+it `QUALIFIED_SIM_ACTIVE`. Both can submit only to SIM and neither grants broker writes.
+`<state-dir>/fast-entry.json` exposes the immutable magazine, recent
 decisions, Action Hunter focus, armed/staged/blocked counts, worker health, shadow/submission counts,
 median raw-crossing-to-qualified time, p95 ingest-to-decision, p99 hot evaluation, and p95
 decision-to-submit latency. The same summary is published in the UI control plane;
