@@ -1305,8 +1305,8 @@ drives continuation collapse, remaining-reward collapse, exhaustion, and reversa
 release/opposition remains a faster local exit input. The existing position manager owns the actual
 option mark and exit, and the time policy is capped at 600 seconds for all WaveId positions.
 
-Modeled probability of profit is retained in evidence for calibration and attribution, but it has
-no entry-gate or ranking authority. The authoritative order is breakout direction, ticket
+Profitability-probability estimation, calibration, storage, ranking, and gating have been removed
+from the operating and learning contracts. The authoritative order is breakout direction, ticket
 freshness, remaining excursion, positive after-cost economics, and portfolio risk.
 
 This slice accepts an optional separate qualification input. `--fast-wave-activation` accepts only a governed
@@ -1677,7 +1677,7 @@ durable SIM teacher lessons (`RECORD_LESSON` / `RETRACT_LESSON`, `TASTY6_SIM_TEA
 engine does not interpret natural language; an operator or agent translates intent into a closed
 lesson vocabulary. Avoid and prefer are hard filters when a match exists. Seek kinds
 (`SEEK_STRUCTURE`, `SEEK_SYMBOL`) only rank-boost already eligible candidates. Min kinds
-(`MIN_SELECTION_POP`, `MIN_TARGET_EDGE`) tighten floors and cannot loosen compiled gates.
+(`MIN_TARGET_EDGE`) tighten directional floors and cannot loosen compiled gates.
 Lessons apply to new `consider()` only and persist in `sim-teacher-lessons.json` until retracted.
 Restart remains a supervisor action,
 not a browser command.
