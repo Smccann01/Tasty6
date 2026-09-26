@@ -2,16 +2,17 @@
 
 **Document type:** as-built architecture, data-flow, safety, and readiness specification  
 **Repository:** [`Smccann01/Tasty6`](https://github.com/Smccann01/Tasty6)<br>
-**As-of date:** 2026-09-23<br>
-**Last architecture review:** 2026-09-23 America/Chicago<br>
+**As-of date:** 2026-09-26<br>
+**Last architecture review:** 2026-09-26 America/Chicago<br>
 **System version:** 26-package Cargo workspace `0.1.0`, Rust 1.94 / edition 2024; React 19.3, TypeScript 5.9, Vite 8.3
 
 This document describes the application that is actually present in this repository. It distinguishes **implemented**, **qualified**, **available but not enabled**, **not integrated**, and **not implemented** behavior. Those states are not interchangeable.
 
-Tasty 6 is a local-first, prediction-first options research and simulation cockpit. It records
+Tasty 6 is a local-first, two-clock options research and simulation cockpit. It records
 market truth, replays it deterministically, identifies daily movers, serves causal TastyCast
-forecasts, evaluates the isolated Wave Trader challenger, models bounded option structures,
-simulates execution and position management, and produces reproducible research evidence. Live
+forecasts, continuously prebuilds the isolated Wave Trader's directional SIM magazine, detects
+causal breakouts on the market-event hot path, models bounded option structures, simulates
+execution and position management, and produces reproducible research evidence. Live
 trading is a narrow, physically separated privilege layered above that evidence. It is not the
 default operating mode.
 
@@ -26,12 +27,13 @@ Tasty 6 is a **prediction and options research system**, not a promise of profit
 1. Observe a bounded, liquid equity universe.
 2. Select the strongest ten session gainers and ten session decliners for detailed work.
 3. Declare every configured symbol × decision frame × horizon × model outcome.
-4. Forecast the underlying with the served TastyCast control before selecting an option expression;
-   keep Wave Trader as a separately identified challenger.
-5. Apply a causal, versioned forecast-acceptance policy and abstain when forecast evidence is not
-   strong enough for expression search.
-6. Name a structure family from the served forecast (`structureAdvice`) without opening SIM search
-   or inventing option economics.
+4. Keep TastyCast running as the served forecast control while a separate warm worker continuously
+   prepares both directional Wave shelves before ignition.
+5. Apply causal forecast acceptance to the forecast-led lane. In the fast Wave SIM lane, ordinary
+   abstention does not block a breakout ticket; only missing data or strong cached directional
+   opposition vetoes it.
+6. Name forecast-led families through `structureAdvice`, while the Wave magazine independently
+   evaluates its bounded four-family set against explicit direction-conditioned SIM scenarios.
 7. Evaluate single-option evidence and two-leg, defined-risk vertical spreads after modeled costs
    only for an accepted parent forecast, except explicitly labeled research-control populations.
 8. Simulate conservative execution and deterministic exits.
