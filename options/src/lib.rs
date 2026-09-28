@@ -32,9 +32,10 @@ pub use sensor::{
 };
 pub use sensor_feeds::{
     DailyBar, DailyBarCache, DailyTrendSnapshot, EconomicCalendar, EconomicEvent, SensorCache,
-    SensorReplayFrame, SensorReplayPick, SensorReplayReport, SymbolMetrics, compute_daily_trend,
-    earnings_inside_window, index_agreement_score, load_daily_bar_cache, load_economic_calendar,
-    load_sensor_cache, replay_sensor_frames, upsert_daily_bar,
+    SensorReplayContext, SensorReplayFrame, SensorReplayPick, SensorReplayReport, SymbolMetrics,
+    compute_daily_trend, earnings_inside_window, index_agreement_score, iv_5d_change_to_acceleration_z,
+    load_daily_bar_cache, load_economic_calendar, load_sensor_cache, merge_daily_bars,
+    replay_sensor_frames, sensor_frame_from_tastycast_forecast, upsert_daily_bar,
 };
 pub use ranking::{RankingError, rank_spreads};
 pub use repricing::{

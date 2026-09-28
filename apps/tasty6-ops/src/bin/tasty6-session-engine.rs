@@ -33,7 +33,7 @@ use tasty6_options::{
     SpreadCandidate, SpreadEvaluation, SpreadGenerationConfig, SpreadKind, STRATEGY_PLAYBOOK,
     MarketMatchSnapshot, MatchArchetype, MatchIvRegime, MatchRun, MatchTrigger,
     DailyBarCache, EconomicCalendar, EvidenceTag, SensorCache, SensorEvidence, SensorHysteresis,
-    SensorInputs, compute_daily_trend, earnings_inside_window,
+    SensorInputs, compute_daily_trend, earnings_inside_window, iv_5d_change_to_acceleration_z,
     index_agreement_score, load_daily_bar_cache, load_economic_calendar, load_sensor_cache,
     observe_sensor, select_strategy, upsert_daily_bar,
     StrategyOpportunityUiView, TradeDirection, TradeQualificationInput, TradeQualificationPolicy,
@@ -1768,6 +1768,8 @@ struct LiveSimulationRuntime {
     #[serde(default, skip_serializing)]
     last_rejection: Option<String>,
     #[serde(default)]
+    sensor_size_mult: BTreeMap<String, f64>,
+    #[serde(default)]
     selection_rejections: BTreeMap<String, u64>,
     closed_pnls: Vec<i64>,
     total_fees_micros: i64,
@@ -1780,6 +1782,16 @@ struct LiveSimulationRuntime {
 impl LiveSimulationRuntime {
     fn entries_paused(&self) -> bool {
         self.new_entries_paused || self.audit_backpressure_paused
+    }
+
+    fn sized_max_loss(&self, symbol: &str) -> i64 {
+        let mult = self
+            .sensor_size_mult
+            .get(symbol)
+            .copied()
+            .unwrap_or(1.0)
+            .clamp(0.25, 1.0);
+        scale_loss_micros(self.execution_policy.maximum_candidate_loss_micros, mult)
     }
 
     fn reserved_loss_protection_orders(&self) -> u64 {
@@ -1834,6 +1846,7 @@ impl LiveSimulationRuntime {
             forced_reversal: false,
             forced_range_condor: false,
             last_rejection: None,
+            sensor_size_mult: BTreeMap::new(),
             selection_rejections: BTreeMap::new(),
             closed_pnls: Vec::new(),
             total_fees_micros: 0,
@@ -2129,7 +2142,7 @@ impl LiveSimulationRuntime {
             {
                 Some("EXPECTED_RETURN_ON_RISK_BELOW_LIMIT")
             } else if evaluation.candidate.max_loss_micros
-                > self.execution_policy.maximum_candidate_loss_micros
+                > self.sized_max_loss(symbol)
             {
                 Some("CANDIDATE_MAXIMUM_LOSS_ABOVE_LIMIT")
             } else if current_defined_risk.saturating_add(evaluation.candidate.max_loss_micros)
@@ -2411,9 +2424,7 @@ impl LiveSimulationRuntime {
         {
             reasons.push("PORTFOLIO_DEFINED_RISK_LIMIT_REACHED".to_owned());
         }
-        if evaluation.candidate.max_loss_micros
-            > self.execution_policy.maximum_candidate_loss_micros
-        {
+        if evaluation.candidate.max_loss_micros > self.sized_max_loss(symbol) {
             reasons.push("CANDIDATE_MAXIMUM_LOSS_ABOVE_LIMIT".to_owned());
         }
         if activation_blocks_structure(
@@ -5776,6 +5787,9 @@ impl SessionEngine {
         self.fast_entry
             .sensor_memory
             .insert(symbol.to_owned(), memory);
+        self.simulation
+            .sensor_size_mult
+            .insert(symbol.to_owned(), reading.size_mult);
         let choice = select_strategy(&reading, snapshot.two_expiries);
         if choice.no_trade {
             return Vec::new();
@@ -7115,6 +7129,7 @@ impl SessionEngine {
         self.refresh_sensor_feeds();
         let now = self.clock(self.last_snapshot_at.unwrap_or_else(Utc::now));
         self.capture_daily_bars(now);
+        self.stamp_sensor_size(now);
         let freshness_ms = self.last_snapshot_at.map_or(u64::MAX, |at| {
             u64::try_from((now - at).num_milliseconds().max(0)).unwrap_or(u64::MAX)
         });
@@ -8926,6 +8941,17 @@ impl SessionEngine {
         }
     }
 
+    fn stamp_sensor_size(&mut self, now: DateTime<Utc>) {
+        let symbol = self.primary_symbol.clone();
+        let snapshot = self.market_match_snapshot(&symbol, HotTriggerAction::Hold, now);
+        let inputs = self.sensor_inputs(&symbol, &snapshot, now);
+        let prior = self.fast_entry.sensor_memory.get(&symbol);
+        let (reading, _) = observe_sensor(&inputs, prior);
+        self.simulation
+            .sensor_size_mult
+            .insert(symbol, reading.size_mult);
+    }
+
     fn capture_daily_bars(&mut self, now: DateTime<Utc>) {
         let date = self.simulation.trading_date;
         let samples = self
@@ -9007,6 +9033,9 @@ impl SessionEngine {
             )
         };
         evidence.iv_rank = iv_rank_tag;
+        let iv_acceleration_z = metrics
+            .and_then(|item| item.iv_5d_change)
+            .map(iv_5d_change_to_acceleration_z);
         let iv_minus_hv = metrics.and_then(|item| item.iv_minus_hv);
         evidence.iv_minus_hv = if iv_minus_hv.is_some() {
             EvidenceTag::Real
@@ -9087,6 +9116,7 @@ impl SessionEngine {
             forecast_quality_low: snapshot.archetype == MatchArchetype::Uncertain,
             regime,
             iv_rank,
+            iv_acceleration_z,
             iv_minus_hv,
             daily_trend_score: daily.map(|item| item.score),
             momentum_atr: daily.and_then(|item| item.momentum),
@@ -10700,6 +10730,14 @@ fn credit_fraction_below_template(candidate: &SpreadCandidate) -> bool {
         return false;
     };
     (candidate.entry_price_micros as f64 / candidate.width_micros as f64) < minimum
+}
+
+fn scale_loss_micros(value: i64, mult: f64) -> i64 {
+    if (mult - 0.5).abs() < 1e-9 {
+        value / 2
+    } else {
+        value
+    }
 }
 
 fn playbook_template_id(kind: SpreadKind) -> Option<String> {
@@ -14035,6 +14073,41 @@ mod tests {
         let (passed, reasons) = runtime.preflight_candidate(&evidence, &evaluation).unwrap();
         assert!(!passed);
         assert_eq!(reasons, vec!["NON_POSITIVE_EXPECTED_PNL"]);
+    }
+
+    #[test]
+    fn vix_size_mult_halves_candidate_loss_cap() {
+        let at = Utc.with_ymd_and_hms(2026, 9, 18, 15, 0, 0).unwrap();
+        let mut runtime = LiveSimulationRuntime::new(SimExecutionPolicy::default()).unwrap();
+        runtime.last_market_at = Some(at);
+        runtime.execution_policy.maximum_candidate_loss_micros = 150_000_000;
+        runtime.sensor_size_mult.insert("AMD".to_owned(), 0.5);
+        let evaluation = spread_evaluation_for_test(
+            spread_candidate_for_entry_gate(),
+            80_000_000.0,
+            0.40,
+            0.20,
+            0.18,
+        );
+        arm_consider_quotes(&mut runtime, &evaluation.candidate, at);
+        runtime
+            .consider(
+                "AMD",
+                Some(0.70),
+                &[evaluation],
+                true,
+                &[],
+                300,
+                RunDirection::None,
+            )
+            .unwrap();
+        assert_eq!(
+            runtime
+                .selection_rejections
+                .get("CANDIDATE_MAXIMUM_LOSS_ABOVE_LIMIT"),
+            Some(&1)
+        );
+        assert!(runtime.orders.is_empty());
     }
 
     #[test]

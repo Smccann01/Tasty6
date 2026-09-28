@@ -13,9 +13,9 @@ use tasty6_market::{
     AccessToken, DxlinkSubscription, EquityOption, EquitySessionInfo, EquityTradingInfo,
     MarketRecorder, OptionRootHydration, OptionRosterCommand, OptionSubscriptionManager,
     ReadOnlyTastyClient, SubscriptionOutcome, TastyCredentials, TastyEnvironment,
-    load_tasty_credentials, parse_active_equities, parse_chain, parse_equity_session,
-    parse_equity_trading_info, parse_market_metrics, parse_reference_price, run_dxlink_stream,
-    run_dxlink_stream_orchestrated,
+    fetch_daily_candles, load_tasty_credentials, parse_active_equities, parse_chain,
+    parse_equity_session, parse_equity_trading_info, parse_market_metrics, parse_reference_price,
+    run_dxlink_stream, run_dxlink_stream_orchestrated,
 };
 use tasty6_movers::{
     DailyMoverTracker, DailyTrackingConfig, MoverConfig, MoverEngine, TrackedMover, TrackingReason,
@@ -71,6 +71,9 @@ struct Arguments {
     /// Timestamped market-metrics + VIX cache consumed by the session engine sensor.
     #[arg(long, default_value = "data/operations/sensor-cache.json")]
     sensor_cache_file: PathBuf,
+    /// Rolling daily OHLC used for pre-open 20/50 SMA and 10-day ATR.
+    #[arg(long, default_value = "data/operations/daily-bars.json")]
+    daily_bars_file: PathBuf,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -212,11 +215,18 @@ async fn run(arguments: Arguments) -> Result<()> {
     let sensor_poller = tokio::spawn(poll_sensor_cache(
         client.clone(),
         credentials.clone(),
-        poll_symbols,
+        poll_symbols.clone(),
         arguments.sensor_cache_file.clone(),
     ));
 
     let quote_token = client.quote_token(&access_token).await?;
+    match seed_daily_bars(&quote_token, &poll_symbols, &arguments.daily_bars_file).await {
+        Ok(count) => println!(
+            "DAILY_BARS     {count} symbols -> {}",
+            arguments.daily_bars_file.display()
+        ),
+        Err(error) => eprintln!("DAILY_BARS     {error}"),
+    }
     let subscription = stream_subscription(
         &mover_universe,
         &selected,
@@ -1273,6 +1283,7 @@ async fn refresh_sensor_cache(
             json!({
                 "ivRank": metric.iv_rank,
                 "ivMinusHv": metric.iv_minus_hv,
+                "iv5dChange": metric.iv_5d_change,
                 "liquidityRating": metric.liquidity_rating,
                 "nextEarnings": metric.next_earnings,
                 "impliedVolatility": metric.implied_volatility,
@@ -1292,6 +1303,51 @@ async fn refresh_sensor_cache(
     fs::write(&partial, serde_json::to_vec_pretty(&cache)?)?;
     fs::rename(partial, cache_path)?;
     Ok(metrics.len())
+}
+
+async fn seed_daily_bars(
+    quote_token: &tasty6_market::QuoteToken,
+    symbols: &[String],
+    path: &Path,
+) -> Result<usize> {
+    let from = Utc::now() - ChronoDuration::days(80);
+    let fetched = fetch_daily_candles(quote_token, symbols, from, Duration::from_secs(20)).await?;
+    let mut cache: serde_json::Value = if path.exists() {
+        serde_json::from_slice(&fs::read(path)?).unwrap_or_else(|_| {
+            json!({"version":"daily-bars-v1","symbols":{}})
+        })
+    } else {
+        json!({"version":"daily-bars-v1","symbols":{}})
+    };
+    if cache.get("symbols").is_none() {
+        cache["symbols"] = json!({});
+    }
+    let symbols_obj = cache
+        .get_mut("symbols")
+        .and_then(serde_json::Value::as_object_mut)
+        .context("daily-bars symbols object")?;
+    for (symbol, bars) in &fetched {
+        let rows = bars
+            .iter()
+            .map(|bar| {
+                json!({
+                    "date": bar.date,
+                    "open": bar.open,
+                    "high": bar.high,
+                    "low": bar.low,
+                    "close": bar.close,
+                })
+            })
+            .collect::<Vec<_>>();
+        symbols_obj.insert(symbol.clone(), serde_json::Value::Array(rows));
+    }
+    cache["version"] = json!("daily-bars-v1");
+    let parent = path.parent().context("daily bars path has no parent")?;
+    fs::create_dir_all(parent)?;
+    let partial = path.with_extension("partial");
+    fs::write(&partial, serde_json::to_vec_pretty(&cache)?)?;
+    fs::rename(partial, path)?;
+    Ok(fetched.len())
 }
 
 #[cfg(test)]

@@ -236,6 +236,38 @@ fn field_layouts(event_type: &str) -> Result<&'static [&'static [&'static str]],
                 "prevDayClosePrice",
             ],
         ]),
+        "Candle" => Ok(&[
+            &[
+                "eventType",
+                "eventSymbol",
+                "eventTime",
+                "eventFlags",
+                "index",
+                "time",
+                "sequence",
+                "count",
+                "open",
+                "high",
+                "low",
+                "close",
+                "volume",
+                "vwap",
+                "bidVolume",
+                "askVolume",
+                "impVolatility",
+                "openInterest",
+            ],
+            &[
+                "eventType",
+                "eventSymbol",
+                "time",
+                "open",
+                "high",
+                "low",
+                "close",
+                "volume",
+            ],
+        ]),
         _ => Err(DxlinkParseError::UnsupportedEventType),
     }
 }
@@ -286,6 +318,11 @@ fn source_timestamp(
             .get("eventTime")
             .and_then(provider_time)
             .map(|timestamp| (timestamp, "PROVIDER_EVENT_TIME")),
+        "Candle" => fields
+            .get("time")
+            .and_then(provider_time)
+            .or_else(|| fields.get("eventTime").and_then(provider_time))
+            .map(|timestamp| (timestamp, "PROVIDER_CANDLE_TIME")),
         _ => None,
     };
     match selected {
@@ -810,7 +847,8 @@ fn feed_setup_frame() -> Value {
             "Quote":["eventType","eventSymbol","eventTime","sequence","timeNanoPart","bidTime","bidExchangeCode","bidPrice","bidSize","askTime","askExchangeCode","askPrice","askSize"],
             "Trade":["eventType","eventSymbol","eventTime","time","sequence","timeNanoPart","exchangeCode","price","change","size","dayVolume","dayTurnover","tickDirection","extendedTradingHours"],
             "Greeks":["eventType","eventSymbol","eventTime","eventFlags","index","time","sequence","price","volatility","delta","gamma","theta","rho","vega"],
-            "Summary":["eventType","eventSymbol","eventTime","dayId","dayOpenPrice","dayHighPrice","dayLowPrice","dayClosePrice","prevDayId","prevDayClosePrice","prevDayVolume","openInterest"]
+            "Summary":["eventType","eventSymbol","eventTime","dayId","dayOpenPrice","dayHighPrice","dayLowPrice","dayClosePrice","prevDayId","prevDayClosePrice","prevDayVolume","openInterest"],
+            "Candle":["eventType","eventSymbol","eventTime","eventFlags","index","time","sequence","count","open","high","low","close","volume","vwap","bidVolume","askVolume","impVolatility","openInterest"]
         }
     })
 }
@@ -940,6 +978,183 @@ fn expects_market_activity(subscription: &DxlinkSubscription, at: DateTime<Utc>)
         .is_some_and(|(start, end)| at >= start && at <= end)
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyCandle {
+    pub symbol: String,
+    pub date: chrono::NaiveDate,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+}
+
+/// One-shot `DXLink` daily-candle replay for pre-open SMA/ATR. Does not start the overnight feed.
+///
+/// # Errors
+///
+/// Returns a sanitized transport or protocol error. Secret token values are never included.
+#[allow(clippy::too_many_lines)]
+pub async fn fetch_daily_candles(
+    quote_token: &QuoteToken,
+    symbols: &[String],
+    from: DateTime<Utc>,
+    limit: Duration,
+) -> Result<BTreeMap<String, Vec<DailyCandle>>, DxlinkError> {
+    if symbols.is_empty() || limit.is_zero() {
+        return Err(DxlinkError::InvalidDuration);
+    }
+    let (mut socket, _) = timeout(Duration::from_secs(10), connect_async(&quote_token.dxlink_url))
+        .await
+        .map_err(|_| DxlinkError::Transport)?
+        .map_err(|_| DxlinkError::Transport)?;
+    send_json(&mut socket, setup_frame()).await?;
+    let deadline = Instant::now() + limit;
+    let mut subscribed = false;
+    let mut collected: BTreeMap<String, BTreeMap<chrono::NaiveDate, DailyCandle>> = BTreeMap::new();
+    loop {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let next = timeout(remaining.min(Duration::from_secs(2)), socket.next()).await;
+        let Ok(Some(message)) = next else {
+            if Instant::now() >= deadline {
+                break;
+            }
+            continue;
+        };
+        let message = message.map_err(|_| DxlinkError::Transport)?;
+        let bytes = match message {
+            Message::Text(text) => text.as_bytes().to_vec(),
+            Message::Binary(bin) => bin.to_vec(),
+            Message::Ping(bytes) => {
+                send_message(&mut socket, Message::Pong(bytes)).await?;
+                continue;
+            }
+            Message::Close(_) => break,
+            Message::Pong(_) | Message::Frame(_) => continue,
+        };
+        let frame: Map<String, Value> = match serde_json::from_slice(&bytes) {
+            Ok(frame) => frame,
+            Err(_) => continue,
+        };
+        let frame_type = frame
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        match frame_type {
+            "AUTH_STATE" if frame.get("state").and_then(Value::as_str) == Some("UNAUTHORIZED") => {
+                send_json(
+                    &mut socket,
+                    json!({"type":"AUTH","channel":0,"token":quote_token.expose()}),
+                )
+                .await?;
+            }
+            "AUTH_STATE" if frame.get("state").and_then(Value::as_str) == Some("AUTHORIZED") => {
+                send_json(&mut socket, channel_request_frame()).await?;
+            }
+            "CHANNEL_OPENED"
+                if frame.get("channel").and_then(Value::as_u64) == Some(u64::from(FEED_CHANNEL)) =>
+            {
+                send_json(&mut socket, feed_setup_frame()).await?;
+            }
+            "FEED_CONFIG"
+                if frame.get("channel").and_then(Value::as_u64) == Some(u64::from(FEED_CHANNEL))
+                    && !subscribed =>
+            {
+                let from_ms = from.timestamp_millis();
+                let add = symbols
+                    .iter()
+                    .map(|symbol| {
+                        json!({
+                            "type": "Candle",
+                            "symbol": format!("{symbol}{{=d}}"),
+                            "fromTime": from_ms,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                send_json(
+                    &mut socket,
+                    json!({
+                        "type": "FEED_SUBSCRIPTION",
+                        "channel": FEED_CHANNEL,
+                        "reset": true,
+                        "add": add,
+                    }),
+                )
+                .await?;
+                subscribed = true;
+            }
+            "FEED_DATA" => {
+                if let Ok(events) = normalize_dxlink_payload(&bytes, Utc::now()) {
+                    for event in events {
+                        if let Some(bar) = daily_candle_from_event(&event) {
+                            collected
+                                .entry(bar.symbol.clone())
+                                .or_default()
+                                .insert(bar.date, bar);
+                        }
+                    }
+                }
+                let ready = symbols.iter().all(|symbol| {
+                    collected
+                        .get(&symbol.to_ascii_uppercase())
+                        .is_some_and(|bars| bars.len() >= 20)
+                });
+                if ready {
+                    break;
+                }
+            }
+            "ERROR" => return Err(DxlinkError::Protocol),
+            _ => {}
+        }
+    }
+    let _ = socket.close(None).await;
+    Ok(collected
+        .into_iter()
+        .map(|(symbol, by_date)| (symbol, by_date.into_values().collect()))
+        .collect())
+}
+
+fn daily_candle_from_event(event: &NormalizedMarketEvent) -> Option<DailyCandle> {
+    if event.event_type != "Candle" {
+        return None;
+    }
+    let open = compact_number(event.fields.get("open"))?;
+    let high = compact_number(event.fields.get("high"))?;
+    let low = compact_number(event.fields.get("low"))?;
+    let close = compact_number(event.fields.get("close"))?;
+    if ![open, high, low, close]
+        .iter()
+        .all(|value| value.is_finite() && *value > 0.0)
+    {
+        return None;
+    }
+    let symbol = event
+        .symbol
+        .split('{')
+        .next()
+        .unwrap_or(&event.symbol)
+        .to_ascii_uppercase();
+    Some(DailyCandle {
+        symbol,
+        date: event.source_timestamp.date_naive(),
+        open,
+        high,
+        low,
+        close,
+    })
+}
+
+fn compact_number(value: Option<&Value>) -> Option<f64> {
+    let value = value?;
+    value
+        .as_f64()
+        .or_else(|| value.as_str().and_then(|item| item.parse().ok()))
+        .filter(|item| item.is_finite())
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ConnectionExit {
     Deadline,
@@ -1028,6 +1243,20 @@ mod tests {
     use super::*;
     use tasty6_core::{OperatingMode, SessionId, SystemConfig, hash_config};
     use tempfile::tempdir;
+
+    #[test]
+    fn compact_daily_candle_maps_ohlc() {
+        let received_at = DateTime::parse_from_rfc3339("2026-09-21T20:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let body = br#"{"type":"FEED_DATA","channel":3,"data":["Candle",["Candle","SPY{=d}",1726948800000,650.0,652.0,648.0,651.0,1000000]]}"#;
+        let events = normalize_dxlink_payload(body, received_at).unwrap();
+        assert_eq!(events.len(), 1);
+        let bar = daily_candle_from_event(&events[0]).unwrap();
+        assert_eq!(bar.symbol, "SPY");
+        assert!((bar.close - 651.0).abs() < f64::EPSILON);
+        assert!((bar.high - 652.0).abs() < f64::EPSILON);
+    }
 
     #[test]
     fn compact_feed_data_maps_requested_fields() {

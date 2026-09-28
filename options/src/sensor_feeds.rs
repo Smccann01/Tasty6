@@ -25,6 +25,7 @@ pub struct SensorCache {
 pub struct SymbolMetrics {
     pub iv_rank: Option<f64>,
     pub iv_minus_hv: Option<f64>,
+    pub iv_5d_change: Option<f64>,
     pub liquidity_rating: Option<f64>,
     pub next_earnings: Option<NaiveDate>,
     pub implied_volatility: Option<f64>,
@@ -212,6 +213,168 @@ pub fn index_agreement_score(probabilities: &[Option<f64>]) -> Option<f64> {
         None
     } else {
         average(&scores)
+    }
+}
+
+/// Merges completed historical daily bars. Existing same-date bars keep the wider high/low.
+pub fn merge_daily_bars(cache: &mut DailyBarCache, symbol: &str, bars: &[DailyBar]) {
+    for bar in bars {
+        if !bar.close.is_finite() || bar.close <= 0.0 {
+            continue;
+        }
+        let series = cache
+            .symbols
+            .entry(symbol.to_ascii_uppercase())
+            .or_default();
+        if let Some(existing) = series.iter_mut().find(|item| item.date == bar.date) {
+            existing.open = bar.open;
+            existing.high = existing.high.max(bar.high);
+            existing.low = existing.low.min(bar.low);
+            existing.close = bar.close;
+        } else {
+            series.push(*bar);
+        }
+        series.sort_by_key(|item| item.date);
+        let excess = series.len().saturating_sub(80);
+        if excess > 0 {
+            series.drain(..excess);
+        }
+    }
+}
+
+/// Maps a 5-day IV index change into the sensor expanding-z units (0.8 ≈ +2 vol points).
+#[must_use]
+pub fn iv_5d_change_to_acceleration_z(change: f64) -> f64 {
+    change / 0.02
+}
+
+/// Builds a replay frame from a `TastyCast` forecast payload plus cached feeds.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn sensor_frame_from_tastycast_forecast(
+    payload: &serde_json::Value,
+    extras: &SensorReplayContext,
+) -> Option<SensorReplayFrame> {
+    let symbol = payload.get("symbol")?.as_str()?.to_ascii_uppercase();
+    let at = payload
+        .get("decisionTimestamp")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .map(|value| value.with_timezone(&Utc))?;
+    let probability_up = payload
+        .get("horizons")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|horizons| {
+            horizons
+                .iter()
+                .find(|horizon| {
+                    horizon
+                        .get("horizonSeconds")
+                        .and_then(serde_json::Value::as_u64)
+                        == Some(300)
+                })
+                .or_else(|| horizons.first())
+                .and_then(|horizon| {
+                    horizon
+                        .get("probabilityUp")
+                        .and_then(serde_json::Value::as_f64)
+                })
+        });
+    let quality = payload.get("quality").and_then(serde_json::Value::as_str);
+    let regime = payload
+        .get("regime")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let live_price = payload.get("sourcePrice").and_then(serde_json::Value::as_f64);
+    let today = at.date_naive();
+    let metrics = extras.cache.metrics.get(&symbol);
+    let mut evidence = extras.assumed_evidence();
+    if metrics.is_some() {
+        evidence.iv_rank = EvidenceTag::Real;
+        evidence.iv_minus_hv = EvidenceTag::Real;
+        evidence.liquidity = EvidenceTag::Real;
+        evidence.earnings = EvidenceTag::Real;
+        evidence.tradability = EvidenceTag::Real;
+    }
+    evidence.macro_event = extras.calendar.evidence(today);
+    let daily = live_price.and_then(|price| compute_daily_trend(&extras.bars, &symbol, today, price));
+    evidence.daily_trend = if daily.is_some() {
+        EvidenceTag::Real
+    } else {
+        EvidenceTag::Missing
+    };
+    evidence.momentum_atr = if daily.and_then(|item| item.momentum).is_some() {
+        EvidenceTag::Real
+    } else {
+        EvidenceTag::Missing
+    };
+    let context = index_agreement_score(&[
+        extras.index_p_up.get("SPY").copied(),
+        extras.index_p_up.get("QQQ").copied(),
+        extras.index_p_up.get("IWM").copied(),
+    ]);
+    evidence.index_context = if context.is_some() {
+        EvidenceTag::Real
+    } else {
+        EvidenceTag::Missing
+    };
+    let iv_rank = metrics.and_then(|item| item.iv_rank).or(match regime.as_deref() {
+        Some("HIGH_VOLATILITY") => Some(60.0),
+        Some("LOW_VOLATILITY") => Some(20.0),
+        _ => Some(40.0),
+    });
+    if metrics.and_then(|item| item.iv_rank).is_none() {
+        evidence.iv_rank = EvidenceTag::Proxy;
+    }
+    Some(SensorReplayFrame {
+        at,
+        symbol,
+        two_expiries: extras.two_expiries,
+        inputs: SensorInputs {
+            probability_up,
+            forecast_quality_low: quality.is_some_and(|item| {
+                item.eq_ignore_ascii_case("LOW") || item.eq_ignore_ascii_case("ABSTAIN")
+            }),
+            regime,
+            iv_rank,
+            iv_acceleration_z: metrics
+                .and_then(|item| item.iv_5d_change)
+                .map(iv_5d_change_to_acceleration_z),
+            iv_minus_hv: metrics.and_then(|item| item.iv_minus_hv),
+            daily_trend_score: daily.map(|item| item.score),
+            momentum_atr: daily.and_then(|item| item.momentum),
+            context_score: context,
+            vix: extras.cache.vix,
+            liquidity_rating: metrics.and_then(|item| item.liquidity_rating),
+            earnings_inside_window: earnings_inside_window(
+                metrics.and_then(|item| item.next_earnings),
+                today,
+            ),
+            macro_inside_window: extras.calendar.macro_on(today),
+            evidence,
+            ..SensorInputs::default()
+        },
+    })
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SensorReplayContext {
+    pub cache: SensorCache,
+    pub bars: DailyBarCache,
+    pub calendar: EconomicCalendar,
+    pub index_p_up: BTreeMap<String, f64>,
+    pub two_expiries: bool,
+}
+
+impl SensorReplayContext {
+    fn assumed_evidence(&self) -> crate::sensor::SensorEvidence {
+        let mut evidence = crate::sensor::SensorEvidence::assumed_real();
+        evidence.vix = if self.cache.vix.is_some() {
+            EvidenceTag::Real
+        } else {
+            EvidenceTag::Missing
+        };
+        evidence
     }
 }
 
@@ -419,6 +582,34 @@ mod tests {
         assert!(calendar.macro_on(today));
         assert_eq!(calendar.evidence(today), EvidenceTag::Real);
         assert!(!calendar.macro_on(NaiveDate::from_ymd_opt(2026, 10, 15).unwrap()));
+    }
+
+    #[test]
+    fn five_day_iv_change_maps_to_expanding_z() {
+        assert!((iv_5d_change_to_acceleration_z(0.02) - 1.0).abs() < f64::EPSILON);
+        assert!(iv_5d_change_to_acceleration_z(0.021) >= 0.8);
+    }
+
+    #[test]
+    fn tastycast_forecast_becomes_a_replay_frame() {
+        let payload = serde_json::json!({
+            "symbol": "SPY",
+            "decisionTimestamp": "2026-09-25T19:27:15Z",
+            "sourcePrice": 770.42,
+            "regime": "LOW_VOLATILITY",
+            "quality": "MEDIUM",
+            "horizons": [
+                {"horizonSeconds": 60, "probabilityUp": 0.67},
+                {"horizonSeconds": 300, "probabilityUp": 0.70}
+            ]
+        });
+        let frame = sensor_frame_from_tastycast_forecast(&payload, &SensorReplayContext::default())
+            .unwrap();
+        assert_eq!(frame.symbol, "SPY");
+        assert_eq!(frame.inputs.probability_up, Some(0.70));
+        assert_eq!(frame.inputs.regime.as_deref(), Some("LOW_VOLATILITY"));
+        assert_eq!(frame.inputs.iv_rank, Some(20.0));
+        assert_eq!(frame.inputs.evidence.iv_rank, EvidenceTag::Proxy);
     }
 
     #[test]

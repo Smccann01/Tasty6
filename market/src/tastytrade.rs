@@ -381,6 +381,7 @@ pub struct MarketMetric {
     pub implied_volatility: Option<f64>,
     pub historical_volatility_30d: Option<f64>,
     pub iv_minus_hv: Option<f64>,
+    pub iv_5d_change: Option<f64>,
     pub liquidity_rating: Option<f64>,
     pub next_earnings: Option<chrono::NaiveDate>,
 }
@@ -414,6 +415,7 @@ pub fn parse_market_metrics(body: &[u8]) -> Result<Vec<MarketMetric>, TastyApiEr
                 _ => None,
             },
         );
+        let iv_5d_change = json_number(item.get("implied-volatility-index-5-day-change"));
         let liquidity_rating = json_number(item.get("liquidity-rating"));
         let next_earnings = item
             .get("earnings")
@@ -427,6 +429,7 @@ pub fn parse_market_metrics(body: &[u8]) -> Result<Vec<MarketMetric>, TastyApiEr
             implied_volatility,
             historical_volatility_30d,
             iv_minus_hv,
+            iv_5d_change,
             liquidity_rating,
             next_earnings,
         });
@@ -821,6 +824,7 @@ mod tests {
                     "tw-implied-volatility-index-rank": "0.42",
                     "historical-volatility-30-day": "0.13",
                     "iv-hv-30-day-difference": "0.03",
+                    "implied-volatility-index-5-day-change": "0.021",
                     "liquidity-rating": "4",
                     "earnings": { "expected-report-date": "2026-10-15" }
                 }]
@@ -831,6 +835,7 @@ mod tests {
         assert_eq!(parsed[0].symbol, "SPY");
         assert!((parsed[0].iv_rank.unwrap() - 42.0).abs() < f64::EPSILON);
         assert!((parsed[0].iv_minus_hv.unwrap() - 0.03).abs() < f64::EPSILON);
+        assert!((parsed[0].iv_5d_change.unwrap() - 0.021).abs() < f64::EPSILON);
         assert!((parsed[0].liquidity_rating.unwrap() - 4.0).abs() < f64::EPSILON);
         assert_eq!(
             parsed[0].next_earnings,
