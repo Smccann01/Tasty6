@@ -916,6 +916,41 @@ export interface DecisionTraceView {
   authority: string
 }
 
+export type SensorEvidenceTag = 'REAL' | 'PROXY' | 'MISSING'
+
+export interface ControlPlaneSensorView {
+  version: string
+  selectorVersion: string
+  symbol: string
+  asOf: string
+  metricsCachedAt: string | null
+  metricsFresh: boolean
+  direction: string
+  directionScore: number
+  volLevel: string
+  volTrend: string
+  event: string
+  tradable: boolean
+  shock: boolean
+  sizeMult: number
+  noTrade: boolean
+  primaryTemplateId: string | null
+  alternateTemplateId: string | null
+  evidence: {
+    ivRank: SensorEvidenceTag
+    ivMinusHv: SensorEvidenceTag
+    liquidity: SensorEvidenceTag
+    earnings: SensorEvidenceTag
+    macro: SensorEvidenceTag
+    dailyTrend: SensorEvidenceTag
+    momentumAtr: SensorEvidenceTag
+    indexContext: SensorEvidenceTag
+    vix: SensorEvidenceTag
+    tradability: SensorEvidenceTag
+  }
+  reasons: string[]
+}
+
 export interface ControlPlaneView {
   schemaVersion: number
   runId: string
@@ -947,6 +982,7 @@ export interface ControlPlaneView {
   compatibilityCounterfactualPopulation?: CompatibilityCounterfactualPopulationView
   admissionExplorationPopulation?: AdmissionExplorationPopulationView
   fastEntry?: FastEntryControlView
+  sensor?: ControlPlaneSensorView
   operator: {
     authority: 'READ_ONLY' | 'AUDITED_SIM_OPERATIONS'
     endpoint: string | null

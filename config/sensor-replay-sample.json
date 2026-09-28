@@ -1,0 +1,49 @@
+{
+  "version": "sensor-replay-v1",
+  "frames": [
+    {
+      "at": "2026-09-21T14:35:00Z",
+      "symbol": "SPY",
+      "twoExpiries": false,
+      "inputs": {
+        "probabilityUp": 0.51,
+        "ivRank": 62,
+        "evidence": {
+          "ivRank": "REAL",
+          "ivMinusHv": "REAL",
+          "liquidity": "REAL",
+          "earnings": "REAL",
+          "macro": "REAL",
+          "dailyTrend": "REAL",
+          "momentumAtr": "REAL",
+          "indexContext": "REAL",
+          "vix": "REAL",
+          "tradability": "REAL"
+        }
+      }
+    },
+    {
+      "at": "2026-09-21T14:40:00Z",
+      "symbol": "QQQ",
+      "twoExpiries": false,
+      "inputs": {
+        "probabilityUp": 0.72,
+        "regime": "TREND_UP",
+        "ivRank": 18,
+        "dailyTrendScore": 70,
+        "evidence": {
+          "ivRank": "REAL",
+          "ivMinusHv": "REAL",
+          "liquidity": "REAL",
+          "earnings": "REAL",
+          "macro": "REAL",
+          "dailyTrend": "REAL",
+          "momentumAtr": "REAL",
+          "indexContext": "REAL",
+          "vix": "REAL",
+          "tradability": "REAL"
+        }
+      }
+    }
+  ]
+}

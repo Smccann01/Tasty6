@@ -6,7 +6,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tasty6_core::{OperatingMode, SessionId, SystemConfig, hash_config};
 use tasty6_market::{
@@ -14,7 +14,7 @@ use tasty6_market::{
     MarketRecorder, OptionRootHydration, OptionRosterCommand, OptionSubscriptionManager,
     ReadOnlyTastyClient, SubscriptionOutcome, TastyCredentials, TastyEnvironment,
     load_tasty_credentials, parse_active_equities, parse_chain, parse_equity_session,
-    parse_equity_trading_info, parse_reference_price, run_dxlink_stream,
+    parse_equity_trading_info, parse_market_metrics, parse_reference_price, run_dxlink_stream,
     run_dxlink_stream_orchestrated,
 };
 use tasty6_movers::{
@@ -68,6 +68,9 @@ struct Arguments {
     /// Refuse to run unless tastytrade marks the equity as eligible for overnight trading.
     #[arg(long)]
     require_overnight_permitted: bool,
+    /// Timestamped market-metrics + VIX cache consumed by the session engine sensor.
+    #[arg(long, default_value = "data/operations/sensor-cache.json")]
+    sensor_cache_file: PathBuf,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -197,6 +200,22 @@ async fn run(arguments: Arguments) -> Result<()> {
     )
     .await?;
 
+    let mut poll_symbols = option_underlyings.clone();
+    for extra in ["SPY", "QQQ", "IWM"] {
+        if !poll_symbols
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case(extra))
+        {
+            poll_symbols.push(extra.to_owned());
+        }
+    }
+    let sensor_poller = tokio::spawn(poll_sensor_cache(
+        client.clone(),
+        credentials.clone(),
+        poll_symbols,
+        arguments.sensor_cache_file.clone(),
+    ));
+
     let quote_token = client.quote_token(&access_token).await?;
     let subscription = stream_subscription(
         &mover_universe,
@@ -236,6 +255,7 @@ async fn run(arguments: Arguments) -> Result<()> {
         &mut recorder,
     )
     .await?;
+    sensor_poller.abort();
     let ending_token = client.authenticate(&credentials).await?;
     let ending_state = capture_equity_session(&client, &ending_token, &mut recorder).await?;
     println!("ENDING_STATE   {}", ending_state.state);
@@ -1214,6 +1234,64 @@ fn print_result(recorder: &MarketRecorder) {
     println!("RAW_JOURNAL    {}", recorder.raw_path().display());
     println!("CANONICAL      {}", recorder.normalized_path().display());
     println!("JOURNAL        HEALTHY");
+}
+
+async fn poll_sensor_cache(
+    client: ReadOnlyTastyClient,
+    credentials: TastyCredentials,
+    symbols: Vec<String>,
+    cache_path: PathBuf,
+) {
+    let mut interval = tokio::time::interval(Duration::from_secs(180));
+    loop {
+        interval.tick().await;
+        match refresh_sensor_cache(&client, &credentials, &symbols, &cache_path).await {
+            Ok(count) => println!("SENSOR_CACHE    {count} symbols -> {}", cache_path.display()),
+            Err(error) => eprintln!("SENSOR_CACHE    {error}"),
+        }
+    }
+}
+
+async fn refresh_sensor_cache(
+    client: &ReadOnlyTastyClient,
+    credentials: &TastyCredentials,
+    symbols: &[String],
+    cache_path: &Path,
+) -> Result<usize> {
+    let token = client.authenticate(credentials).await?;
+    let metrics_response = client.market_metrics(&token, symbols).await?;
+    let metrics = parse_market_metrics(&metrics_response.body)?;
+    let vix = match client.index_quote(&token, "VIX").await {
+        Ok(response) => parse_reference_price(&response.body).ok(),
+        Err(_) => None,
+    };
+    let now = Utc::now();
+    let mut mapped = BTreeMap::new();
+    for metric in &metrics {
+        mapped.insert(
+            metric.symbol.clone(),
+            json!({
+                "ivRank": metric.iv_rank,
+                "ivMinusHv": metric.iv_minus_hv,
+                "liquidityRating": metric.liquidity_rating,
+                "nextEarnings": metric.next_earnings,
+                "impliedVolatility": metric.implied_volatility,
+            }),
+        );
+    }
+    let cache = json!({
+        "version": "sensor-cache-v1",
+        "cachedAt": now,
+        "vix": vix,
+        "vixAsOf": now,
+        "metrics": mapped,
+    });
+    let parent = cache_path.parent().context("sensor cache path has no parent")?;
+    fs::create_dir_all(parent)?;
+    let partial = cache_path.with_extension("partial");
+    fs::write(&partial, serde_json::to_vec_pretty(&cache)?)?;
+    fs::rename(partial, cache_path)?;
+    Ok(metrics.len())
 }
 
 #[cfg(test)]

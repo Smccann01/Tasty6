@@ -12,6 +12,50 @@ describe('Cockpit', () => {
     expect(screen.getByText(/Control-plane evidence unavailable/)).toBeInTheDocument()
   })
 
+  it('renders sensor provenance tags in the cockpit header', () => {
+    const control = controlPlaneTestView()
+    control.sensor = {
+      version: 'TASTY6_MARKET_SENSOR_V2',
+      selectorVersion: 'TASTY6_STRATEGY_SELECTOR_V2_DEFINED_RISK',
+      symbol: 'SPY',
+      asOf: '2026-09-21T16:00:00Z',
+      metricsCachedAt: '2026-09-21T15:58:00Z',
+      metricsFresh: true,
+      direction: 'Neutral',
+      directionScore: 4,
+      volLevel: 'High',
+      volTrend: 'Rich',
+      event: 'None',
+      tradable: true,
+      shock: false,
+      sizeMult: 1,
+      noTrade: false,
+      primaryTemplateId: 'IRON_CONDOR_INTRADAY',
+      alternateTemplateId: 'IRON_BUTTERFLY_INTRADAY',
+      evidence: {
+        ivRank: 'REAL',
+        ivMinusHv: 'REAL',
+        liquidity: 'REAL',
+        earnings: 'REAL',
+        macro: 'REAL',
+        dailyTrend: 'PROXY',
+        momentumAtr: 'MISSING',
+        indexContext: 'REAL',
+        vix: 'REAL',
+        tradability: 'REAL',
+      },
+      reasons: ['SELECT_IRON_CONDOR_INTRADAY'],
+    }
+    const view = marketOnlyTestView()
+    view.controlPlane = control
+    expect(parseAuthoritativeView(view).controlPlane?.sensor?.primaryTemplateId).toBe('IRON_CONDOR_INTRADAY')
+    render(<Cockpit control={control} positions={[]} onClose={() => undefined} />)
+    expect(screen.getByLabelText('Market sensor')).toBeInTheDocument()
+    expect(screen.getByText('IV REAL')).toBeInTheDocument()
+    expect(screen.getByText('DAILY PROXY')).toBeInTheDocument()
+    expect(screen.getAllByText('IRON_CONDOR_INTRADAY').length).toBeGreaterThan(0)
+  })
+
   it('renders published forecast-trade knobs and keeps commands reason-gated', async () => {
     const user = userEvent.setup()
     render(<Cockpit control={controlPlaneTestView()} positions={[]} onClose={() => undefined} />)

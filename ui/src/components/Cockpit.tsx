@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import type { ControlPlaneForecastTradeView, ControlPlaneSimExecutionView, ControlPlaneView, DecisionTraceFactView, DecisionTraceStage, DecisionTraceView, PositionView } from '../domain/view'
+import type { ControlPlaneForecastTradeView, ControlPlaneSensorView, ControlPlaneSimExecutionView, ControlPlaneView, DecisionTraceFactView, DecisionTraceStage, DecisionTraceView, PositionView } from '../domain/view'
 
 const percent = (value: number) => `${(value * 100).toFixed(0)}%`
 const money = (value: number) => `$${value.toLocaleString(undefined, { maximumFractionDigits: 0 })}`
@@ -84,6 +84,7 @@ export function Cockpit({
           <h2>Cockpit</h2>
           <p>{control.policy.bundleVersion} · {control.policy.bundleHash.slice(0, 12)} · {control.runId}</p>
         </div>
+        <SensorStrip sensor={control.sensor} />
         <div className={`operator-state state-${control.engine.state.toLowerCase()}`}>
           <i />
           <span>
@@ -140,6 +141,34 @@ export function CockpitDockHint({
   )
 }
 
+function SensorStrip({ sensor }: { sensor?: ControlPlaneSensorView }) {
+  if (!sensor) {
+    return (
+      <div className="sensor-strip missing" aria-label="Market sensor">
+        <span className="sensor-chip missing">SENSOR MISSING</span>
+      </div>
+    )
+  }
+  const pick = sensor.noTrade ? 'NO TRADE' : (sensor.primaryTemplateId ?? 'HOLD')
+  const tags = [
+    ['IV', sensor.evidence.ivRank],
+    ['LIQ', sensor.evidence.liquidity],
+    ['DAILY', sensor.evidence.dailyTrend],
+    ['INDEX', sensor.evidence.indexContext],
+    ['VIX', sensor.evidence.vix],
+    ['MACRO', sensor.evidence.macro],
+  ] as const
+  return (
+    <div className="sensor-strip" aria-label="Market sensor">
+      <span className="sensor-chip">{sensor.symbol} {sensor.direction} · {sensor.volLevel} · {sensor.volTrend} · {sensor.event}</span>
+      {tags.map(([label, tag]) => (
+        <span key={label} className={`sensor-chip tag-${tag.toLowerCase()}`}>{label} {tag}</span>
+      ))}
+      <span className={`sensor-chip ${sensor.noTrade ? 'no-trade' : 'pick'}`}>{pick}</span>
+    </div>
+  )
+}
+
 function CockpitInstruments({
   control,
   positions,
@@ -167,6 +196,19 @@ function CockpitInstruments({
           <Row label="Operator" value={control.operator.authority.replaceAll('_', ' ')} />
         </dl>
       </section>
+      {control.sensor ? (
+        <section>
+          <h3>Sensor</h3>
+          <dl>
+            <Row label="Symbol" value={control.sensor.symbol} />
+            <Row label="Direction" value={`${control.sensor.direction} ${control.sensor.directionScore.toFixed(0)}`} />
+            <Row label="Vol" value={`${control.sensor.volLevel} / ${control.sensor.volTrend}`} />
+            <Row label="Event" value={control.sensor.event} />
+            <Row label="Pick" value={control.sensor.noTrade ? 'NO TRADE' : (control.sensor.primaryTemplateId ?? 'HOLD')} />
+            <Row label="Metrics" value={control.sensor.metricsFresh ? 'FRESH' : 'STALE'} />
+          </dl>
+        </section>
+      ) : null}
       <section>
         <h3>Policy versions</h3>
         <dl>

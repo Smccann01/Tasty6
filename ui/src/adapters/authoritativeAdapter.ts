@@ -433,6 +433,7 @@ function controlPlaneBreakReason(value: unknown): string | null {
   if (!compatibilityPopulation(value.compatibilityCounterfactualPopulation)) return 'compatibilityPopulation'
   if (!admissionExplorationPopulation(value.admissionExplorationPopulation)) return 'admissionExploration'
   if (!fastEntry(value.fastEntry)) return 'fastEntry'
+  if (value.sensor !== undefined && !sensorHeader(value.sensor)) return 'sensor'
   const ok = value.schemaVersion === 1
     && nonEmpty(value.runId)
     && validTimestamp(value.generatedAt)
@@ -464,6 +465,35 @@ function controlPlaneBreakReason(value: unknown): string | null {
     && (operator.authority === 'READ_ONLY' || operator.authority === 'AUDITED_SIM_OPERATIONS')
     && nonEmptyOrNull(operator.endpoint)
   return ok ? null : 'contract'
+}
+
+function sensorHeader(value: unknown): boolean {
+  if (!record(value) || !record(value.evidence)) return false
+  const tags = new Set(['REAL', 'PROXY', 'MISSING'])
+  const evidenceKeys = [
+    'ivRank', 'ivMinusHv', 'liquidity', 'earnings', 'macro',
+    'dailyTrend', 'momentumAtr', 'indexContext', 'vix', 'tradability',
+  ]
+  return nonEmpty(value.version)
+    && nonEmpty(value.selectorVersion)
+    && nonEmpty(value.symbol)
+    && validTimestamp(value.asOf)
+    && (value.metricsCachedAt === null || validTimestamp(value.metricsCachedAt))
+    && typeof value.metricsFresh === 'boolean'
+    && nonEmpty(value.direction)
+    && finite(value.directionScore)
+    && nonEmpty(value.volLevel)
+    && nonEmpty(value.volTrend)
+    && nonEmpty(value.event)
+    && typeof value.tradable === 'boolean'
+    && typeof value.shock === 'boolean'
+    && finite(value.sizeMult)
+    && typeof value.noTrade === 'boolean'
+    && (value.primaryTemplateId === null || nonEmpty(value.primaryTemplateId))
+    && (value.alternateTemplateId === null || nonEmpty(value.alternateTemplateId))
+    && evidenceKeys.every((key) => tags.has(String(value.evidence[key])))
+    && Array.isArray(value.reasons)
+    && value.reasons.every(nonEmpty)
 }
 
 function fastEntry(value: unknown): boolean {

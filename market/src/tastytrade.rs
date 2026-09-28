@@ -3,6 +3,7 @@ use chrono::{DateTime, Duration, Utc};
 use reqwest::{Client, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 const USER_AGENT: &str = "tasty6-recorder/0.1.0";
 
@@ -258,6 +259,82 @@ impl ReadOnlyTastyClient {
         })
     }
 
+    /// Retrieves a current index quote (VIX, SPX) as recordable market-data bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a sanitized status or transport error.
+    pub async fn index_quote(
+        &self,
+        token: &AccessToken,
+        symbol: &str,
+    ) -> Result<PublicResponse, TastyApiError> {
+        validate_symbol(symbol)?;
+        let endpoint = format!("{}/market-data/by-type", self.environment.api_base_url());
+        let response = self
+            .http
+            .get(endpoint)
+            .bearer_auth(token.expose())
+            .query(&[("index[]", symbol)])
+            .send()
+            .await
+            .map_err(|_| TastyApiError::Transport("index-quote"))?;
+        ensure_success(response.status(), "index-quote")?;
+        let received_at = Utc::now();
+        let body = response
+            .bytes()
+            .await
+            .map_err(|_| TastyApiError::Transport("index-quote"))?
+            .to_vec();
+        Ok(PublicResponse {
+            endpoint: "index-quote",
+            received_at,
+            body,
+        })
+    }
+
+    /// Retrieves volatility, liquidity, and earnings metrics for the requested underlyings.
+    ///
+    /// # Errors
+    ///
+    /// Returns a sanitized status or transport error. At most 100 symbols are accepted.
+    pub async fn market_metrics(
+        &self,
+        token: &AccessToken,
+        symbols: &[String],
+    ) -> Result<PublicResponse, TastyApiError> {
+        if symbols.is_empty() || symbols.len() > 100 {
+            return Err(TastyApiError::InvalidPagination);
+        }
+        for symbol in symbols {
+            validate_symbol(symbol)?;
+        }
+        let joined = symbols.join(",");
+        let response = self
+            .http
+            .get(format!(
+                "{}/market-metrics",
+                self.environment.api_base_url()
+            ))
+            .bearer_auth(token.expose())
+            .query(&[("symbols", joined.as_str())])
+            .send()
+            .await
+            .map_err(|_| TastyApiError::Transport("market-metrics"))?;
+        ensure_success(response.status(), "market-metrics")?;
+        let received_at = Utc::now();
+        let body = response
+            .bytes()
+            .await
+            .map_err(|_| TastyApiError::Transport("market-metrics"))?
+            .to_vec();
+        Ok(PublicResponse {
+            endpoint: "market-metrics",
+            received_at,
+            body,
+        })
+    }
+
     async fn public_bytes(
         &self,
         token: &AccessToken,
@@ -293,6 +370,90 @@ impl ReadOnlyTastyClient {
             .map_err(|_| TastyApiError::Transport(endpoint_name))?;
         ensure_success(response.status(), endpoint_name)?;
         Ok(response)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketMetric {
+    pub symbol: String,
+    pub iv_rank: Option<f64>,
+    pub implied_volatility: Option<f64>,
+    pub historical_volatility_30d: Option<f64>,
+    pub iv_minus_hv: Option<f64>,
+    pub liquidity_rating: Option<f64>,
+    pub next_earnings: Option<chrono::NaiveDate>,
+}
+
+/// Parses `/market-metrics` into IV rank (0–100), IV−HV, liquidity rating, and next earnings.
+///
+/// # Errors
+///
+/// Returns a sanitized contract error. Response bodies are never retained in the error.
+pub fn parse_market_metrics(body: &[u8]) -> Result<Vec<MarketMetric>, TastyApiError> {
+    let response: MarketMetricsResponse = serde_json::from_slice(body)
+        .map_err(|_| TastyApiError::InvalidResponse("market-metrics"))?;
+    let mut metrics = Vec::with_capacity(response.data.items.len());
+    for item in response.data.items {
+        let Some(symbol) = item.get("symbol").and_then(Value::as_str) else {
+            continue;
+        };
+        if validate_symbol(symbol).is_err() {
+            continue;
+        }
+        let iv_rank = json_ratio_as_percent(item.get("tw-implied-volatility-index-rank"))
+            .or_else(|| json_ratio_as_percent(item.get("implied-volatility-index-rank")))
+            .or_else(|| json_ratio_as_percent(item.get("implied-volatility-rank")))
+            .or_else(|| json_ratio_as_percent(item.get("tos-implied-volatility-index-rank")));
+        let implied_volatility = json_number(item.get("implied-volatility-index"))
+            .or_else(|| json_number(item.get("implied-volatility-30-day")));
+        let historical_volatility_30d = json_number(item.get("historical-volatility-30-day"));
+        let iv_minus_hv = json_number(item.get("iv-hv-30-day-difference")).or(
+            match (implied_volatility, historical_volatility_30d) {
+                (Some(iv), Some(hv)) => Some(iv - hv),
+                _ => None,
+            },
+        );
+        let liquidity_rating = json_number(item.get("liquidity-rating"));
+        let next_earnings = item
+            .get("earnings")
+            .and_then(Value::as_object)
+            .and_then(|earnings| earnings.get("expected-report-date"))
+            .and_then(Value::as_str)
+            .and_then(|value| chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").ok());
+        metrics.push(MarketMetric {
+            symbol: symbol.to_ascii_uppercase(),
+            iv_rank,
+            implied_volatility,
+            historical_volatility_30d,
+            iv_minus_hv,
+            liquidity_rating,
+            next_earnings,
+        });
+    }
+    Ok(metrics)
+}
+
+fn json_number(value: Option<&Value>) -> Option<f64> {
+    let value = value?;
+    value
+        .as_f64()
+        .or_else(|| value.as_str().and_then(|item| item.parse().ok()))
+        .or_else(|| {
+            value.as_i64().and_then(|item| {
+                let converted = f64::from(i32::try_from(item).ok()?);
+                converted.is_finite().then_some(converted)
+            })
+        })
+        .filter(|item| item.is_finite())
+}
+
+fn json_ratio_as_percent(value: Option<&Value>) -> Option<f64> {
+    let raw = json_number(value)?;
+    if (0.0..=1.5).contains(&raw) {
+        Some(raw * 100.0)
+    } else {
+        Some(raw)
     }
 }
 
@@ -496,6 +657,16 @@ struct QuoteTokenData {
 }
 
 #[derive(Deserialize)]
+struct MarketMetricsResponse {
+    data: MarketMetricsData,
+}
+
+#[derive(Deserialize)]
+struct MarketMetricsData {
+    items: Vec<Value>,
+}
+
+#[derive(Deserialize)]
 struct MarketDataResponse {
     data: MarketData,
 }
@@ -637,6 +808,33 @@ mod tests {
         assert_eq!(
             validate_symbol("SPY?bad=true"),
             Err(TastyApiError::InvalidSymbol)
+        );
+    }
+
+    #[test]
+    fn market_metrics_parse_iv_rank_percent_and_earnings() {
+        let body = br#"{
+            "data": {
+                "items": [{
+                    "symbol": "SPY",
+                    "implied-volatility-index": "0.16",
+                    "tw-implied-volatility-index-rank": "0.42",
+                    "historical-volatility-30-day": "0.13",
+                    "iv-hv-30-day-difference": "0.03",
+                    "liquidity-rating": "4",
+                    "earnings": { "expected-report-date": "2026-10-15" }
+                }]
+            }
+        }"#;
+        let parsed = parse_market_metrics(body).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].symbol, "SPY");
+        assert!((parsed[0].iv_rank.unwrap() - 42.0).abs() < f64::EPSILON);
+        assert!((parsed[0].iv_minus_hv.unwrap() - 0.03).abs() < f64::EPSILON);
+        assert!((parsed[0].liquidity_rating.unwrap() - 4.0).abs() < f64::EPSILON);
+        assert_eq!(
+            parsed[0].next_earnings,
+            chrono::NaiveDate::from_ymd_opt(2026, 10, 15)
         );
     }
 

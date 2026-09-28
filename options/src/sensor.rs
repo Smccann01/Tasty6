@@ -9,6 +9,61 @@ use serde::{Deserialize, Serialize};
 
 pub const SENSOR_VERSION: &str = "TASTY6_MARKET_SENSOR_V2";
 pub const SELECTOR_VERSION: &str = "TASTY6_STRATEGY_SELECTOR_V2_DEFINED_RISK";
+pub const SENSOR_CACHE_TTL_SECS: i64 = 240;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EvidenceTag {
+    Real,
+    Proxy,
+    #[default]
+    Missing,
+}
+
+impl EvidenceTag {
+    #[must_use]
+    pub const fn as_label(self) -> &'static str {
+        match self {
+            Self::Real => "REAL",
+            Self::Proxy => "PROXY",
+            Self::Missing => "MISSING",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SensorEvidence {
+    pub iv_rank: EvidenceTag,
+    pub iv_minus_hv: EvidenceTag,
+    pub liquidity: EvidenceTag,
+    pub earnings: EvidenceTag,
+    #[serde(rename = "macro")]
+    pub macro_event: EvidenceTag,
+    pub daily_trend: EvidenceTag,
+    pub momentum_atr: EvidenceTag,
+    pub index_context: EvidenceTag,
+    pub vix: EvidenceTag,
+    pub tradability: EvidenceTag,
+}
+
+impl SensorEvidence {
+    #[must_use]
+    pub const fn assumed_real() -> Self {
+        Self {
+            iv_rank: EvidenceTag::Real,
+            iv_minus_hv: EvidenceTag::Real,
+            liquidity: EvidenceTag::Real,
+            earnings: EvidenceTag::Real,
+            macro_event: EvidenceTag::Real,
+            daily_trend: EvidenceTag::Real,
+            momentum_atr: EvidenceTag::Real,
+            index_context: EvidenceTag::Real,
+            vix: EvidenceTag::Real,
+            tradability: EvidenceTag::Real,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -49,7 +104,7 @@ pub enum SensorEvent {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct SensorInputs {
     pub probability_up: Option<f64>,
     pub forecast_quality_low: bool,
@@ -66,6 +121,8 @@ pub struct SensorInputs {
     pub earnings_inside_window: bool,
     pub macro_inside_window: bool,
     pub two_expiries: bool,
+    #[serde(default)]
+    pub evidence: SensorEvidence,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -89,6 +146,7 @@ pub struct SensorReading {
     pub shock: bool,
     pub size_mult: f64,
     pub reasons: Vec<String>,
+    pub evidence: SensorEvidence,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -111,6 +169,9 @@ pub fn observe_sensor(
     let raw_direction = direction_from_score(raw_score, inputs);
     let (direction, frames) = apply_hysteresis(raw_direction, raw_score, prior);
     let vol_level = vol_level(inputs);
+    if vol_level != raw_vol_level(inputs) {
+        reasons.push("FAIL_CLOSED_IV_RANK_NOT_REAL".to_owned());
+    }
     let vol_trend = vol_trend(inputs);
     let event = if inputs.earnings_inside_window {
         SensorEvent::Earnings
@@ -129,7 +190,11 @@ pub fn observe_sensor(
     }
     let tradable = tradability_ok(inputs);
     if !tradable {
-        reasons.push("TRADABILITY_FAIL".to_owned());
+        if inputs.evidence.tradability == EvidenceTag::Missing {
+            reasons.push("FAIL_CLOSED_TRADABILITY_MISSING".to_owned());
+        } else {
+            reasons.push("TRADABILITY_FAIL".to_owned());
+        }
     }
     let size_mult = if inputs.vix.is_some_and(|vix| vix >= 30.0) {
         0.5
@@ -150,6 +215,7 @@ pub fn observe_sensor(
         shock,
         size_mult,
         reasons,
+        evidence: inputs.evidence,
     };
     let memory = SensorHysteresis {
         direction,
@@ -394,6 +460,15 @@ fn apply_hysteresis(
 }
 
 fn vol_level(inputs: &SensorInputs) -> SensorVolLevel {
+    let raw = raw_vol_level(inputs);
+    if raw == SensorVolLevel::High && inputs.evidence.iv_rank != EvidenceTag::Real {
+        SensorVolLevel::Elevated
+    } else {
+        raw
+    }
+}
+
+fn raw_vol_level(inputs: &SensorInputs) -> SensorVolLevel {
     if let Some(rank) = inputs.iv_rank {
         if rank >= 50.0 {
             SensorVolLevel::High
@@ -424,13 +499,13 @@ fn vol_trend(inputs: &SensorInputs) -> SensorVolTrend {
 }
 
 fn tradability_ok(inputs: &SensorInputs) -> bool {
+    if inputs.evidence.tradability == EvidenceTag::Missing {
+        return false;
+    }
     if inputs.liquidity_rating.is_some_and(|rating| rating < 3.0) {
         return false;
     }
-    if inputs
-        .quote_width_frac
-        .is_some_and(|width| width > 0.10)
-    {
+    if inputs.quote_width_frac.is_some_and(|width| width > 0.10) {
         return false;
     }
     true
@@ -443,6 +518,7 @@ mod tests {
     fn base() -> SensorInputs {
         SensorInputs {
             probability_up: Some(0.50),
+            evidence: SensorEvidence::assumed_real(),
             ..SensorInputs::default()
         }
     }
@@ -452,6 +528,7 @@ mod tests {
         let inputs = SensorInputs {
             probability_up: Some(0.50),
             iv_rank: Some(62.0),
+            evidence: SensorEvidence::assumed_real(),
             ..SensorInputs::default()
         };
         let (reading, _) = observe_sensor(&inputs, None);
@@ -473,6 +550,7 @@ mod tests {
             regime: Some("TREND_UP".to_owned()),
             iv_rank: Some(55.0),
             daily_trend_score: Some(80.0),
+            evidence: SensorEvidence::assumed_real(),
             ..SensorInputs::default()
         };
         let (reading, _) = observe_sensor(&inputs, None);
@@ -489,6 +567,7 @@ mod tests {
         let inputs = SensorInputs {
             probability_up: Some(0.66),
             iv_rank: Some(18.0),
+            evidence: SensorEvidence::assumed_real(),
             ..SensorInputs::default()
         };
         let (reading, _) = observe_sensor(&inputs, None);
@@ -527,6 +606,7 @@ mod tests {
             probability_up: Some(0.50),
             iv_rank: Some(60.0),
             iv_acceleration_z: Some(1.2),
+            evidence: SensorEvidence::assumed_real(),
             ..SensorInputs::default()
         };
         let (reading, _) = observe_sensor(&inputs, None);
@@ -538,12 +618,14 @@ mod tests {
     fn hysteresis_holds_until_three_frames() {
         let up = SensorInputs {
             probability_up: Some(0.70),
+            evidence: SensorEvidence::assumed_real(),
             ..SensorInputs::default()
         };
         let (first, mem) = observe_sensor(&up, None);
         assert_eq!(first.direction, SensorDirection::Up);
         let down = SensorInputs {
             probability_up: Some(0.30),
+            evidence: SensorEvidence::assumed_real(),
             ..SensorInputs::default()
         };
         let (held, mem) = observe_sensor(&down, Some(&mem));
@@ -559,6 +641,7 @@ mod tests {
         let inputs = SensorInputs {
             probability_up: Some(0.66),
             iv_rank: Some(70.0),
+            evidence: SensorEvidence::assumed_real(),
             ..SensorInputs::default()
         };
         let (reading, _) = observe_sensor(&inputs, None);
@@ -566,6 +649,51 @@ mod tests {
         assert_eq!(
             choice.primary_template_id.as_deref(),
             Some("BULL_PUT_CREDIT_INTRADAY")
+        );
+    }
+
+    #[test]
+    fn proxy_iv_rank_cannot_open_high_cells() {
+        let mut evidence = SensorEvidence::assumed_real();
+        evidence.iv_rank = EvidenceTag::Proxy;
+        let inputs = SensorInputs {
+            probability_up: Some(0.50),
+            iv_rank: Some(62.0),
+            evidence,
+            ..SensorInputs::default()
+        };
+        let (reading, _) = observe_sensor(&inputs, None);
+        assert_eq!(reading.vol_level, SensorVolLevel::Elevated);
+        assert!(
+            reading
+                .reasons
+                .iter()
+                .any(|reason| reason == "FAIL_CLOSED_IV_RANK_NOT_REAL")
+        );
+        let choice = select_strategy(&reading, false);
+        assert_eq!(
+            choice.primary_template_id.as_deref(),
+            Some("IRON_CONDOR_INTRADAY")
+        );
+        assert!(choice.alternate_template_id.is_none());
+    }
+
+    #[test]
+    fn missing_tradability_is_no_trade() {
+        let inputs = SensorInputs {
+            probability_up: Some(0.50),
+            iv_rank: Some(62.0),
+            evidence: SensorEvidence::default(),
+            ..SensorInputs::default()
+        };
+        let (reading, _) = observe_sensor(&inputs, None);
+        assert!(!reading.tradable);
+        assert!(select_strategy(&reading, false).no_trade);
+        assert!(
+            reading
+                .reasons
+                .iter()
+                .any(|reason| reason == "FAIL_CLOSED_TRADABILITY_MISSING")
         );
     }
 }

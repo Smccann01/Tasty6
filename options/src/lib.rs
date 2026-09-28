@@ -9,6 +9,7 @@ mod evaluator;
 mod generator;
 mod playbook;
 mod sensor;
+mod sensor_feeds;
 mod ranking;
 mod repricing;
 mod strategy_projection;
@@ -25,9 +26,15 @@ pub use playbook::{
     StrategyTemplate, TemplateEntrySpec, TemplateExitSpec, TemplateMatch,
 };
 pub use sensor::{
-    SENSOR_VERSION, SELECTOR_VERSION, SelectorChoice, SensorDirection, SensorEvent,
-    SensorHysteresis, SensorInputs, SensorReading, SensorVolLevel, SensorVolTrend,
-    observe_sensor, select_strategy,
+    SENSOR_CACHE_TTL_SECS, SENSOR_VERSION, SELECTOR_VERSION, EvidenceTag, SelectorChoice,
+    SensorDirection, SensorEvent, SensorEvidence, SensorHysteresis, SensorInputs, SensorReading,
+    SensorVolLevel, SensorVolTrend, observe_sensor, select_strategy,
+};
+pub use sensor_feeds::{
+    DailyBar, DailyBarCache, DailyTrendSnapshot, EconomicCalendar, EconomicEvent, SensorCache,
+    SensorReplayFrame, SensorReplayPick, SensorReplayReport, SymbolMetrics, compute_daily_trend,
+    earnings_inside_window, index_agreement_score, load_daily_bar_cache, load_economic_calendar,
+    load_sensor_cache, replay_sensor_frames, upsert_daily_bar,
 };
 pub use ranking::{RankingError, rank_spreads};
 pub use repricing::{

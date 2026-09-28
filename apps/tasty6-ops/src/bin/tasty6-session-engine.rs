@@ -32,7 +32,10 @@ use tasty6_options::{
     OptionQuote, OptionRight, PriceEffect, ScenarioPath, ScenarioSet, ScenarioStep,
     SpreadCandidate, SpreadEvaluation, SpreadGenerationConfig, SpreadKind, STRATEGY_PLAYBOOK,
     MarketMatchSnapshot, MatchArchetype, MatchIvRegime, MatchRun, MatchTrigger,
-    SensorHysteresis, SensorInputs, observe_sensor, select_strategy,
+    DailyBarCache, EconomicCalendar, EvidenceTag, SensorCache, SensorEvidence, SensorHysteresis,
+    SensorInputs, compute_daily_trend, earnings_inside_window,
+    index_agreement_score, load_daily_bar_cache, load_economic_calendar, load_sensor_cache,
+    observe_sensor, select_strategy, upsert_daily_bar,
     StrategyOpportunityUiView, TradeDirection, TradeQualificationInput, TradeQualificationPolicy,
     apply_barrier_calibration, apply_forecast_cycle, assess_forecast_compatibility,
     evaluate_spreads, generate_spreads, model_option_scenario, project_contracts_for_ui,
@@ -414,6 +417,15 @@ struct Arguments {
     /// exercise magazine, hot, and SIM without wall-clock staleness. Do not use on a live session.
     #[arg(long, default_value_t = false)]
     debug_event_clock: bool,
+    /// Timestamped tastytrade market-metrics + VIX cache written by the recorder.
+    #[arg(long, default_value = "data/operations/sensor-cache.json")]
+    sensor_cache_file: PathBuf,
+    /// Rolling daily OHLC used for pre-open 20/50 SMA and 10-day ATR.
+    #[arg(long, default_value = "data/operations/daily-bars.json")]
+    daily_bars_file: PathBuf,
+    /// FOMC/CPI/jobs calendar. Expired files fail closed to MISSING macro evidence.
+    #[arg(long, default_value = "config/economic-calendar.json")]
+    economic_calendar_file: PathBuf,
 }
 
 const LIVE_OPTION_HISTORY_LIMIT: usize = 512;
@@ -4896,6 +4908,11 @@ struct SessionEngine {
     debug_event_clock: bool,
     heart_jsonl: Option<BufWriter<fs::File>>,
     last_heart_signature: Option<[u8; 32]>,
+    sensor_cache_file: PathBuf,
+    daily_bars_file: PathBuf,
+    sensor_cache: SensorCache,
+    daily_bars: DailyBarCache,
+    economic_calendar: EconomicCalendar,
 }
 
 impl SessionEngine {
@@ -5137,6 +5154,11 @@ impl SessionEngine {
             debug_event_clock: arguments.debug_event_clock,
             heart_jsonl: open_heart_jsonl(arguments.debug_heart.as_deref())?,
             last_heart_signature: None,
+            sensor_cache_file: arguments.sensor_cache_file.clone(),
+            daily_bars_file: arguments.daily_bars_file.clone(),
+            sensor_cache: load_sensor_cache(&arguments.sensor_cache_file),
+            daily_bars: load_daily_bar_cache(&arguments.daily_bars_file),
+            economic_calendar: load_economic_calendar(&arguments.economic_calendar_file),
         })
     }
 
@@ -5748,7 +5770,7 @@ impl SessionEngine {
         now: DateTime<Utc>,
     ) -> Vec<SpreadKind> {
         let snapshot = self.market_match_snapshot(symbol, action, now);
-        let inputs = sensor_inputs_from_snapshot(&snapshot, symbol, &self.fast_entry);
+        let inputs = self.sensor_inputs(symbol, &snapshot, now);
         let prior = self.fast_entry.sensor_memory.get(symbol);
         let (reading, memory) = observe_sensor(&inputs, prior);
         self.fast_entry
@@ -7090,7 +7112,9 @@ impl SessionEngine {
         let publish_started = Instant::now();
         self.poll_fast_magazine()?;
         self.flush_fast_warm_evidence()?;
+        self.refresh_sensor_feeds();
         let now = self.clock(self.last_snapshot_at.unwrap_or_else(Utc::now));
+        self.capture_daily_bars(now);
         let freshness_ms = self.last_snapshot_at.map_or(u64::MAX, |at| {
             u64::try_from((now - at).num_milliseconds().max(0)).unwrap_or(u64::MAX)
         });
@@ -8872,6 +8896,7 @@ impl SessionEngine {
                 "simSubmissions": self.fast_entry.sim_submissions,
                 "authority": FAST_WAVE_AUTHORITY,
             },
+            "sensor": self.sensor_control_view(now),
             "operator": {
                 "authority": if self.operator_inbox.is_some() { "AUDITED_SIM_OPERATIONS" } else { "READ_ONLY" },
                 "endpoint": self.operator_inbox.as_ref().map(|_| "/operator-api/commands"),
@@ -8892,6 +8917,231 @@ impl SessionEngine {
                 },
             }
         })
+    }
+
+    fn refresh_sensor_feeds(&mut self) {
+        self.sensor_cache = load_sensor_cache(&self.sensor_cache_file);
+        if self.daily_bars.symbols.is_empty() {
+            self.daily_bars = load_daily_bar_cache(&self.daily_bars_file);
+        }
+    }
+
+    fn capture_daily_bars(&mut self, now: DateTime<Utc>) {
+        let date = self.simulation.trading_date;
+        let samples = self
+            .prices
+            .iter()
+            .filter_map(|(symbol, series)| {
+                series.back().map(|sample| (symbol.clone(), sample.price))
+            })
+            .collect::<Vec<_>>();
+        for (symbol, price) in samples {
+            upsert_daily_bar(&mut self.daily_bars, &symbol, date, price);
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&self.daily_bars) {
+            let _ = atomic_write_bytes(&self.daily_bars_file, &bytes);
+        }
+        let _ = now;
+    }
+
+    fn sensor_control_view(&self, now: DateTime<Utc>) -> Value {
+        let symbol = &self.primary_symbol;
+        let snapshot = self.market_match_snapshot(symbol, HotTriggerAction::Hold, now);
+        let inputs = self.sensor_inputs(symbol, &snapshot, now);
+        let prior = self.fast_entry.sensor_memory.get(symbol);
+        let (reading, _) = observe_sensor(&inputs, prior);
+        let choice = select_strategy(&reading, snapshot.two_expiries);
+        json!({
+            "version": reading.version,
+            "selectorVersion": choice.version,
+            "symbol": symbol,
+            "asOf": now,
+            "metricsCachedAt": self.sensor_cache.cached_at,
+            "metricsFresh": self.sensor_cache.is_fresh(now),
+            "direction": format!("{:?}", reading.direction),
+            "directionScore": reading.direction_score,
+            "volLevel": format!("{:?}", reading.vol_level),
+            "volTrend": format!("{:?}", reading.vol_trend),
+            "event": format!("{:?}", reading.event),
+            "tradable": reading.tradable,
+            "shock": reading.shock,
+            "sizeMult": reading.size_mult,
+            "noTrade": choice.no_trade,
+            "primaryTemplateId": choice.primary_template_id,
+            "alternateTemplateId": choice.alternate_template_id,
+            "evidence": {
+                "ivRank": reading.evidence.iv_rank.as_label(),
+                "ivMinusHv": reading.evidence.iv_minus_hv.as_label(),
+                "liquidity": reading.evidence.liquidity.as_label(),
+                "earnings": reading.evidence.earnings.as_label(),
+                "macro": reading.evidence.macro_event.as_label(),
+                "dailyTrend": reading.evidence.daily_trend.as_label(),
+                "momentumAtr": reading.evidence.momentum_atr.as_label(),
+                "indexContext": reading.evidence.index_context.as_label(),
+                "vix": reading.evidence.vix.as_label(),
+                "tradability": reading.evidence.tradability.as_label(),
+            },
+            "reasons": choice.reasons,
+        })
+    }
+
+    fn sensor_inputs(
+        &self,
+        symbol: &str,
+        snapshot: &MarketMatchSnapshot,
+        now: DateTime<Utc>,
+    ) -> SensorInputs {
+        let today = self.simulation.trading_date;
+        let mut evidence = SensorEvidence::default();
+        let metrics = self.sensor_cache.metric(symbol, now);
+        let (iv_rank, iv_rank_tag) = if let Some(rank) = metrics.and_then(|item| item.iv_rank) {
+            (Some(rank), EvidenceTag::Real)
+        } else {
+            (
+                match snapshot.iv_regime {
+                    MatchIvRegime::High => Some(60.0),
+                    MatchIvRegime::Mid => Some(40.0),
+                    MatchIvRegime::Low => Some(20.0),
+                },
+                EvidenceTag::Proxy,
+            )
+        };
+        evidence.iv_rank = iv_rank_tag;
+        let iv_minus_hv = metrics.and_then(|item| item.iv_minus_hv);
+        evidence.iv_minus_hv = if iv_minus_hv.is_some() {
+            EvidenceTag::Real
+        } else {
+            EvidenceTag::Missing
+        };
+        let liquidity_rating = metrics.and_then(|item| item.liquidity_rating);
+        evidence.liquidity = if liquidity_rating.is_some() {
+            EvidenceTag::Real
+        } else {
+            EvidenceTag::Missing
+        };
+        let next_earnings = metrics.and_then(|item| item.next_earnings);
+        evidence.earnings = if metrics.is_some() {
+            EvidenceTag::Real
+        } else {
+            EvidenceTag::Missing
+        };
+        evidence.macro_event = self.economic_calendar.evidence(today);
+        let live_price = self
+            .prices
+            .get(symbol)
+            .and_then(|series| series.back())
+            .map(|sample| sample.price);
+        let daily = live_price.and_then(|price| {
+            compute_daily_trend(&self.daily_bars, symbol, today, price)
+        });
+        evidence.daily_trend = if daily.is_some() {
+            EvidenceTag::Real
+        } else {
+            EvidenceTag::Missing
+        };
+        evidence.momentum_atr = if daily.and_then(|item| item.momentum).is_some() {
+            EvidenceTag::Real
+        } else {
+            EvidenceTag::Missing
+        };
+        let context = index_agreement_score(&[
+            self.probability_for("SPY"),
+            self.probability_for("QQQ"),
+            self.probability_for("IWM"),
+        ]);
+        evidence.index_context = if context.is_some() {
+            EvidenceTag::Real
+        } else {
+            EvidenceTag::Missing
+        };
+        let vix = self.sensor_cache.vix_value(now);
+        evidence.vix = if vix.is_some() {
+            EvidenceTag::Real
+        } else {
+            EvidenceTag::Missing
+        };
+        let quote_width_frac = self.quote_width_frac(symbol);
+        evidence.tradability = if liquidity_rating.is_some() {
+            EvidenceTag::Real
+        } else if quote_width_frac.is_some() {
+            EvidenceTag::Proxy
+        } else {
+            EvidenceTag::Missing
+        };
+        let regime = match snapshot.iv_regime {
+            MatchIvRegime::High => Some("HIGH_VOLATILITY".to_owned()),
+            MatchIvRegime::Low => Some("LOW_VOLATILITY".to_owned()),
+            MatchIvRegime::Mid => None,
+        };
+        let regime = match snapshot.archetype {
+            MatchArchetype::StrongBullish | MatchArchetype::ModerateBullish => {
+                Some("TREND_UP".to_owned())
+            }
+            MatchArchetype::StrongBearish | MatchArchetype::ModerateBearish => {
+                Some("TREND_DOWN".to_owned())
+            }
+            _ => regime,
+        };
+        SensorInputs {
+            probability_up: Some(snapshot.probability_up),
+            forecast_quality_low: snapshot.archetype == MatchArchetype::Uncertain,
+            regime,
+            iv_rank,
+            iv_minus_hv,
+            daily_trend_score: daily.map(|item| item.score),
+            momentum_atr: daily.and_then(|item| item.momentum),
+            context_score: context,
+            vix,
+            liquidity_rating,
+            quote_width_frac,
+            earnings_inside_window: earnings_inside_window(next_earnings, today),
+            macro_inside_window: self.economic_calendar.macro_on(today),
+            two_expiries: snapshot.two_expiries,
+            evidence,
+            ..SensorInputs::default()
+        }
+    }
+
+    fn probability_for(&self, symbol: &str) -> Option<f64> {
+        self.fast_entry
+            .latest_evidence
+            .iter()
+            .find(|item| item.symbol.eq_ignore_ascii_case(symbol))
+            .and_then(|item| item.probability_up)
+            .or_else(|| {
+                self.fast_entry
+                    .warm_projections
+                    .get(symbol)
+                    .and_then(|warmed| warmed.projection.model_up_probability)
+            })
+    }
+
+    fn quote_width_frac(&self, symbol: &str) -> Option<f64> {
+        let chain = self.option_surfaces.selected_by_underlying.get(symbol)?;
+        let mut widths = Vec::new();
+        for contract_symbol in chain.keys() {
+            let Some(history) = self.option_surfaces.histories.get(contract_symbol) else {
+                continue;
+            };
+            let Some(quote) = history.quotes.back() else {
+                continue;
+            };
+            let Some(bid) = number(&quote.fields, "bidPrice") else {
+                continue;
+            };
+            let Some(ask) = number(&quote.fields, "askPrice") else {
+                continue;
+            };
+            if ask > 0.0 && ask >= bid {
+                widths.push((ask - bid) / ask);
+            }
+        }
+        if widths.is_empty() {
+            None
+        } else {
+            widths.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+            Some(widths[widths.len() / 2])
+        }
     }
 
     fn process_operator_commands(&mut self) -> Result<()> {
@@ -10450,41 +10700,6 @@ fn credit_fraction_below_template(candidate: &SpreadCandidate) -> bool {
         return false;
     };
     (candidate.entry_price_micros as f64 / candidate.width_micros as f64) < minimum
-}
-
-fn sensor_inputs_from_snapshot(
-    snapshot: &MarketMatchSnapshot,
-    _symbol: &str,
-    _fast: &FastEntryRuntime,
-) -> SensorInputs {
-    let regime = match snapshot.iv_regime {
-        MatchIvRegime::High => Some("HIGH_VOLATILITY".to_owned()),
-        MatchIvRegime::Low => Some("LOW_VOLATILITY".to_owned()),
-        MatchIvRegime::Mid => None,
-    };
-    let regime = match snapshot.archetype {
-        MatchArchetype::StrongBullish | MatchArchetype::ModerateBullish => {
-            Some("TREND_UP".to_owned())
-        }
-        MatchArchetype::StrongBearish | MatchArchetype::ModerateBearish => {
-            Some("TREND_DOWN".to_owned())
-        }
-        _ => regime,
-    };
-    SensorInputs {
-        probability_up: Some(snapshot.probability_up),
-        forecast_quality_low: snapshot.archetype == MatchArchetype::Uncertain,
-        regime,
-        iv_rank: match snapshot.iv_regime {
-            MatchIvRegime::High => Some(60.0),
-            MatchIvRegime::Mid => Some(40.0),
-            MatchIvRegime::Low => Some(20.0),
-        },
-        earnings_inside_window: false,
-        macro_inside_window: false,
-        two_expiries: snapshot.two_expiries,
-        ..SensorInputs::default()
-    }
 }
 
 fn playbook_template_id(kind: SpreadKind) -> Option<String> {
@@ -15214,6 +15429,9 @@ mod tests {
             skip_gpu_probe: true,
             debug_heart: None,
             debug_event_clock: false,
+            sensor_cache_file: directory.path().join("sensor-cache.json"),
+            daily_bars_file: directory.path().join("daily-bars.json"),
+            economic_calendar_file: directory.path().join("economic-calendar.json"),
         };
         let source = journal_path
             .canonicalize()
@@ -15296,6 +15514,9 @@ mod tests {
             skip_gpu_probe: true,
             debug_heart: None,
             debug_event_clock: false,
+            sensor_cache_file: directory.path().join("sensor-cache.json"),
+            daily_bars_file: directory.path().join("daily-bars.json"),
+            economic_calendar_file: directory.path().join("economic-calendar.json"),
         };
         let mut engine = SessionEngine::new(
             &arguments,
