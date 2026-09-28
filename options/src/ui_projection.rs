@@ -1,8 +1,9 @@
 #![allow(clippy::cast_precision_loss)]
 
 use crate::{
-    CandidateInputAuthority, CandidateRunOutput, ExitPolicy, OptionAnalyticsSnapshot, OptionQuote,
-    OptionRight, PriceEffect, ScenarioSet, SpreadEvaluation, SpreadKind, SpreadLeg,
+    CandidateInputAuthority, CandidateRunOutput, ExitPolicy, LegSide, OptionAnalyticsSnapshot,
+    OptionQuote, OptionRight, PlaybookHorizon, PriceEffect, STRATEGY_PLAYBOOK, ScenarioSet,
+    SpreadEvaluation, SpreadKind, SpreadLeg,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -391,6 +392,7 @@ pub struct SpreadUiView {
     pub breakeven: f64,
     pub max_loss: f64,
     pub max_profit: f64,
+    pub legs: Vec<SpreadLegUiView>,
     pub long_leg: SpreadLegUiView,
     pub short_leg: SpreadLegUiView,
     pub probability_target: f64,
@@ -407,6 +409,19 @@ pub struct SpreadUiView {
     pub balanced_score: Option<f64>,
     pub ranking_labels: Vec<String>,
     pub versions: SpreadVersionsUiView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playbook: Option<SpreadPlaybookUiView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpreadPlaybookUiView {
+    pub template_id: String,
+    pub name: String,
+    pub horizon: &'static str,
+    pub use_when: String,
+    pub entry: String,
+    pub exit: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -617,8 +632,21 @@ fn project_evaluation(
         breakeven: dollars_i64(candidate.breakeven_micros),
         max_loss: dollars_i64(candidate.max_loss_micros),
         max_profit: dollars_i64(candidate.max_profit_micros),
-        long_leg: leg(&candidate.long_leg, "BUY"),
-        short_leg: leg(&candidate.short_leg, "SELL"),
+        legs: candidate
+            .legs
+            .iter()
+            .map(|value| {
+                leg(
+                    value,
+                    match value.side {
+                        LegSide::Long => "BUY",
+                        LegSide::Short => "SELL",
+                    },
+                )
+            })
+            .collect(),
+        long_leg: leg(candidate.long_leg(), "BUY"),
+        short_leg: leg(candidate.short_leg(), "SELL"),
         probability_target: evaluation.probability_target,
         probability_stop: evaluation.probability_stop,
         probability_invalidation: evaluation.probability_invalidation,
@@ -638,6 +666,19 @@ fn project_evaluation(
         fill_uncertainty: dollars_i64(candidate.fill_uncertainty_micros),
         balanced_score,
         ranking_labels: labels.map_or_else(Vec::new, |values| values.iter().cloned().collect()),
+        playbook: STRATEGY_PLAYBOOK
+            .template_for_kind(candidate.kind)
+            .map(|template| SpreadPlaybookUiView {
+                template_id: template.template_id.clone(),
+                name: template.sheet_name.clone(),
+                horizon: match template.horizon {
+                    PlaybookHorizon::Intraday => "INTRADAY",
+                    PlaybookHorizon::Swing => "SWING",
+                },
+                use_when: template.use_when.clone(),
+                entry: template.entry.clone(),
+                exit: template.exit.clone(),
+            }),
         versions: SpreadVersionsUiView {
             generator: candidate.generator_version.clone(),
             cost_policy: candidate.cost_policy_version.clone(),
@@ -692,12 +733,7 @@ fn leg(value: &SpreadLeg, action: &'static str) -> SpreadLegUiView {
 }
 
 const fn kind(value: SpreadKind) -> &'static str {
-    match value {
-        SpreadKind::BullCallDebit => "BULL_CALL_DEBIT",
-        SpreadKind::BullPutCredit => "BULL_PUT_CREDIT",
-        SpreadKind::BearPutDebit => "BEAR_PUT_DEBIT",
-        SpreadKind::BearCallCredit => "BEAR_CALL_CREDIT",
-    }
+    value.as_label()
 }
 
 const fn price_effect(value: PriceEffect) -> &'static str {
@@ -803,6 +839,7 @@ mod contract_tests {
             ask_micros: 1_000_000,
             multiplier: 100,
             liquidity_score: 90.0,
+            delta: None,
         };
         let snapshot = |symbol: &str, delta| OptionAnalyticsSnapshot {
             symbol: symbol.to_owned(),

@@ -28,7 +28,7 @@ pub fn evaluate_spread(
 ///
 /// Scenario leg fills are indexed into one contiguous row-major matrix before candidate work
 /// begins. Every option leg is therefore decoded from the nested scenario maps once per scenario
-/// step, while each vertical composes its P&L from two indexed columns. This is the authoritative
+/// step, while each structure composes its P&L from the indexed columns of its legs. This is the authoritative
 /// batch path for live option surfaces.
 ///
 /// # Errors
@@ -154,10 +154,11 @@ impl ContractScenarioMatrix {
         let symbols = candidates
             .iter()
             .flat_map(|candidate| {
-                [
-                    candidate.long_leg.symbol.clone(),
-                    candidate.short_leg.symbol.clone(),
-                ]
+                candidate
+                    .legs
+                    .iter()
+                    .map(|leg| leg.symbol.clone())
+                    .collect::<Vec<_>>()
             })
             .collect::<BTreeSet<_>>();
         let contract_index = symbols
@@ -242,34 +243,41 @@ fn evaluate_matrix_path(
     let stop = policy
         .stop_loss_return_on_risk
         .map(|value| -value * analytical_micros(candidate.max_loss_micros));
-    let long_index = *matrix
-        .contract_index
-        .get(&candidate.long_leg.symbol)
-        .ok_or_else(|| EvaluationError::MissingLegFill {
-            scenario_id: path.scenario_id.clone(),
-            symbol: candidate.long_leg.symbol.clone(),
-        })?;
-    let short_index = *matrix
-        .contract_index
-        .get(&candidate.short_leg.symbol)
-        .ok_or_else(|| EvaluationError::MissingLegFill {
-            scenario_id: path.scenario_id.clone(),
-            symbol: candidate.short_leg.symbol.clone(),
-        })?;
+    let mut leg_indexes = Vec::with_capacity(candidate.legs.len());
+    for leg in &candidate.legs {
+        let index = *matrix
+            .contract_index
+            .get(&leg.symbol)
+            .ok_or_else(|| EvaluationError::MissingLegFill {
+                scenario_id: path.scenario_id.clone(),
+                symbol: leg.symbol.clone(),
+            })?;
+        leg_indexes.push((leg, index));
+    }
     let final_index = path.step_end.saturating_sub(1);
     let confirm = policy.stop_confirmation_steps.max(1);
     let mut stop_streak = 0_u32;
     for step_index in path.step_start..path.step_end {
-        let long_close = matrix
-            .fill(step_index, long_index, LegSide::Long)
-            .ok_or(EvaluationError::ArithmeticOverflow)?;
-        let short_close = matrix
-            .fill(step_index, short_index, LegSide::Short)
-            .ok_or(EvaluationError::ArithmeticOverflow)?;
+        let mut close_cash = 0_i64;
+        for (leg, index) in &leg_indexes {
+            let fill = matrix
+                .fill(step_index, *index, leg.side)
+                .ok_or(EvaluationError::ArithmeticOverflow)?;
+            let signed = match leg.side {
+                LegSide::Long => fill,
+                LegSide::Short => -fill,
+            };
+            close_cash = close_cash
+                .checked_add(
+                    signed
+                        .checked_mul(i64::from(leg.quantity))
+                        .ok_or(EvaluationError::ArithmeticOverflow)?,
+                )
+                .ok_or(EvaluationError::ArithmeticOverflow)?;
+        }
         let per_share = candidate
             .opening_cash_per_share_micros
-            .checked_add(long_close)
-            .and_then(|value| value.checked_sub(short_close))
+            .checked_add(close_cash)
             .ok_or(EvaluationError::ArithmeticOverflow)?;
         let pnl = per_share
             .checked_mul(i64::from(candidate.multiplier))

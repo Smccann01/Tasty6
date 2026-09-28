@@ -3,7 +3,7 @@ export type OptionSide = 'CALL' | 'PUT'
 export type ScanMode = 'AUTO' | 'PAUSED' | 'LOCKED'
 export type BrokerWriteCapability = 'NONE' | 'CONFIRMED_ONLY'
 export type LiveGatewayState = 'UNAVAILABLE' | 'READY' | 'BLOCKED'
-export type SpreadKind = 'BULL_CALL_DEBIT' | 'BULL_PUT_CREDIT' | 'BEAR_PUT_DEBIT' | 'BEAR_CALL_CREDIT'
+export type SpreadKind = 'BULL_CALL_DEBIT' | 'BULL_PUT_CREDIT' | 'BEAR_PUT_DEBIT' | 'BEAR_CALL_CREDIT' | 'CALL_CALENDAR_DEBIT' | 'PUT_CALENDAR_DEBIT' | 'IRON_CONDOR' | 'IRON_BUTTERFLY' | 'CALL_BUTTERFLY' | 'PUT_BUTTERFLY'
 export type StrategyKind = 'LONG_CALL' | 'LONG_PUT' | SpreadKind
 export type PriceEffect = 'DEBIT' | 'CREDIT'
 export type MarketHours = 'NORMAL' | 'EXTENDED'
@@ -11,7 +11,7 @@ export type ExecutionMode = 'SIM' | 'LIVE'
 export type BrokerEnvironment = 'PROD' | 'CERT'
 export type ConnectionState = 'CONNECTED' | 'RECONNECTING' | 'DISCONNECTED' | 'REPLAY'
 export type PositionSource = 'SIM' | 'LIVE'
-export type ManagerAction = 'PENDING_MARK' | 'HOLD' | 'EXIT_REQUIRED' | 'MANAGEMENT_BLOCKED' | 'CLOSED'
+export type ManagerAction = 'PENDING_MARK' | 'HOLD' | 'EXIT_REQUIRED' | 'CLOSE_SHORT_KEEP_LONG' | 'CLOSE_RESIDUAL_LONG' | 'MANAGEMENT_BLOCKED' | 'CLOSED'
 export type EvidenceAuthorityLevel = 'REFERENCE_ONLY' | 'QUOTE_FRESH' | 'GREEKS_FRESH' | 'MODEL_ELIGIBLE' | 'SCENARIO_EVALUATED' | 'CALIBRATED' | 'VALIDATED' | 'GATE_ELIGIBLE'
 
 export interface OperatingContextSelection {
@@ -326,6 +326,7 @@ export interface SpreadLegView {
   side: OptionSide
   strike: number
   quantity: number
+  liquidationValue?: number | null
 }
 
 export interface SpreadView {
@@ -343,6 +344,7 @@ export interface SpreadView {
   breakeven: number
   maxLoss: number
   maxProfit: number
+  legs?: SpreadLegView[]
   longLeg: SpreadLegView
   shortLeg: SpreadLegView
   probabilityTarget: number
@@ -364,6 +366,14 @@ export interface SpreadView {
   fillUncertainty: number
   balancedScore: number | null
   rankingLabels: string[]
+  playbook?: {
+    templateId: string
+    name: string
+    horizon: 'INTRADAY' | 'SWING'
+    useWhen: string
+    entry: string
+    exit: string
+  }
   versions: {
     generator: string
     costPolicy: string

@@ -583,7 +583,7 @@ impl TastyCastForecast {
         }
         if normalized_distance < first.normalized_distance {
             let weight = (normalized_distance / first.normalized_distance).clamp(0.0, 1.0);
-            let probabilities = first
+            let mut probabilities = first
                 .probabilities
                 .iter()
                 .map(|far| {
@@ -599,7 +599,8 @@ impl TastyCastForecast {
                         ),
                     }
                 })
-                .collect();
+                .collect::<Vec<_>>();
+            normalize_barrier_probabilities(&mut probabilities);
             return Some(StrikeCrossingForecast {
                 strike,
                 side,
@@ -611,7 +612,7 @@ impl TastyCastForecast {
                 authority: surface.authority.clone(),
                 model_version: surface.version.clone(),
                 challenger: first.challenger.as_ref().map(|challenger| {
-                    let probabilities = challenger
+                    let mut probabilities = challenger
                         .probabilities
                         .iter()
                         .map(|item| BarrierHorizonProbability {
@@ -619,7 +620,8 @@ impl TastyCastForecast {
                             probability_touch: lerp(1.0, item.probability_touch, weight),
                             probability_terminal_cross: item.probability_terminal_cross,
                         })
-                        .collect();
+                        .collect::<Vec<_>>();
+                    normalize_barrier_probabilities(&mut probabilities);
                     BarrierChallengerForecast {
                         authority: challenger.authority.clone(),
                         model_version: challenger.model_version.clone(),
@@ -652,7 +654,7 @@ impl TastyCastForecast {
         } else {
             ((normalized_distance - lower.normalized_distance) / span).clamp(0.0, 1.0)
         };
-        let probabilities = lower
+        let mut probabilities = lower
             .probabilities
             .iter()
             .zip(&upper.probabilities)
@@ -665,7 +667,8 @@ impl TastyCastForecast {
                     weight,
                 ),
             })
-            .collect();
+            .collect::<Vec<_>>();
+        normalize_barrier_probabilities(&mut probabilities);
         Some(StrikeCrossingForecast {
             strike,
             side,
@@ -981,6 +984,22 @@ fn interpolate_optional(left: Option<f64>, right: Option<f64>, weight: f64) -> O
     }
 }
 
+fn normalize_barrier_probabilities(probabilities: &mut [BarrierHorizonProbability]) {
+    let mut prior_touch = 0.0_f64;
+    for probability in probabilities.iter_mut() {
+        let touch = probability
+            .probability_touch
+            .max(prior_touch)
+            .clamp(0.0, 1.0);
+        probability.probability_touch = touch;
+        probability.probability_terminal_cross = probability
+            .probability_terminal_cross
+            .clamp(0.0, 1.0)
+            .min(touch);
+        prior_touch = touch;
+    }
+}
+
 fn interpolate_barrier_challenger(
     left: Option<&BarrierChallengerForecast>,
     right: Option<&BarrierChallengerForecast>,
@@ -993,7 +1012,7 @@ fn interpolate_barrier_challenger(
     {
         return None;
     }
-    let probabilities = left
+    let mut probabilities = left
         .probabilities
         .iter()
         .zip(&right.probabilities)
@@ -1009,6 +1028,7 @@ fn interpolate_barrier_challenger(
             })
         })
         .collect::<Option<Vec<_>>>()?;
+    normalize_barrier_probabilities(&mut probabilities);
     Some(BarrierChallengerForecast {
         authority: left.authority.clone(),
         model_version: left.model_version.clone(),
@@ -1078,7 +1098,7 @@ pub fn attach_barrier_hazard_challenger(
             continue;
         };
         let mut survival = 1.0_f64;
-        let probabilities = bin
+        let mut probabilities = bin
             .intervals
             .iter()
             .map(|interval| {
@@ -1095,6 +1115,10 @@ pub fn attach_barrier_hazard_challenger(
                 }
             })
             .collect::<Vec<_>>();
+        // Empirical touch and the copied analytical terminal come from different models.
+        // Keep the learned touch and fold terminal down so the UI contract
+        // `P(touch) >= P(terminal cross)` still holds.
+        normalize_barrier_probabilities(&mut probabilities);
         let final_touch = probabilities
             .last()
             .map_or(0.0, |item| item.probability_touch);
@@ -3776,6 +3800,19 @@ mod tests {
             .crossing_forecast(f64::midpoint(near.price, far.price))
             .unwrap();
         assert!(mapped.challenger.is_some());
+        assert!(surface.barriers.iter().all(|barrier| {
+            barrier.challenger.as_ref().is_none_or(|challenger| {
+                challenger
+                    .probabilities
+                    .windows(2)
+                    .all(|pair| pair[0].probability_touch <= pair[1].probability_touch)
+                    && challenger.probabilities.iter().all(|item| {
+                        item.probability_touch >= item.probability_terminal_cross
+                            && (0.0..=1.0).contains(&item.probability_touch)
+                            && (0.0..=1.0).contains(&item.probability_terminal_cross)
+                    })
+            })
+        }));
 
         let mut same_day = artifact;
         same_day.training_cutoff_date = forecast.decision_timestamp.date_naive().to_string();
@@ -3783,5 +3820,85 @@ mod tests {
             attach_barrier_hazard_challenger(&mut forecast, &same_day),
             Err(TastyCastError::InvalidBarrierModel)
         ));
+    }
+
+    #[test]
+    fn empirical_hazard_challenger_keeps_touch_above_copied_terminal() {
+        let input = samples(80, -0.02);
+        let mut forecast = forecast_at(
+            &TastyCastConfig::default(),
+            "SPY",
+            &input,
+            input.last().unwrap().timestamp,
+        )
+        .unwrap();
+        attach_barrier_surface(&mut forecast).unwrap();
+        let intervals = BARRIER_TIME_GRID_SECONDS
+            .into_iter()
+            .scan(0, |start, end| {
+                let interval = BarrierHazardInterval {
+                    start_seconds: *start,
+                    end_seconds: end,
+                    at_risk: 1_000,
+                    events: 0,
+                    hazard_probability: 0.0,
+                    confidence_lower: 0.0,
+                    confidence_upper: 0.01,
+                };
+                *start = end;
+                Some(interval)
+            })
+            .collect::<Vec<_>>();
+        let bins = forecast
+            .barrier_surface
+            .as_ref()
+            .unwrap()
+            .barriers
+            .iter()
+            .map(|barrier| BarrierHazardBin {
+                side: barrier.side,
+                normalized_distance: barrier.normalized_distance,
+                episode_count: 500,
+                intervals: intervals.clone(),
+            })
+            .collect();
+        let artifact = BarrierHazardModelArtifact {
+            schema_version: BARRIER_HAZARD_MODEL_SCHEMA_VERSION,
+            status: "SHADOW".to_owned(),
+            authority: BARRIER_HAZARD_AUTHORITY.to_owned(),
+            model_version: BARRIER_HAZARD_MODEL_VERSION.to_owned(),
+            generated_at: forecast.decision_timestamp - Duration::hours(1),
+            training_cutoff_date: (forecast.decision_timestamp.date_naive() - Duration::days(1))
+                .to_string(),
+            evidence_days: 10,
+            raw_episode_count: 2_400,
+            effective_training_episode_count: 2_000,
+            thinning_policy_version: "SYMBOL_SIDE_DISTANCE_60_SECOND_BUCKET_V1".to_owned(),
+            episode_count: 2_000,
+            source_database_sha256: "0".repeat(64),
+            bins,
+        };
+        attach_barrier_hazard_challenger(&mut forecast, &artifact).unwrap();
+        let surface = forecast.barrier_surface.as_ref().unwrap();
+        assert!(surface.barriers.iter().all(|barrier| {
+            let challenger = barrier.challenger.as_ref().expect("challenger");
+            challenger.probabilities.iter().all(|item| {
+                item.probability_touch >= item.probability_terminal_cross
+                    && (0.0..=1.0).contains(&item.probability_touch)
+            })
+        }));
+        let near_down = surface
+            .barriers
+            .iter()
+            .find(|barrier| {
+                barrier.side == BarrierSide::Downside
+                    && (barrier.normalized_distance - 0.5).abs() < f64::EPSILON
+            })
+            .unwrap();
+        let analytical_terminal = near_down.probabilities[0].probability_terminal_cross;
+        let challenger_terminal =
+            near_down.challenger.as_ref().unwrap().probabilities[0].probability_terminal_cross;
+        assert!(analytical_terminal > 0.0);
+        assert_eq!(challenger_terminal, 0.0);
     }
 }

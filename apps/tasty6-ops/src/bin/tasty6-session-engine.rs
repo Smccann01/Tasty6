@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -29,7 +30,9 @@ use tasty6_options::{
     ForecastCompatibilityPolicy, ForecastCompatibilitySummary, ForecastFit, GreekExposure,
     GreekScenario, LegSide, ModelAuthority, OptionAnalyticsSnapshot, OptionModelPolicy,
     OptionQuote, OptionRight, PriceEffect, ScenarioPath, ScenarioSet, ScenarioStep,
-    SpreadCandidate, SpreadEvaluation, SpreadGenerationConfig, SpreadKind,
+    SpreadCandidate, SpreadEvaluation, SpreadGenerationConfig, SpreadKind, STRATEGY_PLAYBOOK,
+    MarketMatchSnapshot, MatchArchetype, MatchIvRegime, MatchRun, MatchTrigger,
+    SensorHysteresis, SensorInputs, observe_sensor, select_strategy,
     StrategyOpportunityUiView, TradeDirection, TradeQualificationInput, TradeQualificationPolicy,
     apply_barrier_calibration, apply_forecast_cycle, assess_forecast_compatibility,
     evaluate_spreads, generate_spreads, model_option_scenario, project_contracts_for_ui,
@@ -40,9 +43,9 @@ use tasty6_platform::{
     PerformanceMode, PerformanceMonitor, format_accelerator_status, probe_accelerator_maybe_skipped,
 };
 use tasty6_positions::{
-    ExecutionInstruction, ExitTrigger, ManagedPosition, ManagerAction, MarkHealth, PositionManager,
-    PositionMark, PositionPolicy, PositionStatus, PositionUpdate, ProtectionExitReason,
-    ReturnReference, simulated_position_from_fill,
+    ExecutionInstruction, ExitTrigger, IntelWave, LegMark, LegPhase, ManagedPosition,
+    ManagerAction, MarkHealth, PositionManager, PositionMark, PositionPolicy, PositionStatus,
+    PositionUpdate, ProtectionExitReason, ReturnReference, simulated_position_from_fill,
 };
 use tasty6_prediction::{
     BaselineModel, BaselinePrediction, PredictionConfig, PriceSample, evaluate_baselines,
@@ -78,16 +81,17 @@ use tasty6_wave::{
     MagazineFreshnessPolicy, MagazineSnapshot, OiLandscape, OiLandscapePolicy, OiStrike,
     OptionFlowFeatures, RemainingExcursionCurve, StagedCandidate, TradeLearnerActivation,
     UnderlyingFeatures, WAVE_AUTHORITY, WaveActivation, WaveEvaluation, WaveForecast, WaveHealth,
-    WaveManagerAction, WaveManagerInput, WaveManagerPolicy, action_snapshot_id,
-    activation_blocks_structure, allocate_focus, arm_candidate, build_oi_landscape, decide_fire,
-    manage_wave_position, score_action, validate_fast_wave_activation,
-    validate_trade_learner_activation, validate_wave_activation,
+    WaveManagerInput, WaveManagerPolicy, action_snapshot_id, activation_blocks_structure,
+    allocate_focus, arm_candidate, build_oi_landscape, decide_fire, manage_wave_position,
+    score_action, validate_fast_wave_activation, validate_trade_learner_activation,
+    validate_wave_activation,
 };
 
 const BUILTIN_MOVER_UNIVERSE: &str = include_str!("../../../../config/mover-universe.txt");
 const PRICE_HISTORY_SECONDS: i64 = 900;
 const MAX_RECORDS_PER_PROCESSING_SLICE: u64 = 2_000;
 const MAX_PROCESSING_SLICE: Duration = Duration::from_millis(100);
+const FAST_SCANNER_WORKERS: usize = 4;
 const WARM_CHECKPOINT_MAGIC: &[u8; 8] = b"T6WARM01";
 const WARM_CHECKPOINT_SCHEMA_VERSION: u16 = 1;
 const MAX_WARM_CHECKPOINT_BYTES: usize = 256 * 1024 * 1024;
@@ -403,6 +407,13 @@ struct Arguments {
     /// Skip Vulkan/wgpu probe. Default true until the weekday runner has exercised GPU startup.
     #[arg(long, default_value_t = true)]
     skip_gpu_probe: bool,
+    /// Compact JSONL of two-clock heart transitions. Observation only; no fire or broker authority.
+    #[arg(long)]
+    debug_heart: Option<PathBuf>,
+    /// Treat each journal event timestamp as "now" so a recorded regular-session tape can
+    /// exercise magazine, hot, and SIM without wall-clock staleness. Do not use on a live session.
+    #[arg(long, default_value_t = false)]
+    debug_event_clock: bool,
 }
 
 const LIVE_OPTION_HISTORY_LIMIT: usize = 512;
@@ -426,7 +437,8 @@ const UI_RECOVERY_MOVER_WINDOW_SECONDS: i64 = 600;
 
 const OPERATING_POLICY_BUNDLE_VERSION: &str =
     "TASTY6_OPERATING_POLICY_BUNDLE_V5_ONE_SHOT_LOSS_PROTECTION";
-const SIM_EXECUTION_POLICY_VERSION: &str = "TASTY6_SIM_FAST_DIRECTIONAL_POLICY_V5";
+const SIM_EXECUTION_POLICY_VERSION: &str = "TASTY6_SIM_FAST_DIRECTIONAL_POLICY_V6_SESSION_UNCAPPED";
+const SIM_MAXIMUM_DAILY_SELECTED_ORDERS: u64 = 10_000;
 const POSITION_POLICY_VERSION: &str = "TASTY6_POSITION_POLICY_LOSS_PROTECTION_V3";
 const FORECAST_TRADE_POLICY_VERSION: &str =
     "TASTY6_FORECAST_TRADE_POLICY_V4_ONE_SHOT_LOSS_PROTECTION";
@@ -482,10 +494,10 @@ impl Default for SimExecutionPolicy {
             minimum_liquidity_score: 40.0,
             maximum_fill_uncertainty_bps: 1_500,
             maximum_candidate_loss_micros: 500_000_000,
-            maximum_total_defined_risk_micros: 2_000_000_000,
-            maximum_open_positions: 5,
-            maximum_daily_selected_orders: 12,
-            maximum_daily_loss_micros: 500_000_000,
+            maximum_total_defined_risk_micros: 10_000_000_000,
+            maximum_open_positions: 20,
+            maximum_daily_selected_orders: SIM_MAXIMUM_DAILY_SELECTED_ORDERS,
+            maximum_daily_loss_micros: 10_000_000_000,
             symbol_cooldown_seconds: 900,
             minimum_entry_stop_headroom_return_on_risk: default_entry_stop_headroom_return_on_risk(
             ),
@@ -564,11 +576,10 @@ impl SimTeacherState {
     }
 
     fn avoids_structure(&self, symbol: &str, kind: SpreadKind, now: DateTime<Utc>) -> bool {
-        let label = spread_kind_label(kind);
         self.lessons.iter().any(|lesson| {
             teacher_lesson_live(lesson, now)
                 && lesson.kind == "AVOID_STRUCTURE"
-                && lesson.structure.as_deref() == Some(label)
+                && structure_token_matches(lesson.structure.as_deref(), kind)
                 && lesson.symbol.as_deref().is_none_or(|bound| bound == symbol)
         })
     }
@@ -601,6 +612,12 @@ impl SimTeacherState {
             .collect()
     }
 
+    fn prefers_kind(&self, symbol: &str, kind: SpreadKind, now: DateTime<Utc>) -> bool {
+        self.preferred_structures(symbol, now)
+            .iter()
+            .any(|token| structure_token_matches(Some(token), kind))
+    }
+
     fn seek_bonus(&self, symbol: &str, item: &SpreadEvaluation, now: DateTime<Utc>) -> f64 {
         self.lessons
             .iter()
@@ -613,9 +630,10 @@ impl SimTeacherState {
                 });
                 match lesson.kind.as_str() {
                     "SEEK_STRUCTURE"
-                        if lesson.structure.as_deref()
-                            == Some(spread_kind_label(item.candidate.kind))
-                            && lesson.symbol.as_deref().is_none_or(|bound| bound == symbol) =>
+                        if structure_token_matches(
+                            lesson.structure.as_deref(),
+                            item.candidate.kind,
+                        ) && lesson.symbol.as_deref().is_none_or(|bound| bound == symbol) =>
                     {
                         Some(weight.clamp(0.1, 1.0))
                     }
@@ -635,7 +653,22 @@ fn teacher_lesson_live(lesson: &SimTeacherLesson, now: DateTime<Utc>) -> bool {
 }
 
 const fn credit_structure(kind: SpreadKind) -> bool {
-    matches!(kind, SpreadKind::BullPutCredit | SpreadKind::BearCallCredit)
+    kind.is_credit()
+}
+
+fn live_enabled_spread_kinds() -> Vec<SpreadKind> {
+    vec![
+        SpreadKind::BullCallDebit,
+        SpreadKind::BullPutCredit,
+        SpreadKind::BearPutDebit,
+        SpreadKind::BearCallCredit,
+        SpreadKind::CallCalendarDebit,
+        SpreadKind::PutCalendarDebit,
+        SpreadKind::IronCondor,
+        SpreadKind::IronButterfly,
+        SpreadKind::CallButterfly,
+        SpreadKind::PutButterfly,
+    ]
 }
 
 impl Default for ForecastTradePolicy {
@@ -959,6 +992,11 @@ struct FastWarmProjection {
     timings: OptionPassTimings,
 }
 
+struct FastWarmJob {
+    symbols: BTreeSet<String>,
+    handle: std::thread::JoinHandle<Result<FastWarmOutput>>,
+}
+
 struct FastWarmOutput {
     magazine: MagazineSnapshot,
     entries: BTreeMap<String, FastMagazineEntry>,
@@ -1100,12 +1138,13 @@ struct FastEntryRuntime {
     flows: BTreeMap<String, VecDeque<FastFlowBucket>>,
     decisions: VecDeque<FastRuntimeDecision>,
     fired_waves: BTreeSet<String>,
+    last_range_attempt: BTreeMap<String, DateTime<Utc>>,
     fire_decisions: u64,
     sim_submissions: u64,
     shadow_eligible: u64,
     last_decision_latency_ms: Option<i64>,
     latency: FastEntryLatencyMetrics,
-    warm_job: Option<std::thread::JoinHandle<Result<FastWarmOutput>>>,
+    warm_jobs: Vec<FastWarmJob>,
     warm_failures: u64,
     latest_evidence: Vec<SimulationEvidence>,
     warm_projections: BTreeMap<String, FastWarmProjection>,
@@ -1116,6 +1155,7 @@ struct FastEntryRuntime {
     action_scores: BTreeMap<String, ActionScore>,
     focus: Option<FocusAllocation>,
     oi_landscapes: BTreeMap<String, OiLandscape>,
+    sensor_memory: BTreeMap<String, SensorHysteresis>,
     decision_trace_reducer: DecisionTraceReducer,
     decision_traces: Vec<DecisionTraceView>,
     decision_trace_signatures: BTreeMap<String, [u8; 32]>,
@@ -1136,12 +1176,13 @@ impl Default for FastEntryRuntime {
             flows: BTreeMap::new(),
             decisions: VecDeque::with_capacity(FAST_WAVE_DECISION_HISTORY_LIMIT),
             fired_waves: BTreeSet::new(),
+            last_range_attempt: BTreeMap::new(),
             fire_decisions: 0,
             sim_submissions: 0,
             shadow_eligible: 0,
             last_decision_latency_ms: None,
             latency: FastEntryLatencyMetrics::default(),
-            warm_job: None,
+            warm_jobs: Vec::new(),
             warm_failures: 0,
             latest_evidence: Vec::new(),
             warm_projections: BTreeMap::new(),
@@ -1152,6 +1193,7 @@ impl Default for FastEntryRuntime {
             action_scores: BTreeMap::new(),
             focus: None,
             oi_landscapes: BTreeMap::new(),
+            sensor_memory: BTreeMap::new(),
             decision_trace_reducer: DecisionTraceReducer::default(),
             decision_traces: Vec::new(),
             decision_trace_signatures: BTreeMap::new(),
@@ -1324,6 +1366,8 @@ struct RuntimeOrderEvidence {
     trade_learning_context: Option<RuntimeTradeLearningContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     loss_protection: Option<RuntimeLossProtection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    template_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1399,6 +1443,12 @@ struct RuntimePositionEvidence {
     exit_spread_cost_micros: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     loss_protection: Option<RuntimeLossProtection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    intel_wave: Option<IntelWave>,
+    #[serde(default)]
+    wave_risk_exit: bool,
+    #[serde(default)]
+    package_breach_marks: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1483,6 +1533,8 @@ struct ResearchTradeProjection {
     exit_mark_age_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_lag_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    template_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1700,6 +1752,8 @@ struct LiveSimulationRuntime {
     #[serde(default, skip_serializing)]
     forced_reversal: bool,
     #[serde(default, skip_serializing)]
+    forced_range_condor: bool,
+    #[serde(default, skip_serializing)]
     last_rejection: Option<String>,
     #[serde(default)]
     selection_rejections: BTreeMap<String, u64>,
@@ -1766,6 +1820,7 @@ impl LiveSimulationRuntime {
             forced_trade_learning_context: None,
             forced_loss_protection: None,
             forced_reversal: false,
+            forced_range_condor: false,
             last_rejection: None,
             selection_rejections: BTreeMap::new(),
             closed_pnls: Vec::new(),
@@ -1933,13 +1988,31 @@ impl LiveSimulationRuntime {
             "OPTION_EVALUATIONS",
             u64::try_from(evaluations.len()).unwrap_or(u64::MAX),
         );
-        if self.pending_symbols.contains(symbol)
-            || self.positions.values().any(|state| {
+        let open_on_symbol = self
+            .positions
+            .values()
+            .filter(|state| {
                 state.position.symbol == symbol && state.position.status != PositionStatus::Closed
             })
+            .collect::<Vec<_>>();
+        if !self.forced_range_condor
+            && (self.pending_symbols.contains(symbol) || !open_on_symbol.is_empty())
         {
             self.record_selection_rejection("SYMBOL_ALREADY_PENDING_OR_OPEN");
             return Ok(());
+        }
+        if self.forced_range_condor {
+            let incoming = evaluations.first().map(|item| item.candidate.kind);
+            let already_same = incoming.is_some_and(|kind| {
+                let want = format!("{kind:?}").to_ascii_uppercase().replace('_', "");
+                open_on_symbol.iter().any(|state| {
+                    state.position.structure.replace('_', "") == want
+                })
+            });
+            if already_same {
+                self.record_selection_rejection("SYMBOL_ALREADY_PENDING_OR_OPEN");
+                return Ok(());
+            }
         }
         let Some(at) = self.last_market_at else {
             self.record_selection_rejection("MARKET_TIME_UNAVAILABLE");
@@ -1979,6 +2052,7 @@ impl LiveSimulationRuntime {
             .map(|state| state.position.maximum_loss_micros)
             .sum::<i64>();
         if !self.forced_reversal
+            && !self.forced_range_condor
             && self.last_selected_at.get(symbol).is_some_and(|prior| {
                 at - *prior < ChronoDuration::seconds(self.execution_policy.symbol_cooldown_seconds)
             })
@@ -2032,12 +2106,14 @@ impl LiveSimulationRuntime {
                 evaluation.probability_target - evaluation.probability_stop < edge
             }) {
                 Some("TEACHER_TARGET_EDGE_BELOW")
-            } else if evaluation.expected_pnl_micros
-                <= self.execution_policy.minimum_expected_pnl_micros
+            } else if !self.forced_range_condor
+                && evaluation.expected_pnl_micros
+                    <= self.execution_policy.minimum_expected_pnl_micros
             {
                 Some("NON_POSITIVE_EXPECTED_PNL")
-            } else if evaluation.expected_return_on_risk
-                < self.execution_policy.minimum_return_on_risk
+            } else if !self.forced_range_condor
+                && evaluation.expected_return_on_risk
+                    < self.execution_policy.minimum_return_on_risk
             {
                 Some("EXPECTED_RETURN_ON_RISK_BELOW_LIMIT")
             } else if evaluation.candidate.max_loss_micros
@@ -2048,6 +2124,8 @@ impl LiveSimulationRuntime {
                 > self.execution_policy.maximum_total_defined_risk_micros
             {
                 Some("PORTFOLIO_DEFINED_RISK_LIMIT_REACHED")
+            } else if credit_fraction_below_template(&evaluation.candidate) {
+                Some("CREDIT_FRACTION_BELOW_TEMPLATE")
             } else if evaluation.candidate.liquidity_score
                 < self.execution_policy.minimum_liquidity_score
             {
@@ -2082,14 +2160,13 @@ impl LiveSimulationRuntime {
                 self.record_selection_rejection("TEACHER_PREFER_CREDIT");
             }
         }
-        let preferred = self.teacher.preferred_structures(symbol, at);
-        if !preferred.is_empty()
+        if !self.teacher.preferred_structures(symbol, at).is_empty()
             && eligible
                 .iter()
-                .any(|item| preferred.contains(&spread_kind_label(item.candidate.kind)))
+                .any(|item| self.teacher.prefers_kind(symbol, item.candidate.kind, at))
         {
             let before = eligible.len();
-            eligible.retain(|item| preferred.contains(&spread_kind_label(item.candidate.kind)));
+            eligible.retain(|item| self.teacher.prefers_kind(symbol, item.candidate.kind, at));
             for _ in 0..before.saturating_sub(eligible.len()) {
                 self.record_selection_rejection("TEACHER_PREFER_STRUCTURE");
             }
@@ -2154,7 +2231,9 @@ impl LiveSimulationRuntime {
             + self
                 .execution_policy
                 .minimum_entry_stop_headroom_return_on_risk;
-        if immediate_return_on_risk <= required_entry_return_on_risk {
+        if !self.forced_range_condor
+            && immediate_return_on_risk <= required_entry_return_on_risk
+        {
             self.record_selection_rejection("ENTRY_STOP_HEADROOM_BELOW_LIMIT");
             return Ok(());
         }
@@ -2164,7 +2243,7 @@ impl LiveSimulationRuntime {
             at,
             1,
             limit,
-            5_000,
+            15_000,
             "conservative_natural_side_live_sim_v1",
         );
         let order_id = request.order_id;
@@ -2181,6 +2260,7 @@ impl LiveSimulationRuntime {
             RuntimeOrderEvidence {
                 symbol: symbol.to_owned(),
                 candidate: selected.candidate.clone(),
+                template_id: playbook_template_id(selected.candidate.kind),
                 evaluation: selected,
                 events: Vec::new(),
                 horizon_seconds,
@@ -2275,10 +2355,11 @@ impl LiveSimulationRuntime {
         if self.audit_backpressure_paused {
             reasons.push("AUDIT_BACKPRESSURE_PAUSED_NEW_ENTRIES".to_owned());
         }
-        if self.pending_symbols.contains(symbol)
-            || open_positions
-                .iter()
-                .any(|state| state.position.symbol == symbol)
+        if !self.forced_range_condor
+            && (self.pending_symbols.contains(symbol)
+                || open_positions
+                    .iter()
+                    .any(|state| state.position.symbol == symbol))
         {
             reasons.push("SYMBOL_ALREADY_PENDING_OR_OPEN".to_owned());
         }
@@ -2445,7 +2526,7 @@ impl LiveSimulationRuntime {
                 at,
                 1,
                 limit,
-                5_000,
+                15_000,
                 "counterfactual_conservative_natural_side_v1",
             );
             let order_id = request.order_id;
@@ -2593,7 +2674,7 @@ impl LiveSimulationRuntime {
                 continue;
             }
             let age_ms = (at - source_timestamp).num_milliseconds();
-            let health = if (0..=2_000).contains(&age_ms) {
+            let health = if (0..=8_000).contains(&age_ms) {
                 MarkHealth::Healthy
             } else {
                 MarkHealth::Stale
@@ -2613,6 +2694,13 @@ impl LiveSimulationRuntime {
                 portfolio_risk_exit: false,
                 protection_exit: None,
                 confirm_stop: true,
+                legs: Vec::new(),
+                continuation_intact: false,
+                split_capacity_available: false,
+                intel_wave: None,
+                long_strike_micros: None,
+                short_strike_micros: None,
+                wave_risk_exit: false,
             })?;
             let state = self
                 .counterfactual
@@ -2864,26 +2952,15 @@ impl LiveSimulationRuntime {
         trigger: &HotTrigger,
         forecast: Option<&WaveForecast>,
     ) -> Result<Vec<String>> {
-        let released = trigger
-            .reason_codes
-            .iter()
-            .any(|reason| reason == "TRIGGER_RELEASED");
-        let mut position_ids = self
-            .positions
-            .iter()
-            .filter(|(_, state)| {
-                state.position.status != PositionStatus::Closed
-                    && state.wave_id.is_some()
-                    && state.position.symbol == trigger.symbol
-                    && released
-            })
-            .map(|(position_id, _)| position_id.clone())
-            .collect::<Vec<_>>();
+        // TRIGGER_RELEASED only resets the ignition detector. Open SIM positions stay
+        // under the position manager, one-shot loss protection, and compiled stops.
+        let mut position_ids = Vec::new();
         if let Some(forecast) = forecast {
             let continuation = forecast.continuation_at(30).unwrap_or_default();
             let reversal = WaveForecast::probability_at(&forecast.reversal, 30).unwrap_or_default();
             let exhaustion =
                 WaveForecast::probability_at(&forecast.exhaustion, 30).unwrap_or_default();
+            let mut intel_updates = Vec::new();
             for (position_id, state) in &self.positions {
                 let Some(wave_id) = state.wave_id else {
                     continue;
@@ -2928,15 +3005,33 @@ impl LiveSimulationRuntime {
                     },
                     &WaveManagerPolicy::default(),
                 )?;
-                if decision.action == WaveManagerAction::Exit {
+                intel_updates.push((
+                    position_id.clone(),
+                    IntelWave {
+                        continuation,
+                        remaining_mfe_bps: forecast.expected_remaining_mfe_bps,
+                        reversal,
+                        exhaustion,
+                        regime_intact: health.regime_intact,
+                        risk_exit: decision.risk_exit,
+                    },
+                    decision.risk_exit,
+                ));
+                if decision.risk_exit {
                     position_ids.push(position_id.clone());
+                }
+            }
+            for (position_id, intel_wave, risk_exit) in intel_updates {
+                if let Some(runtime) = self.positions.get_mut(&position_id) {
+                    runtime.intel_wave = Some(intel_wave);
+                    runtime.wave_risk_exit = risk_exit;
                 }
             }
         }
         for position_id in &position_ids {
             self.forced_position_ids.insert(position_id.clone());
         }
-        if !position_ids.is_empty() {
+        if !position_ids.is_empty() || forecast.is_some() {
             self.mark_open_positions(trigger.observed_at)?;
             self.forced_position_ids.retain(|position_id| {
                 self.positions
@@ -2960,6 +3055,7 @@ impl LiveSimulationRuntime {
             .iter()
             .find(|(_, state)| {
                 state.position.status != PositionStatus::Closed
+                    && state.position.leg_phase != LegPhase::ResidualLong
                     && state.position.symbol == trigger.symbol
                     && state
                         .structure_kind
@@ -3110,7 +3206,12 @@ impl LiveSimulationRuntime {
                 OrderState::Rejected | OrderState::Cancelled | OrderState::Expired
             ) {
                 let loss_protection = order.loss_protection.clone();
-                self.pending_symbols.remove(&order.symbol);
+                let symbol = order.symbol.clone();
+                self.pending_symbols.remove(&symbol);
+                self.last_selected_at.remove(&symbol);
+                if execution.filled_quantity == 0 {
+                    self.selected_orders = self.selected_orders.saturating_sub(1);
+                }
                 if let Some(protection) = loss_protection.as_ref() {
                     self.settle_loss_protection_reversal(protection, false);
                 }
@@ -3124,35 +3225,28 @@ impl LiveSimulationRuntime {
                 .last()
                 .map_or_else(Utc::now, |event| event.occurred_at);
             let trade = &self.forecast_trade_policy;
-            let hold = if order.wave_id.is_some() {
+            let hold = if order.loss_protection.is_some() {
+                forecast_hold_seconds(order.horizon_seconds, trade).max(600)
+            } else if order.wave_id.is_some() {
                 forecast_hold_seconds(order.horizon_seconds, trade).min(600)
             } else {
                 forecast_hold_seconds(order.horizon_seconds, trade)
             };
-            let policy = PositionPolicy {
-                policy_version: FORECAST_TRADE_POLICY_VERSION.to_owned(),
-                profit_target_return_on_risk: Some(trade.profit_target_return_on_risk),
-                stop_loss_return_on_risk: Some(trade.stop_loss_return_on_risk),
-                stop_return_reference: ReturnReference::EntryLiquidation,
-                absolute_stop_loss_return_on_risk: Some(FORECAST_ABSOLUTE_STOP_LOSS_RETURN_ON_RISK),
-                invalidation: None,
-                time_exit_at: Some(opened_at + ChronoDuration::seconds(hold)),
-                expiration_exit_at: (hold < trade.hold_ceiling_seconds).then_some(
-                    opened_at
-                        + ChronoDuration::seconds(if order.wave_id.is_some() {
-                            600
-                        } else {
-                            trade.hold_ceiling_seconds
-                        }),
-                ),
-                maximum_mark_age_ms: 2_000,
-            };
+            let policy = position_policy_for_candidate(
+                trade,
+                &order.candidate,
+                opened_at,
+                hold,
+            );
             let mut position = simulated_position_from_fill(
                 &execution,
                 &order.candidate,
                 opened_at,
                 &policy.policy_version,
             )?;
+            if let Some(template_id) = order.template_id.clone() {
+                position.template_id = Some(template_id);
+            }
             let (initial_close_cash_flow, _) = position_close_cash_flow(&position, &self.quotes)
                 .context("filled SIM position has no conservative entry-liquidation mark")?;
             let initial_pnl = position
@@ -3194,6 +3288,9 @@ impl LiveSimulationRuntime {
                     wave_id: order.wave_id,
                     exit_spread_cost_micros: None,
                     loss_protection: filled_loss_protection,
+                    intel_wave: None,
+                    wave_risk_exit: false,
+                    package_breach_marks: 0,
                 },
             );
             self.pending_symbols.remove(&order.symbol);
@@ -3251,7 +3348,7 @@ impl LiveSimulationRuntime {
                 continue;
             }
             let age_ms = (at - source_timestamp).num_milliseconds();
-            let health = if (0..=2_000).contains(&age_ms) {
+            let health = if (0..=8_000).contains(&age_ms) {
                 MarkHealth::Healthy
             } else {
                 MarkHealth::Stale
@@ -3276,13 +3373,28 @@ impl LiveSimulationRuntime {
                     .positions
                     .get_mut(&position_id)
                     .context("runtime position disappeared during mark")?;
+                let protection_owns_exit =
+                    state.loss_protection.as_ref().is_some_and(|protection| {
+                        protection.generation == 0
+                            && protection.reversals_used < protection.maximum_reversals
+                            && matches!(
+                                protection.state,
+                                LossProtectionState::Primed
+                                    | LossProtectionState::LossWatch
+                                    | LossProtectionState::Eligible
+                            )
+                    });
                 let signal_valid = if !forecast_invalid {
                     state.forecast_valid_seen = true;
                     state.invalid_forecast_marks = 0;
                     Some(true)
-                } else if in_invalidation_grace || !state.forecast_valid_seen {
-                    // Grace, and a never-reconfirmed forecast, leave the thesis to stop/target/time.
-                    // Invalidation only arms after a post-fill valid mark, then a later flip.
+                } else if in_invalidation_grace
+                    || !state.forecast_valid_seen
+                    || protection_owns_exit
+                {
+                    // Grace, a never-reconfirmed forecast, and a primed one-shot reversal leave
+                    // the thesis to stop / reversal / time. Invalidation only arms after a
+                    // post-fill valid mark, then a later flip, when protection is not in charge.
                     state.invalid_forecast_marks = 0;
                     Some(true)
                 } else {
@@ -3292,6 +3404,17 @@ impl LiveSimulationRuntime {
                     } else {
                         Some(true)
                     }
+                };
+                let package_breach = package_short_breached(&state.position, underlying_price_micros);
+                if health == MarkHealth::Healthy && package_breach {
+                    state.package_breach_marks = state.package_breach_marks.saturating_add(1);
+                } else if !package_breach {
+                    state.package_breach_marks = 0;
+                }
+                let signal_valid = if state.package_breach_marks >= 2 {
+                    Some(false)
+                } else {
+                    signal_valid
                 };
                 let stop_return_on_risk = match state.policy.stop_return_reference {
                     ReturnReference::TotalAfterCost => Some(return_on_risk),
@@ -3367,6 +3490,19 @@ impl LiveSimulationRuntime {
             let protection_exit = requested_protection_exit
                 .or(recovery_exit.then_some(ProtectionExitReason::ChainRecovery));
             let force_close = externally_forced || recovery_exit;
+            let split_capacity_available = self
+                .selected_orders
+                .saturating_add(self.reserved_loss_protection_orders())
+                .saturating_add(2)
+                <= self.execution_policy.maximum_daily_selected_orders
+                && position.leg_phase == LegPhase::Vertical
+                && position.legs.len() == 2
+                && !position.split_attempted;
+            let continuation_intact = self
+                .positions
+                .get(&position_id)
+                .is_some_and(|state| state.wave_id.is_some() && !externally_forced);
+            let legs = position_leg_marks(&position, &self.quotes, at).unwrap_or_default();
             let mark = PositionMark {
                 position_id: position_id.clone(),
                 snapshot_id: SnapshotId::derived(&format!("position-mark/{position_id}/{at}")),
@@ -3380,8 +3516,58 @@ impl LiveSimulationRuntime {
                 portfolio_risk_exit: force_close && protection_exit.is_none(),
                 protection_exit,
                 confirm_stop,
+                legs,
+                continuation_intact,
+                split_capacity_available,
+                intel_wave: self
+                    .positions
+                    .get(&position_id)
+                    .and_then(|state| state.intel_wave.clone()),
+                long_strike_micros: position
+                    .legs
+                    .iter()
+                    .find(|leg| leg.side == LegSide::Long)
+                    .map(|leg| leg.strike_micros),
+                short_strike_micros: position
+                    .legs
+                    .iter()
+                    .find(|leg| leg.side == LegSide::Short)
+                    .map(|leg| leg.strike_micros),
+                wave_risk_exit: self
+                    .positions
+                    .get(&position_id)
+                    .is_some_and(|state| state.wave_risk_exit),
             };
-            let update = self.manager.apply_mark(mark)?;
+            let mut update = self.manager.apply_mark(mark.clone())?;
+            if update.decision.action == ManagerAction::CloseShortKeepLong {
+                let long_mark = update
+                    .mark
+                    .legs
+                    .iter()
+                    .find(|leg| leg.side == LegSide::Long)
+                    .map(|leg| leg.liquidation_value_micros);
+                let short_close_cash = update
+                    .mark
+                    .legs
+                    .iter()
+                    .find(|leg| leg.side == LegSide::Short)
+                    .map(|leg| leg.liquidation_value_micros);
+                if let (Some(long_mark), Some(short_close_cash)) = (long_mark, short_close_cash)
+                    && let Ok(residual) = self.manager.lift_short_to_residual(
+                        &position_id,
+                        short_close_cash,
+                        long_mark,
+                    )
+                {
+                    update.position = residual;
+                    self.selected_orders = self.selected_orders.saturating_add(1);
+                    self.increment_funnel("SHORT_LIFT_RESIDUAL_LONG", 1);
+                    if let Some(state) = self.positions.get_mut(&position_id) {
+                        state.loss_protection = None;
+                        state.structure_kind = None;
+                    }
+                }
+            }
             let was_open = position.status != PositionStatus::Closed;
             let prior_status = position.status;
             let ui_mark = position_mark_ui(&update);
@@ -3570,6 +3756,9 @@ impl LiveSimulationRuntime {
                     || position.structure.clone(),
                     |order| spread_kind_label(order.candidate.kind).to_owned(),
                 );
+                let template_id = position.template_id.clone().or_else(|| {
+                    order.and_then(|item| item.template_id.clone())
+                });
                 Ok(ResearchTradeProjection {
                     trade_id: position.position_id.clone(),
                     trading_date: self.trading_date.to_string(),
@@ -3663,6 +3852,7 @@ impl LiveSimulationRuntime {
                             .num_milliseconds()
                             .max(0)
                     }),
+                    template_id,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -3725,6 +3915,7 @@ impl LiveSimulationRuntime {
             .filter(|trade| trade.status == "CLOSED")
             .collect::<Vec<_>>();
         let mut exit_causes = BTreeMap::<String, (u64, i64)>::new();
+        let mut templates = BTreeMap::<String, (u64, i64)>::new();
         let mut friction_buckets = BTreeMap::<&'static str, (u64, i64)>::new();
         let mut friction_available = 0_u64;
         for trade in &closed {
@@ -3737,6 +3928,13 @@ impl LiveSimulationRuntime {
             let cause_entry = exit_causes.entry(cause).or_default();
             cause_entry.0 = cause_entry.0.saturating_add(1);
             cause_entry.1 = cause_entry.1.saturating_add(pnl);
+            let template_key = trade
+                .template_id
+                .clone()
+                .unwrap_or_else(|| trade.structure.clone());
+            let template_entry = templates.entry(template_key).or_default();
+            template_entry.0 = template_entry.0.saturating_add(1);
+            template_entry.1 = template_entry.1.saturating_add(pnl);
             if let Some(friction) = trade.entry_liquidation_return_on_risk {
                 friction_available = friction_available.saturating_add(1);
                 let bucket = if friction <= -0.20 {
@@ -3836,6 +4034,12 @@ impl LiveSimulationRuntime {
             "authority": "OBSERVED_SIM_TRADE_EVIDENCE",
             "completedTrades": completed,
             "byExitCause": exit_causes,
+            "byTemplate": templates
+                .into_iter()
+                .map(|(template_id, (trades, pnl))| {
+                    json!({"templateId": template_id, "trades": trades, "totalPnlMicros": pnl})
+                })
+                .collect::<Vec<_>>(),
             "entryFriction": {
                 "availableTrades": friction_available,
                 "missingTrades": missing_friction,
@@ -4163,6 +4367,7 @@ impl LiveOptionSurfaces {
                 ask_micros: dollars_to_micros(ask)?,
                 multiplier: 100,
                 liquidity_score: live_liquidity_score(bid, ask),
+                delta: Some(snapshot.delta).filter(|value| value.is_finite()),
             });
             snapshots.insert(symbol.clone(), snapshot);
         }
@@ -4207,8 +4412,9 @@ impl LiveOptionSurfaces {
                     entry_fee_micros_per_leg: LIVE_OPTION_ENTRY_FEE_MICROS,
                     exit_fee_micros_per_leg: LIVE_OPTION_EXIT_FEE_MICROS,
                     maximum_candidates: 128,
-                    generator_version: "live_vertical_generator_v1".to_owned(),
+                    generator_version: "live_structure_generator_v2".to_owned(),
                     cost_policy_version: "live_read_only_quote_costs_v1".to_owned(),
+                    underlying_price_micros: dollars_to_micros(projection.underlying_price).ok(),
                 },
             )
             .unwrap_or_else(|_| CandidateGenerationResult {
@@ -4228,12 +4434,7 @@ impl LiveOptionSurfaces {
             snapshot_id,
             &quotes,
             &SpreadGenerationConfig {
-                enabled_kinds: vec![
-                    SpreadKind::BullCallDebit,
-                    SpreadKind::BullPutCredit,
-                    SpreadKind::BearPutDebit,
-                    SpreadKind::BearCallCredit,
-                ],
+                enabled_kinds: live_enabled_spread_kinds(),
                 maximum_width_micros: 10_000_000,
                 maximum_loss_micros: 1_000_000_000,
                 maximum_leg_quote_width_micros: 2_000_000,
@@ -4241,8 +4442,9 @@ impl LiveOptionSurfaces {
                 entry_fee_micros_per_leg: LIVE_OPTION_ENTRY_FEE_MICROS,
                 exit_fee_micros_per_leg: LIVE_OPTION_EXIT_FEE_MICROS,
                 maximum_candidates: 128,
-                generator_version: "live_vertical_generator_v1".to_owned(),
+                generator_version: "live_structure_generator_v2".to_owned(),
                 cost_policy_version: "live_read_only_quote_costs_v1".to_owned(),
+                underlying_price_micros: dollars_to_micros(projection.underlying_price).ok(),
             },
         )
         .unwrap_or_else(|_| CandidateGenerationResult {
@@ -4338,18 +4540,26 @@ impl LiveOptionSurfaces {
             .filter(|candidate| spread_wave_direction(candidate.kind) == WaveDirection::Down)
             .cloned()
             .collect::<Vec<_>>();
-        let mut fast_spread_evaluations =
-            evaluate_spreads(&fast_up_candidates, &fast_up_scenario_set, &exit_policy)
-                .unwrap_or_else(|error| {
-                    eprintln!("FAST_UP_SPREAD_EVALUATION_FAILED: {error}");
-                    Vec::new()
-                });
+        let magazine_exit_policy = fast_magazine_exit_policy(projection);
+        let mut fast_spread_evaluations = evaluate_spreads(
+            &fast_up_candidates,
+            &fast_up_scenario_set,
+            &magazine_exit_policy,
+        )
+        .unwrap_or_else(|error| {
+            eprintln!("FAST_UP_SPREAD_EVALUATION_FAILED: {error}");
+            Vec::new()
+        });
         fast_spread_evaluations.extend(
-            evaluate_spreads(&fast_down_candidates, &fast_down_scenario_set, &exit_policy)
-                .unwrap_or_else(|error| {
-                    eprintln!("FAST_DOWN_SPREAD_EVALUATION_FAILED: {error}");
-                    Vec::new()
-                }),
+            evaluate_spreads(
+                &fast_down_candidates,
+                &fast_down_scenario_set,
+                &magazine_exit_policy,
+            )
+            .unwrap_or_else(|error| {
+                eprintln!("FAST_DOWN_SPREAD_EVALUATION_FAILED: {error}");
+                Vec::new()
+            }),
         );
         let separately_evaluated_counterfactuals =
             if forecast_accepted && compatibility_policy.mode == CompatibilityGateMode::Hard {
@@ -4683,6 +4893,9 @@ struct SessionEngine {
     projection_writer: ProjectionWriter,
     projection_generation: u64,
     dirty: bool,
+    debug_event_clock: bool,
+    heart_jsonl: Option<BufWriter<fs::File>>,
+    last_heart_signature: Option<[u8; 32]>,
 }
 
 impl SessionEngine {
@@ -4921,7 +5134,18 @@ impl SessionEngine {
             projection_writer: ProjectionWriter::default(),
             projection_generation: 0,
             dirty: false,
+            debug_event_clock: arguments.debug_event_clock,
+            heart_jsonl: open_heart_jsonl(arguments.debug_heart.as_deref())?,
+            last_heart_signature: None,
         })
+    }
+
+    fn clock(&self, event_ts: DateTime<Utc>) -> DateTime<Utc> {
+        if self.debug_event_clock {
+            event_ts
+        } else {
+            Utc::now()
+        }
     }
 
     fn effective_publish_interval(&self, configured_ms: u64, now: DateTime<Utc>) -> Duration {
@@ -5120,9 +5344,7 @@ impl SessionEngine {
         if checkpoint.schema_version != WARM_CHECKPOINT_SCHEMA_VERSION {
             bail!("warm checkpoint contains mismatched data")
         }
-        if checkpoint.code_version != self.code_version
-            || checkpoint.runtime_config_hash != self.runtime_config_hash
-            || checkpoint.source_journal != source_journal
+        if checkpoint.source_journal != source_journal
             || checkpoint.source_device != source_device
             || checkpoint.source_inode != source_inode
             || checkpoint.primary_symbol != self.primary_symbol
@@ -5130,6 +5352,16 @@ impl SessionEngine {
             self.performance
                 .increment("warm_checkpoint_incompatible", 1);
             return Ok(None);
+        }
+        if checkpoint.code_version != self.code_version
+            || checkpoint.runtime_config_hash != self.runtime_config_hash
+        {
+            eprintln!(
+                "WARM_CHECKPOINT_CODE_DRIFT: restoring SIM book across engine binary {} -> {}",
+                checkpoint.code_version, self.code_version
+            );
+            self.performance
+                .increment("warm_checkpoint_code_drift_restored", 1);
         }
         self.snapshot_builder = checkpoint.snapshot_builder;
         self.latest_snapshot = checkpoint.latest_snapshot;
@@ -5176,36 +5408,24 @@ impl SessionEngine {
     }
 
     fn poll_fast_magazine(&mut self) -> Result<()> {
-        if self
-            .fast_entry
-            .warm_job
-            .as_ref()
-            .is_some_and(std::thread::JoinHandle::is_finished)
-        {
-            let completed = self
-                .fast_entry
-                .warm_job
-                .take()
-                .context("fast magazine worker disappeared")?
+        let jobs = std::mem::take(&mut self.fast_entry.warm_jobs);
+        let mut still = Vec::new();
+        let mut finished = Vec::new();
+        for job in jobs {
+            if job.handle.is_finished() {
+                finished.push(job);
+            } else {
+                still.push(job);
+            }
+        }
+        self.fast_entry.warm_jobs = still;
+        for job in finished {
+            match job
+                .handle
                 .join()
-                .map_err(|_| anyhow::anyhow!("fast magazine worker panicked"))?;
-            match completed {
-                Ok(output) => {
-                    self.fast_entry.entries = output.entries;
-                    self.fast_entry.protection_entries = output.protection_entries;
-                    self.fast_entry.magazine = Some(output.magazine);
-                    self.fast_entry.latest_evidence = output.evidence;
-                    for item in &self.fast_entry.latest_evidence {
-                        self.simulation.forecast_gates.insert(
-                            item.symbol.clone(),
-                            (item.forecast_accepted, item.advised_kinds.clone()),
-                        );
-                    }
-                    self.fast_entry.warm_projections = output.projections;
-                    self.fast_entry.oi_landscapes = output.oi_landscapes;
-                    self.fast_entry.warm_audit_pending = true;
-                    self.dirty = true;
-                }
+                .map_err(|_| anyhow::anyhow!("fast magazine worker panicked"))?
+            {
+                Ok(output) => self.apply_scanner_output(output),
                 Err(error) => {
                     self.fast_entry.warm_failures = self.fast_entry.warm_failures.saturating_add(1);
                     self.performance.increment("fast_magazine_build_failed", 1);
@@ -5214,6 +5434,63 @@ impl SessionEngine {
             }
         }
         Ok(())
+    }
+
+    fn apply_scanner_output(&mut self, output: FastWarmOutput) {
+        let symbols = output.projections.keys().cloned().collect::<BTreeSet<_>>();
+        if let Some(magazine) = self.fast_entry.magazine.as_mut() {
+            magazine
+                .tickets
+                .retain(|ticket| !symbols.contains(&ticket.candidate.symbol));
+            magazine
+                .blocked
+                .retain(|ticket| !symbols.contains(&ticket.candidate.symbol));
+            magazine
+                .staged
+                .retain(|ticket| !symbols.contains(&ticket.candidate.symbol));
+            magazine.tickets.extend(output.magazine.tickets);
+            magazine.blocked.extend(output.magazine.blocked);
+            magazine.staged.extend(output.magazine.staged);
+            magazine.built_at = output.magazine.built_at;
+            magazine.generation_id = output.magazine.generation_id;
+            magazine.published_at = output.magazine.published_at;
+        } else {
+            self.fast_entry.magazine = Some(output.magazine);
+        }
+        self.fast_entry
+            .entries
+            .retain(|_, entry| !symbols.contains(&entry.ticket.candidate.symbol));
+        self.fast_entry.entries.extend(output.entries);
+        self.fast_entry
+            .protection_entries
+            .retain(|_, entry| !symbols.contains(&entry.ticket.candidate.symbol));
+        for (key, entry) in output.protection_entries {
+            let cheaper = self
+                .fast_entry
+                .protection_entries
+                .get(&key)
+                .is_none_or(|existing| {
+                    entry.evaluation.candidate.max_loss_micros
+                        < existing.evaluation.candidate.max_loss_micros
+                });
+            if cheaper {
+                self.fast_entry.protection_entries.insert(key, entry);
+            }
+        }
+        self.fast_entry
+            .latest_evidence
+            .retain(|item| !symbols.contains(&item.symbol));
+        for item in &output.evidence {
+            self.simulation.forecast_gates.insert(
+                item.symbol.clone(),
+                (item.forecast_accepted, item.advised_kinds.clone()),
+            );
+        }
+        self.fast_entry.latest_evidence.extend(output.evidence);
+        self.fast_entry.warm_projections.extend(output.projections);
+        self.fast_entry.oi_landscapes.extend(output.oi_landscapes);
+        self.fast_entry.warm_audit_pending = true;
+        self.dirty = true;
     }
 
     fn record_fast_decision(&mut self, session_id: SessionId, decision: FastRuntimeDecision) {
@@ -5310,7 +5587,25 @@ impl SessionEngine {
         now: DateTime<Utc>,
     ) -> Result<()> {
         self.poll_fast_magazine()?;
-        if self.fast_entry.warm_job.is_some() {
+        let in_flight = self
+            .fast_entry
+            .warm_jobs
+            .iter()
+            .flat_map(|job| job.symbols.iter().cloned())
+            .collect::<BTreeSet<_>>();
+        let waiting = projections
+            .into_iter()
+            .filter(|projection| !in_flight.contains(&projection.symbol))
+            .collect::<Vec<_>>();
+        if waiting.is_empty() {
+            if !self.fast_entry.warm_jobs.is_empty() {
+                self.performance
+                    .increment("fast_magazine_build_coalesced", 1);
+            }
+            return Ok(());
+        }
+        let slots = FAST_SCANNER_WORKERS.saturating_sub(self.fast_entry.warm_jobs.len());
+        if slots == 0 {
             self.performance
                 .increment("fast_magazine_build_coalesced", 1);
             return Ok(());
@@ -5322,20 +5617,30 @@ impl SessionEngine {
             self.fast_entry.generation,
             now.timestamp_millis()
         ));
-        let input = FastWarmInput {
-            generation_id,
-            projections,
-            simulation: self.simulation.clone(),
-            option_surfaces: self.option_surfaces.clone(),
-            compatibility_policy: self.compatibility_policy,
-            compatibility_activation: self.compatibility_activation.clone(),
-            forecast_trade_policy: self.simulation.forecast_trade_policy.clone(),
-            wave_activation: self.wave_activation.clone(),
-            runtime_config_hash: self.runtime_config_hash.clone(),
-            consider_policy_version: self.policy_bundle.sim_execution.policy_version.clone(),
-            built_at: now,
-        };
-        self.fast_entry.warm_job = Some(std::thread::spawn(move || build_fast_magazine(input)));
+        let shards = shard_scanner_projections(waiting, slots);
+        for shard in shards {
+            let symbols = shard
+                .iter()
+                .map(|projection| projection.symbol.clone())
+                .collect::<BTreeSet<_>>();
+            let input = FastWarmInput {
+                generation_id: generation_id.clone(),
+                projections: shard,
+                simulation: self.simulation.clone(),
+                option_surfaces: self.option_surfaces.clone(),
+                compatibility_policy: self.compatibility_policy,
+                compatibility_activation: self.compatibility_activation.clone(),
+                forecast_trade_policy: self.simulation.forecast_trade_policy.clone(),
+                wave_activation: self.wave_activation.clone(),
+                runtime_config_hash: self.runtime_config_hash.clone(),
+                consider_policy_version: self.policy_bundle.sim_execution.policy_version.clone(),
+                built_at: now,
+            };
+            self.fast_entry.warm_jobs.push(FastWarmJob {
+                symbols,
+                handle: std::thread::spawn(move || build_fast_magazine(input)),
+            });
+        }
         Ok(())
     }
 
@@ -5377,6 +5682,349 @@ impl SessionEngine {
         }
         self.fast_entry.focus = Some(allocation);
         Ok(())
+    }
+
+    fn pick_brave_fast_entry(
+        &self,
+        symbol: &str,
+        direction: WaveDirection,
+        now: DateTime<Utc>,
+        allowed_kinds: &[SpreadKind],
+    ) -> Option<FastMagazineEntry> {
+        let magazine = self.fast_entry.magazine.as_ref()?;
+        let mut tickets = magazine
+            .tickets
+            .iter()
+            .filter(|ticket| {
+                ticket.candidate.symbol == symbol
+                    && ticket.candidate.direction == direction
+                    && ticket.armed_at <= now
+                    && now <= ticket.armed_until
+                    && (allowed_kinds.is_empty()
+                        || allowed_kinds.iter().any(|kind| {
+                            ticket.candidate.structure == spread_kind_label(*kind)
+                        }))
+            })
+            .collect::<Vec<_>>();
+        tickets.sort_by(|left, right| {
+            right
+                .candidate
+                .expected_net_edge
+                .total_cmp(&left.candidate.expected_net_edge)
+        });
+        let opposite = opposite_wave_direction(direction);
+        let primed = |max_loss: i64| {
+            self.fast_entry.protection_entries.values().any(|entry| {
+                entry.ticket.candidate.symbol == symbol
+                    && entry.ticket.candidate.direction == opposite
+                    && now <= entry.ticket.armed_until
+                    && entry.evaluation.candidate.max_loss_micros <= max_loss
+            })
+        };
+        for ticket in &tickets {
+            let Some(entry) = self
+                .fast_entry
+                .entries
+                .get(&ticket.armed_ticket_id.to_string())
+            else {
+                continue;
+            };
+            if primed(entry.evaluation.candidate.max_loss_micros) {
+                return Some(entry.clone());
+            }
+        }
+        tickets.first().and_then(|ticket| {
+            self.fast_entry
+                .entries
+                .get(&ticket.armed_ticket_id.to_string())
+                .cloned()
+        })
+    }
+
+    fn matched_engine_kinds(
+        &mut self,
+        symbol: &str,
+        action: HotTriggerAction,
+        now: DateTime<Utc>,
+    ) -> Vec<SpreadKind> {
+        let snapshot = self.market_match_snapshot(symbol, action, now);
+        let inputs = sensor_inputs_from_snapshot(&snapshot, symbol, &self.fast_entry);
+        let prior = self.fast_entry.sensor_memory.get(symbol);
+        let (reading, memory) = observe_sensor(&inputs, prior);
+        self.fast_entry
+            .sensor_memory
+            .insert(symbol.to_owned(), memory);
+        let choice = select_strategy(&reading, snapshot.two_expiries);
+        if choice.no_trade {
+            return Vec::new();
+        }
+        if !choice.engine_kinds.is_empty() {
+            return choice.engine_kinds;
+        }
+        let mut kinds = Vec::new();
+        for matched in STRATEGY_PLAYBOOK.match_market(&snapshot) {
+            for kind in matched.engine_kinds {
+                if !kinds.contains(&kind) {
+                    kinds.push(kind);
+                }
+            }
+        }
+        kinds
+    }
+
+    fn chain_expiry_stats(&self, symbol: &str) -> (u32, bool) {
+        let Some(chain) = self.option_surfaces.selected_by_underlying.get(symbol) else {
+            return (0, false);
+        };
+        let expirations = chain
+            .values()
+            .map(|contract| contract.expiration.as_str())
+            .collect::<BTreeSet<_>>();
+        let nearest = chain
+            .values()
+            .map(|contract| u32::try_from(contract.days_to_expiration.max(0)).unwrap_or(0))
+            .min()
+            .unwrap_or(0);
+        (nearest, expirations.len() >= 2)
+    }
+
+    fn market_match_snapshot(
+        &self,
+        symbol: &str,
+        action: HotTriggerAction,
+        now: DateTime<Utc>,
+    ) -> MarketMatchSnapshot {
+        let projection = self
+            .fast_entry
+            .warm_projections
+            .get(symbol)
+            .map(|warmed| &warmed.projection);
+        let archetype = projection
+            .and_then(|item| item.forecast_acceptance.as_ref())
+            .and_then(|value| value.get("archetype"))
+            .and_then(Value::as_str)
+            .map(match_archetype_from_label)
+            .unwrap_or(MatchArchetype::Uncertain);
+        let probability_up = self
+            .fast_entry
+            .latest_evidence
+            .iter()
+            .find(|item| item.symbol == symbol)
+            .and_then(|item| item.probability_up)
+            .or_else(|| {
+                projection
+                    .and_then(|item| item.forecast_acceptance.as_ref())
+                    .and_then(|value| value.get("probabilityUp"))
+                    .and_then(Value::as_f64)
+            })
+            .unwrap_or(0.5);
+        let iv_regime = projection
+            .and_then(|item| item.tastycast.as_ref())
+            .and_then(|value| value.get("regime").or_else(|| value.get("marketRegime")))
+            .and_then(Value::as_str)
+            .map(match_iv_regime_from_label)
+            .unwrap_or(MatchIvRegime::Mid);
+        let oi = self.fast_entry.oi_landscapes.get(symbol);
+        let run = match projection
+            .and_then(|item| item.run_state.as_ref())
+            .and_then(|value| value.get("direction").or_else(|| value.get("run")))
+            .and_then(Value::as_str)
+        {
+            Some("UP" | "RUN_UP") => MatchRun::Up,
+            Some("DOWN" | "RUN_DOWN") => MatchRun::Down,
+            _ => MatchRun::None,
+        };
+        let (dte_days, two_expiries) = self.chain_expiry_stats(symbol);
+        let _ = now;
+        MarketMatchSnapshot {
+            trigger: match action {
+                HotTriggerAction::FireUp => MatchTrigger::FireUp,
+                HotTriggerAction::FireDown => MatchTrigger::FireDown,
+                HotTriggerAction::FireRange => MatchTrigger::FireRange,
+                HotTriggerAction::Hold => MatchTrigger::Hold,
+            },
+            archetype,
+            probability_up,
+            iv_regime,
+            dte_days,
+            put_oi_below: oi.map_or(0, |landscape| landscape.put_oi_below_spot),
+            call_oi_above: oi.map_or(0, |landscape| landscape.call_oi_above_spot),
+            run,
+            two_expiries,
+        }
+    }
+
+    fn cheapest_primed_protection(
+        &self,
+        symbol: &str,
+        direction: WaveDirection,
+        now: DateTime<Utc>,
+        max_loss_micros: i64,
+    ) -> Option<FastMagazineEntry> {
+        self.fast_entry
+            .protection_entries
+            .values()
+            .filter(|entry| {
+                entry.ticket.candidate.symbol == symbol
+                    && entry.ticket.candidate.direction == direction
+                    && now <= entry.ticket.armed_until
+                    && entry.evaluation.candidate.max_loss_micros <= max_loss_micros
+            })
+            .min_by_key(|entry| entry.evaluation.candidate.max_loss_micros)
+            .cloned()
+    }
+
+    fn armed_credit_entry(
+        &self,
+        symbol: &str,
+        kind: SpreadKind,
+        now: DateTime<Utc>,
+    ) -> Option<FastMagazineEntry> {
+        let magazine = self.fast_entry.magazine.as_ref()?;
+        magazine
+            .tickets
+            .iter()
+            .filter(|ticket| {
+                ticket.candidate.symbol == symbol
+                    && ticket.candidate.structure == spread_kind_label(kind)
+                    && ticket.armed_at <= now
+                    && now <= ticket.armed_until
+            })
+            .max_by(|left, right| {
+                right
+                    .candidate
+                    .expected_net_edge
+                    .total_cmp(&left.candidate.expected_net_edge)
+            })
+            .and_then(|ticket| {
+                self.fast_entry
+                    .entries
+                    .get(&ticket.armed_ticket_id.to_string())
+                    .cloned()
+            })
+    }
+
+    fn submit_range_wing(
+        &mut self,
+        event: &EventEnvelope,
+        trigger: &HotTrigger,
+        symbol: &str,
+        wing: &str,
+        entry: FastMagazineEntry,
+        hot_path_started: Instant,
+        disposition: &str,
+    ) -> Result<()> {
+        let selected_before = self.simulation.selected_orders;
+        self.simulation.forced_candidate_id =
+            Some(entry.evaluation.candidate.candidate_id.to_string());
+        self.simulation.forced_range_condor = true;
+        let family = [entry.evaluation.candidate.kind];
+        let _ = self.simulation.consider_with_wave(
+            symbol,
+            entry.probability_up,
+            std::slice::from_ref(&entry.evaluation),
+            true,
+            &family,
+            entry.horizon_seconds,
+            RunDirection::None,
+            false,
+            None,
+        );
+        self.simulation.forced_candidate_id = None;
+        self.simulation.forced_range_condor = false;
+        let submitted = self.simulation.selected_orders > selected_before;
+        if submitted {
+            self.fast_entry.sim_submissions = self.fast_entry.sim_submissions.saturating_add(1);
+        }
+        let _ = wing;
+        self.record_fast_decision(
+            event.session_id,
+            FastRuntimeDecision {
+                trigger: trigger.clone(),
+                fire: None,
+                runtime_disposition: if submitted {
+                    disposition.to_owned()
+                } else {
+                    "HOLD".to_owned()
+                },
+                runtime_reasons: vec![if submitted {
+                    disposition.to_owned()
+                } else {
+                    "RANGE_CALENDAR_CONSIDER_REJECTED".to_owned()
+                }],
+                submitted,
+                raw_crossing_to_qualified_ms: u64::try_from(trigger.persistence_ms)
+                    .unwrap_or_default(),
+                ingest_to_decision_ms: u64::try_from(hot_path_started.elapsed().as_millis())
+                    .unwrap_or(u64::MAX),
+                hot_evaluation_micros: u64::try_from(hot_path_started.elapsed().as_micros())
+                    .unwrap_or(u64::MAX),
+            },
+        );
+        Ok(())
+    }
+
+    fn submit_range_condor(
+        &mut self,
+        event: &EventEnvelope,
+        trigger: &HotTrigger,
+        symbol: &str,
+        hot_path_started: Instant,
+    ) -> Result<()> {
+        if self.fast_entry.last_range_attempt.get(symbol).is_some_and(|at| {
+            (event.decision_timestamp - *at).num_seconds() < 5
+        }) {
+            return Ok(());
+        }
+        self.fast_entry
+            .last_range_attempt
+            .insert(symbol.to_owned(), event.decision_timestamp);
+        let now = event.decision_timestamp;
+        let matched_kinds = self.matched_engine_kinds(symbol, HotTriggerAction::FireRange, now);
+        let range_kinds = if matched_kinds.is_empty() {
+            vec![
+                SpreadKind::IronCondor,
+                SpreadKind::IronButterfly,
+                SpreadKind::CallButterfly,
+                SpreadKind::PutButterfly,
+                SpreadKind::CallCalendarDebit,
+                SpreadKind::PutCalendarDebit,
+            ]
+        } else {
+            matched_kinds
+        };
+        let entry = range_kinds
+            .into_iter()
+            .find_map(|kind| self.armed_credit_entry(symbol, kind, now));
+        let Some(entry) = entry else {
+            self.record_fast_decision(
+                event.session_id,
+                FastRuntimeDecision {
+                    trigger: trigger.clone(),
+                    fire: None,
+                    runtime_disposition: "HOLD".to_owned(),
+                    runtime_reasons: vec!["RANGE_STRUCTURE_NOT_ARMED".to_owned()],
+                    submitted: false,
+                    raw_crossing_to_qualified_ms: u64::try_from(trigger.persistence_ms)
+                        .unwrap_or_default(),
+                    ingest_to_decision_ms: u64::try_from(hot_path_started.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
+                    hot_evaluation_micros: u64::try_from(hot_path_started.elapsed().as_micros())
+                        .unwrap_or(u64::MAX),
+                },
+            );
+            return Ok(());
+        };
+        let label = spread_kind_label(entry.evaluation.candidate.kind);
+        self.submit_range_wing(
+            event,
+            trigger,
+            symbol,
+            label,
+            entry,
+            hot_path_started,
+            "RANGE_STRUCTURE_SUBMITTED",
+        )
     }
 
     #[allow(clippy::cast_precision_loss)]
@@ -5481,6 +6129,10 @@ impl SessionEngine {
             && !self.simulation.positions.values().any(|state| {
                 state.position.status != PositionStatus::Closed && state.position.symbol == symbol
             });
+        if trigger.action == HotTriggerAction::FireRange {
+            self.submit_range_condor(event, &trigger, &symbol, hot_path_started)?;
+            return Ok(());
+        }
         let direction = trigger.action.direction();
         if direction == WaveDirection::None {
             if !managed_positions.is_empty() {
@@ -5510,6 +6162,7 @@ impl SessionEngine {
             }
             return Ok(());
         }
+        let matched_kinds = self.matched_engine_kinds(&symbol, trigger.action, event.decision_timestamp);
         let entry = if reversal_ready {
             self.fast_entry
                 .protection_entries
@@ -5517,16 +6170,28 @@ impl SessionEngine {
                 .filter(|entry| event.decision_timestamp <= entry.ticket.armed_until)
                 .cloned()
         } else {
-            self.fast_entry
-                .magazine
-                .as_ref()
-                .and_then(|magazine| magazine.ticket(&symbol, direction, event.decision_timestamp))
-                .and_then(|ticket| {
-                    self.fast_entry
-                        .entries
-                        .get(&ticket.armed_ticket_id.to_string())
+            self.pick_brave_fast_entry(
+                &symbol,
+                direction,
+                event.decision_timestamp,
+                &matched_kinds,
+            )
+                .or_else(|| {
+                    (symbol != self.primary_symbol
+                        && !self
+                            .simulation
+                            .open_symbols()
+                            .contains(&self.primary_symbol))
+                    .then(|| {
+                        self.pick_brave_fast_entry(
+                            &self.primary_symbol,
+                            direction,
+                            event.decision_timestamp,
+                            &matched_kinds,
+                        )
+                    })
+                    .flatten()
                 })
-                .cloned()
         };
         let Some(entry) = entry else {
             if let Some(closure) = protection_closure.as_ref() {
@@ -5577,20 +6242,15 @@ impl SessionEngine {
             );
             return Ok(());
         }
+        let entry_direction = entry.ticket.candidate.direction;
         let primed_opposite = (!reversal_ready && !open_symbol)
             .then(|| {
-                self.fast_entry
-                    .protection_entries
-                    .get(&protection_entry_key(
-                        &symbol,
-                        opposite_wave_direction(direction),
-                    ))
-                    .filter(|protection| {
-                        event.decision_timestamp <= protection.ticket.armed_until
-                            && protection.evaluation.candidate.max_loss_micros
-                                <= entry.evaluation.candidate.max_loss_micros
-                    })
-                    .cloned()
+                self.cheapest_primed_protection(
+                    &symbol,
+                    opposite_wave_direction(entry_direction),
+                    event.decision_timestamp,
+                    entry.evaluation.candidate.max_loss_micros,
+                )
             })
             .flatten();
         if !reversal_ready && !open_symbol && primed_opposite.is_none() {
@@ -5663,8 +6323,12 @@ impl SessionEngine {
             .min()
             .unwrap_or(entry.ticket.armed_at);
         let fire_started = Instant::now();
+        let mut fire_trigger = trigger.clone();
+        if fire_trigger.symbol != entry.ticket.candidate.symbol {
+            fire_trigger.symbol = entry.ticket.candidate.symbol.clone();
+        }
         let decision = decide_fire(
-            &trigger,
+            &fire_trigger,
             &entry.ticket,
             &entry.veto,
             &DynamicFireState {
@@ -5696,6 +6360,9 @@ impl SessionEngine {
         if reversal_ready {
             runtime_reasons.push("ONE_SHOT_LOSS_PROTECTION_READY".to_owned());
         }
+        if trigger.symbol != entry.ticket.candidate.symbol {
+            runtime_reasons.push(format!("PRIMARY_PROXY_FOR_{}_IGNITION", trigger.symbol));
+        }
         if decision.disposition == FireDisposition::FireSim {
             let submit_started = Instant::now();
             let selected_before = self.simulation.selected_orders;
@@ -5717,7 +6384,7 @@ impl SessionEngine {
                 protection.parent_position_id = Some(closure.parent_position_id.clone());
                 protection.generation = 1;
                 protection.reversals_used = protection.maximum_reversals;
-                protection.opposite_direction = opposite_wave_direction(direction);
+                protection.opposite_direction = opposite_wave_direction(entry_direction);
                 protection.primed_candidate_id =
                     entry.evaluation.candidate.candidate_id.to_string();
                 protection.primed_at = event.decision_timestamp;
@@ -5738,7 +6405,7 @@ impl SessionEngine {
                         generation: 0,
                         maximum_reversals: LOSS_PROTECTION_MAX_REVERSALS,
                         reversals_used: 0,
-                        opposite_direction: opposite_wave_direction(direction),
+                        opposite_direction: opposite_wave_direction(entry_direction),
                         primed_candidate_id: protection_entry
                             .evaluation
                             .candidate
@@ -5914,7 +6581,8 @@ impl SessionEngine {
     fn apply(&mut self, event: &EventEnvelope) -> Result<()> {
         let apply_started = Instant::now();
         self.source_records = self.source_records.saturating_add(1);
-        let source_age_seconds = (Utc::now() - event.decision_timestamp).num_seconds();
+        let source_age_seconds =
+            (self.clock(event.decision_timestamp) - event.decision_timestamp).num_seconds();
         self.recovering_from_source_history = source_age_seconds > LIVE_TAIL_THRESHOLD_SECONDS;
         self.last_snapshot_at = Some(event.decision_timestamp);
         self.last_session_id = Some(event.session_id);
@@ -6422,7 +7090,7 @@ impl SessionEngine {
         let publish_started = Instant::now();
         self.poll_fast_magazine()?;
         self.flush_fast_warm_evidence()?;
-        let now = Utc::now();
+        let now = self.clock(self.last_snapshot_at.unwrap_or_else(Utc::now));
         let freshness_ms = self.last_snapshot_at.map_or(u64::MAX, |at| {
             u64::try_from((now - at).num_milliseconds().max(0)).unwrap_or(u64::MAX)
         });
@@ -6599,16 +7267,29 @@ impl SessionEngine {
         if let Some(session_id) = self.last_session_id {
             self.persist_simulation_evidence(session_id)?;
         }
-        let position_pins = self.simulation.open_symbols();
+        let mut position_pins = self.simulation.open_symbols();
+        position_pins.insert(self.primary_symbol.clone());
+        if let Some(focus) = self.fast_entry.focus.as_ref() {
+            position_pins.extend(focus.attack.iter().cloned());
+            position_pins.extend(focus.hot.iter().cloned());
+        }
         if let Some(path) = self.position_pins_file.as_deref() {
             self.projection_writer.write_json(
                 path,
-                &json!({"symbols": position_pins, "authority": "SESSION_ENGINE_OPEN_MANAGED_POSITIONS"}),
+                &json!({
+                    "symbols": position_pins,
+                    "authority": "ACTION_HUNTER_LIVE_OPTION_PRIORITY"
+                }),
             )?;
         }
         if let Some(path) = self.research_pins_file.as_deref() {
             let mut pins = accepted_forecast_pins;
             pins.extend(self.simulation.counterfactual_open_symbols());
+            pins.insert(self.primary_symbol.clone());
+            if let Some(focus) = self.fast_entry.focus.as_ref() {
+                pins.extend(focus.hot.iter().cloned());
+                pins.extend(focus.attack.iter().cloned());
+            }
             self.projection_writer.write_json(
                 path,
                 &json!({
@@ -6744,7 +7425,7 @@ impl SessionEngine {
                 "p95IngestToDecisionMs": self.fast_entry.latency.p95_ingest_to_decision_ms(),
                 "p99HotEvaluationMicros": self.fast_entry.latency.p99_hot_evaluation_micros(),
                 "p95DecisionToSubmitMs": self.fast_entry.latency.p95_decision_to_submit_ms(),
-                "warmBuildInFlight": self.fast_entry.warm_job.is_some(),
+                "warmBuildInFlight": !self.fast_entry.warm_jobs.is_empty(),
                 "warmBuildFailures": self.fast_entry.warm_failures,
                 "warmAuditPending": self.fast_entry.warm_audit_pending,
                 "pendingDecisionJournals": self.fast_entry.pending_decisions.len(),
@@ -6793,9 +7474,10 @@ impl SessionEngine {
                 "fast_entry_events": self.fast_entry_events,
                 "fast_shadow_eligible": self.fast_entry.shadow_eligible,
                 "fast_sim_submissions": self.fast_entry.sim_submissions,
-                "fast_warm_build_in_flight": self.fast_entry.warm_job.is_some(),
+                "fast_warm_build_in_flight": !self.fast_entry.warm_jobs.is_empty(),
                 "fast_warm_build_failures": self.fast_entry.warm_failures,
                 "fast_oi_landscape_symbols": self.fast_entry.oi_landscapes.len(),
+                "fast_oi_symbols": self.fast_entry.oi_landscapes.keys().collect::<Vec<_>>(),
                 "fast_pending_decision_journals": self.fast_entry.pending_decisions.len(),
                 "fast_audit_overflows": self.fast_entry.audit_overflows,
                 "fast_pending_trace_audits": self.fast_entry.pending_trace_audits.len(),
@@ -6888,10 +7570,165 @@ impl SessionEngine {
             &state_dir.join("performance-session-report.json"),
             &performance_report,
         )?;
+        self.publish_heart(
+            projection_root,
+            state_dir,
+            now,
+            connected,
+            simulation_active,
+            performance_mode,
+            freshness_ms,
+        )?;
         self.last_published_connected = Some(connected);
         self.last_published_simulation_active = Some(simulation_active);
         self.dirty = false;
         Ok(())
+    }
+
+    fn publish_heart(
+        &mut self,
+        projection_root: &Path,
+        state_dir: &Path,
+        now: DateTime<Utc>,
+        connected: bool,
+        simulation_active: bool,
+        performance_mode: PerformanceMode,
+        freshness_ms: u64,
+    ) -> Result<()> {
+        let snapshot = self.heart_snapshot(
+            now,
+            connected,
+            simulation_active,
+            performance_mode,
+            freshness_ms,
+        );
+        self.projection_writer
+            .write_json(&state_dir.join("heart.json"), &snapshot)?;
+        self.projection_writer
+            .write_json(&projection_root.join("heart.json"), &snapshot)?;
+        let bytes = serde_json::to_vec(&snapshot)?;
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        if self.last_heart_signature.as_ref() == Some(&digest) {
+            return Ok(());
+        }
+        self.last_heart_signature = Some(digest);
+        if let Some(writer) = self.heart_jsonl.as_mut() {
+            writer.write_all(&bytes)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+        }
+        Ok(())
+    }
+
+    fn heart_snapshot(
+        &self,
+        now: DateTime<Utc>,
+        connected: bool,
+        simulation_active: bool,
+        performance_mode: PerformanceMode,
+        freshness_ms: u64,
+    ) -> Value {
+        let magazine = self.fast_entry.magazine.as_ref();
+        let mut blocked_reasons = BTreeMap::<String, u64>::new();
+        if let Some(magazine) = magazine {
+            for blocked in &magazine.blocked {
+                for reason in &blocked.reasons {
+                    *blocked_reasons
+                        .entry(arm_block_reason_code(reason).to_owned())
+                        .or_insert(0) += 1;
+                }
+                for code in &blocked.candidate.consider.reason_codes {
+                    *blocked_reasons.entry(code.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        let traces = self
+            .fast_entry
+            .decision_traces
+            .iter()
+            .map(|trace| {
+                json!({
+                    "symbol": trace.symbol,
+                    "primary": trace.primary_blocker.as_ref().map(|blocker| blocker.code.clone()),
+                    "lane": trace.primary_blocker.as_ref().map(|blocker| blocker.lane.clone()),
+                    "disposition": trace.disposition,
+                })
+            })
+            .collect::<Vec<_>>();
+        let last_decision = self.fast_entry.decisions.back();
+        let focus = self.fast_entry.focus.as_ref();
+        json!({
+            "schemaVersion": 1,
+            "authority": "DEBUG_HEART_NO_EXECUTION_AUTHORITY",
+            "clock": if self.debug_event_clock { "EVENT" } else { "WALL" },
+            "now": now,
+            "runId": self.run_id,
+            "source": {
+                "records": self.source_records,
+                "lastEventAt": self.last_snapshot_at,
+                "lagMs": freshness_ms,
+                "recovering": self.recovering_from_source_history,
+                "connected": connected,
+                "simulationActive": simulation_active,
+                "performanceMode": performance_mode,
+            },
+            "focus": {
+                "watch": focus.map(|item| item.watch.clone()).unwrap_or_default(),
+                "hot": focus.map(|item| item.hot.clone()).unwrap_or_default(),
+                "attack": focus.map(|item| item.attack.clone()).unwrap_or_default(),
+            },
+            "magazine": {
+                "tickets": magazine.map_or(0, |item| item.tickets.len()),
+                "staged": magazine.map_or(0, |item| item.staged.len()),
+                "blocked": magazine.map_or(0, |item| item.blocked.len()),
+                "blockedReasons": blocked_reasons,
+            },
+            "hot": {
+                "fires": self.fast_entry.fire_decisions,
+                "submissions": self.fast_entry.sim_submissions,
+                "lastDisposition": last_decision.map(|item| item.runtime_disposition.clone()),
+                "lastReasons": last_decision.map(|item| item.runtime_reasons.clone()),
+            },
+            "traces": traces,
+            "sim": {
+                "selected": self.simulation.selected_orders,
+                "filled": self.simulation.filled_orders,
+                "closed": self.simulation.closed_pnls.len(),
+                "rejections": self.simulation.selection_rejections,
+            },
+            "positions": self.simulation
+                .positions
+                .values()
+                .filter(|state| state.position.status != PositionStatus::Closed)
+                .map(|state| {
+                    let latest = state.latest.as_ref();
+                    json!({
+                        "id": state.position.position_id,
+                        "symbol": state.position.symbol,
+                        "structure": state.position.structure,
+                        "phase": state.position.leg_phase,
+                        "ror": latest.map(|update| update.decision.return_on_risk),
+                        "action": latest.map(|update| format!("{:?}", update.decision.action)),
+                        "intel": latest.and_then(|update| update.decision.intel.as_ref()).map(|intel| json!({
+                            "action": intel.action,
+                            "targetContractId": intel.target_contract_id,
+                            "evFlatten": intel.ev_flatten,
+                            "evHold": intel.ev_hold,
+                            "evLift": intel.ev_lift,
+                            "reasons": intel.reason_codes,
+                        })),
+                        "legs": latest.map(|update| {
+                            update.mark.legs.iter().map(|leg| json!({
+                                "contractId": leg.contract_id,
+                                "side": leg.side,
+                                "value": leg.liquidation_value_micros,
+                            })).collect::<Vec<_>>()
+                        }),
+                    })
+                })
+                .collect::<Vec<_>>(),
+            "brokerWrite": "NONE",
+        })
     }
 
     fn refresh_decision_traces(
@@ -7192,7 +8029,7 @@ impl SessionEngine {
             DecisionTraceStage::CandidateBuilt,
             if candidate_count > 0 {
                 DecisionTraceStatus::Passed
-            } else if self.fast_entry.warm_job.is_some() {
+            } else if !self.fast_entry.warm_jobs.is_empty() {
                 DecisionTraceStatus::Waiting
             } else {
                 DecisionTraceStatus::Blocked
@@ -7200,7 +8037,7 @@ impl SessionEngine {
             magazine_at,
             vec![if candidate_count > 0 {
                 "CANDIDATES_BUILT".to_owned()
-            } else if self.fast_entry.warm_job.is_some() {
+            } else if !self.fast_entry.warm_jobs.is_empty() {
                 "MAGAZINE_BUILD_IN_FLIGHT".to_owned()
             } else {
                 "NO_CANDIDATE_BUILT".to_owned()
@@ -7309,7 +8146,9 @@ impl SessionEngine {
         let trigger_fired = trigger.is_some_and(|trigger| {
             matches!(
                 trigger.action,
-                tasty6_wave::HotTriggerAction::FireUp | tasty6_wave::HotTriggerAction::FireDown
+                tasty6_wave::HotTriggerAction::FireUp
+                    | tasty6_wave::HotTriggerAction::FireDown
+                    | tasty6_wave::HotTriggerAction::FireRange
             )
         });
         let trigger_at = trigger.map_or(now, |trigger| trigger.observed_at);
@@ -7579,7 +8418,7 @@ impl SessionEngine {
         if armed_count == 0 && !open_symbol && !submitted {
             if candidate_count == 0 {
                 blockers.push(decision_blocker(
-                    if self.fast_entry.warm_job.is_some() {
+                    if !self.fast_entry.warm_jobs.is_empty() {
                         "MAGAZINE_BUILD_IN_FLIGHT"
                     } else {
                         "NO_CANDIDATE_BUILT"
@@ -8018,7 +8857,7 @@ impl SessionEngine {
                 "blocked": self.fast_entry.magazine.as_ref().map_or(0, |magazine| magazine.blocked.len()),
                 "blockReasons": fast_block_reasons,
                 "decisionTraces": self.fast_entry.decision_traces,
-                "warmBuildInFlight": self.fast_entry.warm_job.is_some(),
+                "warmBuildInFlight": !self.fast_entry.warm_jobs.is_empty(),
                 "warmBuildFailures": self.fast_entry.warm_failures,
                 "pendingDecisionJournals": self.fast_entry.pending_decisions.len(),
                 "auditOverflows": self.fast_entry.audit_overflows,
@@ -8388,6 +9227,21 @@ async fn main() -> Result<()> {
             .map_or_else(|| "DISABLED".to_owned(), |path| path.display().to_string())
     );
     println!("BROKER_WRITE     NONE");
+    println!(
+        "CLOCK            {}",
+        if arguments.debug_event_clock {
+            "EVENT"
+        } else {
+            "WALL"
+        }
+    );
+    println!(
+        "HEART            {}",
+        arguments.debug_heart.as_ref().map_or_else(
+            || "SNAPSHOT_ONLY".to_owned(),
+            |path| path.display().to_string()
+        )
+    );
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
     loop {
@@ -8398,7 +9252,8 @@ async fn main() -> Result<()> {
             && let Some(record) = reader.read_next_available()?
         {
             let event = record.to_event()?;
-            if engine.should_skip_recovery_tick(&event, Utc::now()) {
+            let clock = engine.clock(event.decision_timestamp);
+            if engine.should_skip_recovery_tick(&event, clock) {
                 engine.skip_obsolete_recovery_tick(&event);
             } else {
                 engine.apply(&event)?;
@@ -8418,8 +9273,9 @@ async fn main() -> Result<()> {
                 .increment("processing_slice_budget_exhausted", 1);
         }
         engine.process_operator_commands()?;
+        let publish_clock = engine.clock(engine.last_snapshot_at.unwrap_or_else(Utc::now));
         if last_publish.elapsed()
-            >= engine.effective_publish_interval(arguments.publish_interval_ms, Utc::now())
+            >= engine.effective_publish_interval(arguments.publish_interval_ms, publish_clock)
         {
             if let Err(error) = engine.publish(
                 &arguments.projection_root,
@@ -8977,6 +9833,22 @@ fn live_sim_exit_policy(
     }
 }
 
+/// Ranks a directional shelf under the 65/25/10 SIM prior at the forecast horizon.
+///
+/// The live 20% stop / 30% target still bind after fill. Using them here clipped
+/// continuation paths in the first minutes and made every debit look non-positive.
+fn fast_magazine_exit_policy(projection: &ReplayUiProjection) -> ExitPolicy {
+    ExitPolicy {
+        profit_target_return_on_risk: None,
+        stop_loss_return_on_risk: None,
+        invalidation: None,
+        time_stop_minutes: projection.horizon_minutes.unwrap_or(5).max(1),
+        policy_version: "directional_breakout_terminal_horizon_v1".to_owned(),
+        grace_seconds: 0,
+        stop_confirmation_steps: 1,
+    }
+}
+
 #[allow(clippy::type_complexity)]
 fn attach_live_option_contracts(
     projection: &mut ReplayUiProjection,
@@ -9103,6 +9975,13 @@ fn forecast_compatibility_summary(
             SpreadKind::BullPutCredit => ("BULL_PUT_CREDIT", false),
             SpreadKind::BearPutDebit => ("BEAR_PUT_DEBIT", false),
             SpreadKind::BearCallCredit => ("BEAR_CALL_CREDIT", true),
+            SpreadKind::CallCalendarDebit | SpreadKind::CallButterfly => {
+                (spread.kind.as_label(), true)
+            }
+            SpreadKind::PutCalendarDebit | SpreadKind::PutButterfly => {
+                (spread.kind.as_label(), false)
+            }
+            SpreadKind::IronCondor | SpreadKind::IronButterfly => (spread.kind.as_label(), true),
         };
         let objective = if spread.price_effect == PriceEffect::Credit {
             CompatibilityObjective::DefendEconomicBreakeven
@@ -9125,7 +10004,7 @@ fn forecast_compatibility_summary(
             ),
             compatibility_barrier(
                 &forecast,
-                spread.short_leg.strike_micros as f64 / 1_000_000.0,
+                spread.short_leg().strike_micros as f64 / 1_000_000.0,
                 horizon_seconds,
                 upside,
                 "SHORT_STRIKE",
@@ -9270,6 +10149,40 @@ fn quote_size(fields: &Value, key: &str) -> Option<u32> {
         .then(|| value.floor() as u32)
 }
 
+fn position_leg_marks(
+    position: &ManagedPosition,
+    quotes: &BTreeMap<String, SimMarketQuote>,
+    at: DateTime<Utc>,
+) -> Option<Vec<LegMark>> {
+    let quantity = i64::from(position.quantity.unsigned_abs());
+    let multiplier = i64::from(position.multiplier);
+    position
+        .legs
+        .iter()
+        .map(|leg| {
+            let quote = quotes.get(&leg.symbol)?;
+            let age_ms = u64::try_from((at - quote.source_timestamp).num_milliseconds().max(0))
+                .unwrap_or(u64::MAX);
+            let unit = match leg.side {
+                LegSide::Long => quote.bid_micros,
+                LegSide::Short => quote.ask_micros.checked_neg()?,
+            };
+            let liquidation_value_micros = unit
+                .checked_mul(i64::from(leg.quantity))?
+                .checked_mul(multiplier)?
+                .checked_mul(quantity)?;
+            Some(LegMark {
+                contract_id: leg.symbol.clone(),
+                side: leg.side,
+                bid_micros: quote.bid_micros,
+                ask_micros: quote.ask_micros,
+                liquidation_value_micros,
+                quote_age_ms: age_ms,
+            })
+        })
+        .collect()
+}
+
 fn position_close_cash_flow(
     position: &ManagedPosition,
     quotes: &BTreeMap<String, SimMarketQuote>,
@@ -9340,26 +10253,24 @@ fn conservative_entry_liquidation_return_on_risk(
     if limit_price_micros <= 0 || candidate.max_loss_micros <= 0 {
         return None;
     }
-    let long_quote = quotes.get(&candidate.long_leg.symbol)?;
-    let short_quote = quotes.get(&candidate.short_leg.symbol)?;
-    for quote in [long_quote, short_quote] {
+    let mut close_per_share = 0_i64;
+    let mut contracts = 0_i64;
+    for leg in &candidate.legs {
+        let quote = quotes.get(&leg.symbol)?;
         let age_ms = (at - quote.source_timestamp).num_milliseconds();
-        if !(0..=2_000).contains(&age_ms) {
+        if !(0..=8_000).contains(&age_ms) {
             return None;
         }
+        let qty = i64::from(leg.quantity);
+        contracts = contracts.checked_add(qty)?;
+        let signed = match leg.side {
+            LegSide::Long => quote.bid_micros.checked_mul(qty)?,
+            LegSide::Short => quote.ask_micros.checked_mul(qty)?.checked_neg()?,
+        };
+        close_per_share = close_per_share.checked_add(signed)?;
     }
-    let close_per_share = long_quote
-        .bid_micros
-        .checked_mul(i64::from(candidate.long_leg.quantity))?
-        .checked_sub(
-            short_quote
-                .ask_micros
-                .checked_mul(i64::from(candidate.short_leg.quantity))?,
-        )?;
     let multiplier = i64::from(candidate.multiplier);
     let closing_cash = close_per_share.checked_mul(multiplier)?;
-    let contracts = i64::from(candidate.long_leg.quantity)
-        .checked_add(i64::from(candidate.short_leg.quantity))?;
     let entry_commission = contracts
         .checked_mul(SIM_ENTRY_COMMISSION_MICROS_PER_CONTRACT)?
         .checked_add(SIM_ENTRY_FIXED_ORDER_FEE_MICROS)?;
@@ -9375,13 +10286,15 @@ fn conservative_entry_liquidation_return_on_risk(
 }
 
 fn same_spread_legs(candidate: &SpreadCandidate, position: &ManagedPosition) -> bool {
-    position.legs.len() == 2
-        && position.legs.iter().any(|leg| {
-            leg.symbol == candidate.long_leg.symbol && leg.side == candidate.long_leg.side
-        })
-        && position.legs.iter().any(|leg| {
-            leg.symbol == candidate.short_leg.symbol && leg.side == candidate.short_leg.side
-        })
+    if position.legs.len() != candidate.legs.len() {
+        return false;
+    }
+    candidate.legs.iter().all(|leg| {
+        position
+            .legs
+            .iter()
+            .any(|open| open.symbol == leg.symbol && open.side == leg.side && open.quantity == leg.quantity)
+    })
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -9450,6 +10363,12 @@ fn runtime_position_ui(state: &RuntimePositionEvidence) -> Option<UiPosition> {
                 .to_owned(),
                 strike: leg.strike_micros as f64 / 1_000_000.0,
                 quantity: leg.quantity,
+                liquidation_value: update
+                    .mark
+                    .legs
+                    .iter()
+                    .find(|marked| marked.contract_id == leg.symbol)
+                    .map(|marked| marked.liquidation_value_micros as f64 / 1_000_000.0),
             })
             .collect(),
         mark_history: state.history.iter().cloned().collect(),
@@ -9499,11 +10418,177 @@ const fn position_status_label(value: PositionStatus) -> &'static str {
 }
 
 const fn spread_kind_label(value: SpreadKind) -> &'static str {
-    match value {
-        SpreadKind::BullCallDebit => "BULL_CALL_DEBIT",
-        SpreadKind::BullPutCredit => "BULL_PUT_CREDIT",
-        SpreadKind::BearPutDebit => "BEAR_PUT_DEBIT",
-        SpreadKind::BearCallCredit => "BEAR_CALL_CREDIT",
+    value.as_label()
+}
+
+fn match_archetype_from_label(label: &str) -> MatchArchetype {
+    match label {
+        "STRONG_BULLISH" => MatchArchetype::StrongBullish,
+        "MODERATE_BULLISH" => MatchArchetype::ModerateBullish,
+        "NEUTRAL" => MatchArchetype::Neutral,
+        "MODERATE_BEARISH" => MatchArchetype::ModerateBearish,
+        "STRONG_BEARISH" => MatchArchetype::StrongBearish,
+        _ => MatchArchetype::Uncertain,
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn credit_fraction_below_template(candidate: &SpreadCandidate) -> bool {
+    if !(candidate.generator_version.contains("live_")
+        || candidate.generator_version.contains("structure"))
+    {
+        return false;
+    }
+    if candidate.price_effect != PriceEffect::Credit || candidate.width_micros <= 0 {
+        return false;
+    }
+    let Some(minimum) = STRATEGY_PLAYBOOK
+        .template_for_kind(candidate.kind)
+        .and_then(|template| template.entry_spec.as_ref())
+        .and_then(|spec| spec.credit_over_width)
+    else {
+        return false;
+    };
+    (candidate.entry_price_micros as f64 / candidate.width_micros as f64) < minimum
+}
+
+fn sensor_inputs_from_snapshot(
+    snapshot: &MarketMatchSnapshot,
+    _symbol: &str,
+    _fast: &FastEntryRuntime,
+) -> SensorInputs {
+    let regime = match snapshot.iv_regime {
+        MatchIvRegime::High => Some("HIGH_VOLATILITY".to_owned()),
+        MatchIvRegime::Low => Some("LOW_VOLATILITY".to_owned()),
+        MatchIvRegime::Mid => None,
+    };
+    let regime = match snapshot.archetype {
+        MatchArchetype::StrongBullish | MatchArchetype::ModerateBullish => {
+            Some("TREND_UP".to_owned())
+        }
+        MatchArchetype::StrongBearish | MatchArchetype::ModerateBearish => {
+            Some("TREND_DOWN".to_owned())
+        }
+        _ => regime,
+    };
+    SensorInputs {
+        probability_up: Some(snapshot.probability_up),
+        forecast_quality_low: snapshot.archetype == MatchArchetype::Uncertain,
+        regime,
+        iv_rank: match snapshot.iv_regime {
+            MatchIvRegime::High => Some(60.0),
+            MatchIvRegime::Mid => Some(40.0),
+            MatchIvRegime::Low => Some(20.0),
+        },
+        earnings_inside_window: false,
+        macro_inside_window: false,
+        two_expiries: snapshot.two_expiries,
+        ..SensorInputs::default()
+    }
+}
+
+fn playbook_template_id(kind: SpreadKind) -> Option<String> {
+    STRATEGY_PLAYBOOK
+        .template_for_kind(kind)
+        .map(|template| template.template_id.clone())
+}
+
+fn structure_token_matches(token: Option<&str>, kind: SpreadKind) -> bool {
+    let Some(token) = token else {
+        return false;
+    };
+    token == spread_kind_label(kind)
+        || playbook_template_id(kind).as_deref() == Some(token)
+}
+
+fn package_short_breached(position: &ManagedPosition, spot_micros: i64) -> bool {
+    if position.legs.len() < 3 {
+        return false;
+    }
+    let mut short_put = None;
+    let mut short_call = None;
+    for leg in position
+        .legs
+        .iter()
+        .filter(|leg| leg.side == LegSide::Short)
+    {
+        match leg.right {
+            OptionRight::Put => {
+                short_put = Some(short_put.map_or(leg.strike_micros, |value: i64| {
+                    value.max(leg.strike_micros)
+                }));
+            }
+            OptionRight::Call => {
+                short_call = Some(short_call.map_or(leg.strike_micros, |value: i64| {
+                    value.min(leg.strike_micros)
+                }));
+            }
+        }
+    }
+    short_put.is_some_and(|strike| spot_micros <= strike)
+        || short_call.is_some_and(|strike| spot_micros >= strike)
+}
+
+fn match_iv_regime_from_label(label: &str) -> MatchIvRegime {
+    match label {
+        "HIGH_VOLATILITY" | "HIGH" => MatchIvRegime::High,
+        "LOW_VOLATILITY" | "LOW" => MatchIvRegime::Low,
+        _ => MatchIvRegime::Mid,
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn position_policy_for_candidate(
+    trade: &ForecastTradePolicy,
+    candidate: &SpreadCandidate,
+    opened_at: DateTime<Utc>,
+    hold_seconds: i64,
+) -> PositionPolicy {
+    let template = STRATEGY_PLAYBOOK.template_for_kind(candidate.kind);
+    let spec = template.and_then(|item| item.exit_spec.as_ref());
+    let mut profit = trade.profit_target_return_on_risk;
+    if let Some(fraction) = spec.and_then(|item| item.profit_target_of_max) {
+        if candidate.max_loss_micros > 0 {
+            let from_max = fraction * candidate.max_profit_micros as f64
+                / candidate.max_loss_micros as f64;
+            if from_max.is_finite() && from_max > 0.0 {
+                profit = from_max;
+            }
+        }
+    }
+    let mut stop = trade.stop_loss_return_on_risk;
+    if let Some(package) = spec.and_then(|item| item.package_stop_ror) {
+        if package < stop {
+            stop = package;
+        }
+    }
+    if candidate.price_effect == PriceEffect::Credit {
+        if let Some(multiple) = spec.and_then(|item| item.stop_multiple_of_credit) {
+            let credit = candidate.max_profit_micros.max(candidate.entry_price_micros)
+                as f64;
+            if candidate.max_loss_micros > 0 && credit > 0.0 {
+                let credit_stop = -(multiple * credit) / candidate.max_loss_micros as f64;
+                if credit_stop.is_finite() && credit_stop < stop {
+                    stop = credit_stop;
+                }
+            }
+        }
+    }
+    if stop > FORECAST_STOP_LOSS_RETURN_ON_RISK {
+        stop = FORECAST_STOP_LOSS_RETURN_ON_RISK;
+    }
+    PositionPolicy {
+        policy_version: FORECAST_TRADE_POLICY_VERSION.to_owned(),
+        profit_target_return_on_risk: Some(profit),
+        stop_loss_return_on_risk: Some(stop),
+        stop_return_reference: ReturnReference::EntryLiquidation,
+        absolute_stop_loss_return_on_risk: Some(FORECAST_ABSOLUTE_STOP_LOSS_RETURN_ON_RISK),
+        invalidation: None,
+        time_exit_at: Some(opened_at + ChronoDuration::seconds(hold_seconds)),
+        expiration_exit_at: Some(
+            opened_at + ChronoDuration::seconds(trade.hold_ceiling_seconds),
+        ),
+        maximum_mark_age_ms: 2_000,
     }
 }
 
@@ -9511,6 +10596,12 @@ const fn spread_wave_direction(value: SpreadKind) -> WaveDirection {
     match value {
         SpreadKind::BullCallDebit | SpreadKind::BullPutCredit => WaveDirection::Up,
         SpreadKind::BearPutDebit | SpreadKind::BearCallCredit => WaveDirection::Down,
+        SpreadKind::CallCalendarDebit
+        | SpreadKind::PutCalendarDebit
+        | SpreadKind::IronCondor
+        | SpreadKind::IronButterfly
+        | SpreadKind::CallButterfly
+        | SpreadKind::PutButterfly => WaveDirection::None,
     }
 }
 
@@ -9673,31 +10764,35 @@ fn build_fast_magazine(input: FastWarmInput) -> Result<FastWarmOutput> {
     let mut tickets = Vec::new();
     let mut staged_candidates = Vec::new();
     let mut blocked = Vec::new();
-    let mut entries = BTreeMap::new();
-    let mut protection_entries = BTreeMap::new();
+    let mut entries = BTreeMap::<String, FastMagazineEntry>::new();
+    let mut protection_entries = BTreeMap::<String, FastMagazineEntry>::new();
     let mut family_counts = BTreeMap::<(String, WaveDirection), usize>::new();
     for item in &evidence {
         let mut ranked = item.fast_evaluations.iter().collect::<Vec<_>>();
         ranked.sort_by(|left, right| {
-            right
-                .expected_return_on_risk
-                .total_cmp(&left.expected_return_on_risk)
+            range_structure_priority(right.candidate.kind)
+                .cmp(&range_structure_priority(left.candidate.kind))
+                .then_with(|| {
+                    oi_aligned_rank(right, oi_landscapes.get(&item.symbol))
+                        .total_cmp(&oi_aligned_rank(left, oi_landscapes.get(&item.symbol)))
+                })
         });
         for evaluation in ranked {
             let direction = spread_wave_direction(evaluation.candidate.kind);
             let count = family_counts
                 .entry((item.symbol.clone(), direction))
                 .or_default();
-            if *count >= 4 {
+            let family_cap = if direction == WaveDirection::None { 6 } else { 4 };
+            if *count >= family_cap {
                 continue;
             }
             *count += 1;
             let mut static_preflight = item.clone();
             static_preflight.forecast_accepted = true;
-            static_preflight.probability_up = Some(if direction == WaveDirection::Up {
-                1.0
-            } else {
-                0.0
+            static_preflight.probability_up = Some(match direction {
+                WaveDirection::Up => 1.0,
+                WaveDirection::Down => 0.0,
+                WaveDirection::None => 0.5,
             });
             static_preflight.advised_kinds = vec![evaluation.candidate.kind];
             static_preflight.run_state = RunDirection::None;
@@ -9715,7 +10810,9 @@ fn build_fast_magazine(input: FastWarmInput) -> Result<FastWarmOutput> {
                 .get(&item.symbol)
                 .copied()
                 .unwrap_or_default();
-            let remaining_move_required_bps = if spot_micros > 0 {
+            let remaining_move_required_bps = if direction == WaveDirection::None {
+                0.0
+            } else if spot_micros > 0 {
                 10_000.0
                     * (evaluation.candidate.breakeven_micros - spot_micros).unsigned_abs() as f64
                     / spot_micros as f64
@@ -9739,7 +10836,11 @@ fn build_fast_magazine(input: FastWarmInput) -> Result<FastWarmOutput> {
                 );
             // TastyCast remains a hard safety veto for missing data or strong opposition, but an
             // ordinary low-confidence ABSTAIN no longer suppresses a causal breakout SIM trial.
-            let cached_veto_accepted = cached_breakout_veto_accepts(item.probability_up, direction);
+            let cached_veto_accepted = if direction == WaveDirection::None {
+                true
+            } else {
+                cached_breakout_veto_accepts(item.probability_up, direction)
+            };
             let staged = StagedCandidate::new(
                 input.generation_id,
                 evaluation.evaluation_id,
@@ -9777,23 +10878,27 @@ fn build_fast_magazine(input: FastWarmInput) -> Result<FastWarmOutput> {
                 arm_candidate(protection_staged, input.built_at, policy)
             {
                 let key = protection_entry_key(&item.symbol, direction);
-                protection_entries
-                    .entry(key)
-                    .or_insert_with(|| FastMagazineEntry {
-                        ticket,
-                        evaluation: evaluation.clone(),
-                        probability_up: item.probability_up,
-                        horizon_seconds: item.horizon_seconds,
-                        veto: CachedVeto {
-                            accepted: true,
-                            data_healthy: true,
-                            observed_at: item.forecast_observed_at,
-                            reason_codes: vec![
-                                "LOSS_PROTECTION_DIRECTIONAL_VETO_INVALIDATED_DATA_HEALTHY"
-                                    .to_owned(),
-                            ],
-                        },
-                    });
+                let next = FastMagazineEntry {
+                    ticket,
+                    evaluation: evaluation.clone(),
+                    probability_up: item.probability_up,
+                    horizon_seconds: item.horizon_seconds,
+                    veto: CachedVeto {
+                        accepted: true,
+                        data_healthy: true,
+                        observed_at: item.forecast_observed_at,
+                        reason_codes: vec![
+                            "LOSS_PROTECTION_DIRECTIONAL_VETO_INVALIDATED_DATA_HEALTHY".to_owned(),
+                        ],
+                    },
+                };
+                let cheaper = protection_entries.get(&key).is_none_or(|existing| {
+                    next.evaluation.candidate.max_loss_micros
+                        < existing.evaluation.candidate.max_loss_micros
+                });
+                if cheaper {
+                    protection_entries.insert(key, next);
+                }
             }
             match arm_candidate(staged, input.built_at, policy) {
                 ArmResult::Armed(ticket) => {
@@ -9802,7 +10907,11 @@ fn build_fast_magazine(input: FastWarmInput) -> Result<FastWarmOutput> {
                         FastMagazineEntry {
                             ticket: ticket.clone(),
                             evaluation: evaluation.clone(),
-                            probability_up: item.probability_up,
+                            probability_up: if direction == WaveDirection::None {
+                                Some(0.5)
+                            } else {
+                                item.probability_up
+                            },
                             horizon_seconds: item.horizon_seconds,
                             veto: CachedVeto {
                                 accepted: cached_veto_accepted,
@@ -9845,13 +10954,78 @@ fn build_fast_magazine(input: FastWarmInput) -> Result<FastWarmOutput> {
     })
 }
 
+const fn range_structure_priority(kind: SpreadKind) -> u8 {
+    match kind {
+        SpreadKind::IronCondor => 4,
+        SpreadKind::IronButterfly => 3,
+        SpreadKind::CallButterfly | SpreadKind::PutButterfly => 2,
+        SpreadKind::CallCalendarDebit | SpreadKind::PutCalendarDebit => 1,
+        _ => 0,
+    }
+}
+
+fn shard_scanner_projections(
+    projections: Vec<ReplayUiProjection>,
+    workers: usize,
+) -> Vec<Vec<ReplayUiProjection>> {
+    if projections.is_empty() || workers == 0 {
+        return Vec::new();
+    }
+    let n = workers.min(projections.len());
+    let mut shards = (0..n).map(|_| Vec::new()).collect::<Vec<_>>();
+    for (index, projection) in projections.into_iter().enumerate() {
+        shards[index % n].push(projection);
+    }
+    shards
+        .into_iter()
+        .filter(|shard| !shard.is_empty())
+        .collect()
+}
+
+fn oi_aligned_rank(evaluation: &SpreadEvaluation, landscape: Option<&OiLandscape>) -> f64 {
+    let ror = evaluation.expected_return_on_risk;
+    let Some(oi) = landscape else {
+        return ror;
+    };
+    let direction = spread_wave_direction(evaluation.candidate.kind);
+    let put = oi.put_oi_below_spot;
+    let call = oi.call_oi_above_spot;
+    let tilt = if put > call.saturating_mul(2) && direction == WaveDirection::Down {
+        0.20
+    } else if call > put.saturating_mul(2) && direction == WaveDirection::Up {
+        0.20
+    } else {
+        0.0
+    };
+    let cluster_bonus = [
+        oi.nearest_put_cluster.as_ref(),
+        oi.nearest_call_cluster.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|cluster| {
+        let nearest = evaluation
+            .candidate
+            .legs
+            .iter()
+            .map(|leg| (leg.strike_micros - cluster.strike_micros).unsigned_abs())
+            .min()
+            .unwrap_or(u64::MAX);
+        let band = cluster.strike_micros.unsigned_abs() / 200;
+        if nearest <= band { 0.10 } else { 0.0 }
+    })
+    .fold(0.0, f64::max);
+    ror + tilt + cluster_bonus
+}
+
 fn fast_contract_legs(
     candidate: &SpreadCandidate,
     quotes: &BTreeMap<String, SimMarketQuote>,
     surfaces: &LiveOptionSurfaces,
 ) -> Vec<ContractLegRef> {
-    let legs = [&candidate.long_leg, &candidate.short_leg]
-        .into_iter()
+    let legs = candidate
+        .legs
+        .iter()
         .filter_map(|leg| {
             let quote = quotes.get(&leg.symbol)?;
             let greeks_observed_at = surfaces
@@ -9875,7 +11049,11 @@ fn fast_contract_legs(
             })
         })
         .collect::<Vec<_>>();
-    if legs.len() == 2 { legs } else { Vec::new() }
+    if legs.len() == candidate.legs.len() {
+        legs
+    } else {
+        Vec::new()
+    }
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -10134,6 +11312,8 @@ const fn manager_action_label(value: ManagerAction) -> &'static str {
     match value {
         ManagerAction::Hold => "HOLD",
         ManagerAction::ExitRequired => "EXIT_REQUIRED",
+        ManagerAction::CloseShortKeepLong => "CLOSE_SHORT_KEEP_LONG",
+        ManagerAction::CloseResidualLong => "CLOSE_RESIDUAL_LONG",
         ManagerAction::ManagementBlocked => "MANAGEMENT_BLOCKED",
         ManagerAction::Closed => "CLOSED",
     }
@@ -10149,6 +11329,11 @@ const fn exit_trigger_label(value: ExitTrigger) -> &'static str {
         ExitTrigger::PortfolioRisk => "PORTFOLIO_RISK",
         ExitTrigger::LossProtection => "LOSS_PROTECTION",
         ExitTrigger::ProtectionRecovery => "PROTECTION_RECOVERY",
+        ExitTrigger::ShortLiftRunner => "SHORT_LIFT_RUNNER",
+        ExitTrigger::ShortLiftDefense => "SHORT_LIFT_DEFENSE",
+        ExitTrigger::ResidualRunnerTarget => "RESIDUAL_RUNNER_TARGET",
+        ExitTrigger::ResidualStop => "RESIDUAL_STOP",
+        ExitTrigger::IntelFlatten => "INTEL_FLATTEN",
         ExitTrigger::DataUnhealthy => "DATA_UNHEALTHY",
         ExitTrigger::AlreadyClosed => "ALREADY_CLOSED",
     }
@@ -10823,6 +12008,12 @@ fn structure_advice_spread_kinds(projection: &ReplayUiProjection) -> Vec<SpreadK
             "BULL_PUT_CREDIT" => Some(SpreadKind::BullPutCredit),
             "BEAR_PUT_DEBIT" => Some(SpreadKind::BearPutDebit),
             "BEAR_CALL_CREDIT" => Some(SpreadKind::BearCallCredit),
+            "CALL_CALENDAR_DEBIT" => Some(SpreadKind::CallCalendarDebit),
+            "PUT_CALENDAR_DEBIT" => Some(SpreadKind::PutCalendarDebit),
+            "IRON_CONDOR" => Some(SpreadKind::IronCondor),
+            "IRON_BUTTERFLY" => Some(SpreadKind::IronButterfly),
+            "CALL_BUTTERFLY" => Some(SpreadKind::CallButterfly),
+            "PUT_BUTTERFLY" => Some(SpreadKind::PutButterfly),
             _ => None,
         })
         .collect::<BTreeSet<_>>()
@@ -11770,10 +12961,10 @@ fn teacher_lesson_kind_supported(kind: &str) -> bool {
 }
 
 fn teacher_structure_supported(structure: &str) -> bool {
-    matches!(
-        structure,
-        "BULL_CALL_DEBIT" | "BULL_PUT_CREDIT" | "BEAR_PUT_DEBIT" | "BEAR_CALL_CREDIT"
-    )
+    SpreadKind::from_label(structure).is_some()
+        || STRATEGY_PLAYBOOK.template(structure).is_some_and(|template| {
+            template.sim_eligible && template.built
+        })
 }
 
 fn load_strike_model_evidence(path: &Path) -> Result<Value> {
@@ -11790,6 +12981,21 @@ fn load_strike_model_evidence(path: &Path) -> Result<Value> {
         bail!("strike-model evidence failed its read-only runtime contract")
     }
     Ok(value)
+}
+
+fn open_heart_jsonl(path: Option<&Path>) -> Result<Option<BufWriter<fs::File>>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("could not open heart JSONL {}", path.display()))?;
+    Ok(Some(BufWriter::new(file)))
 }
 
 fn executable_code_version() -> Result<String> {
@@ -12398,7 +13604,10 @@ mod tests {
                 .abs()
                 < f64::EPSILON
         );
-        assert_eq!(execution["maximumDailySelectedOrders"], 12);
+        assert_eq!(
+            execution["maximumDailySelectedOrders"],
+            SIM_MAXIMUM_DAILY_SELECTED_ORDERS
+        );
         let trade = forecast_trade_control_view(&trade_policy);
         assert_eq!(trade["version"], FORECAST_TRADE_POLICY_VERSION);
         assert_eq!(trade["holdFloorSeconds"], FORECAST_HOLD_FLOOR_SECONDS);
@@ -12855,8 +14064,8 @@ mod tests {
         at: DateTime<Utc>,
     ) {
         for quote in [
-            sim_quote_for_entry_gate(&candidate.long_leg.symbol, 1_990_000, 2_000_000, at),
-            sim_quote_for_entry_gate(&candidate.short_leg.symbol, 1_000_000, 1_010_000, at),
+            sim_quote_for_entry_gate(&candidate.long_leg().symbol, 1_990_000, 2_000_000, at),
+            sim_quote_for_entry_gate(&candidate.short_leg().symbol, 1_000_000, 1_010_000, at),
         ] {
             runtime.quotes.insert(quote.symbol.clone(), quote);
         }
@@ -12962,6 +14171,43 @@ mod tests {
         assert_eq!(order.candidate.kind, SpreadKind::BullPutCredit);
         assert!(order.teacher_seek_bonus > 0.0);
         assert_eq!(runtime.funnel_counts.get("TEACHER_SEEK_APPLIED"), Some(&1));
+        assert_eq!(
+            order.template_id.as_deref(),
+            Some("BULL_PUT_CREDIT_INTRADAY")
+        );
+    }
+
+    #[test]
+    fn teacher_seek_template_id_matches_iron_condor_kind() {
+        let at = Utc.with_ymd_and_hms(2026, 9, 18, 15, 0, 0).unwrap();
+        let mut runtime = LiveSimulationRuntime::new(SimExecutionPolicy::default()).unwrap();
+        runtime.last_market_at = Some(at);
+        let mut lesson = teacher_lesson("SEEK_STRUCTURE");
+        lesson.structure = Some("IRON_CONDOR_INTRADAY".to_owned());
+        lesson.seek_weight = Some(0.8);
+        runtime.teacher.lessons.push(lesson);
+        let debit = directional_evaluation();
+        let mut condor = directional_evaluation();
+        condor.candidate.kind = SpreadKind::IronCondor;
+        condor.candidate.price_effect = PriceEffect::Credit;
+        condor.candidate.candidate_id = tasty6_core::CandidateId::derived("range-condor");
+        condor.expected_pnl_micros = 10_000_000.0;
+        arm_consider_quotes(&mut runtime, &debit.candidate, at);
+        runtime
+            .consider(
+                "SPY",
+                Some(0.5),
+                &[debit, condor],
+                true,
+                &[SpreadKind::BullCallDebit, SpreadKind::IronCondor],
+                300,
+                RunDirection::None,
+            )
+            .unwrap();
+        let order = runtime.orders.values().next().expect("selected condor");
+        assert_eq!(order.candidate.kind, SpreadKind::IronCondor);
+        assert_eq!(order.template_id.as_deref(), Some("IRON_CONDOR_INTRADAY"));
+        assert!(order.teacher_seek_bonus > 0.0);
     }
 
     #[test]
@@ -13154,19 +14400,19 @@ mod tests {
 
         for quote in [
             sim_quote_for_entry_gate(
-                &candidate.long_leg.symbol,
+                &candidate.long_leg().symbol,
                 1_980_000,
                 1_990_000,
                 at + ChronoDuration::milliseconds(30),
             ),
             sim_quote_for_entry_gate(
-                &candidate.short_leg.symbol,
+                &candidate.short_leg().symbol,
                 1_000_000,
                 1_010_000,
                 at + ChronoDuration::milliseconds(31),
             ),
             sim_quote_for_entry_gate(
-                &candidate.long_leg.symbol,
+                &candidate.long_leg().symbol,
                 1_980_000,
                 1_990_000,
                 at + ChronoDuration::milliseconds(36),
@@ -13193,18 +14439,18 @@ mod tests {
         for second in [1_i64, 2] {
             let marked_at = at + ChronoDuration::seconds(second);
             runtime.quotes.insert(
-                candidate.long_leg.symbol.clone(),
+                candidate.long_leg().symbol.clone(),
                 sim_quote_for_entry_gate(
-                    &candidate.long_leg.symbol,
+                    &candidate.long_leg().symbol,
                     1_870_000,
                     1_880_000,
                     marked_at,
                 ),
             );
             runtime.quotes.insert(
-                candidate.short_leg.symbol.clone(),
+                candidate.short_leg().symbol.clone(),
                 sim_quote_for_entry_gate(
-                    &candidate.short_leg.symbol,
+                    &candidate.short_leg().symbol,
                     1_000_000,
                     1_010_000,
                     marked_at,
@@ -13331,19 +14577,19 @@ mod tests {
             .unwrap();
         for quote in [
             sim_quote_for_entry_gate(
-                &reversal_evaluation.candidate.long_leg.symbol,
+                &reversal_evaluation.candidate.long_leg().symbol,
                 1_980_000,
                 1_990_000,
                 trigger_at + ChronoDuration::milliseconds(30),
             ),
             sim_quote_for_entry_gate(
-                &reversal_evaluation.candidate.short_leg.symbol,
+                &reversal_evaluation.candidate.short_leg().symbol,
                 1_000_000,
                 1_010_000,
                 trigger_at + ChronoDuration::milliseconds(31),
             ),
             sim_quote_for_entry_gate(
-                &reversal_evaluation.candidate.long_leg.symbol,
+                &reversal_evaluation.candidate.long_leg().symbol,
                 1_980_000,
                 1_990_000,
                 trigger_at + ChronoDuration::milliseconds(36),
@@ -13381,8 +14627,8 @@ mod tests {
             spread_evaluation_for_test(candidate.clone(), 80_000_000.0, 0.40, 0.20, 0.18);
         runtime.last_market_at = Some(at);
         for quote in [
-            sim_quote_for_entry_gate(&candidate.long_leg.symbol, 1_990_000, 2_000_000, at),
-            sim_quote_for_entry_gate(&candidate.short_leg.symbol, 1_000_000, 1_010_000, at),
+            sim_quote_for_entry_gate(&candidate.long_leg().symbol, 1_990_000, 2_000_000, at),
+            sim_quote_for_entry_gate(&candidate.short_leg().symbol, 1_000_000, 1_010_000, at),
         ] {
             runtime.quotes.insert(quote.symbol.clone(), quote);
         }
@@ -13414,8 +14660,8 @@ mod tests {
         let evaluation =
             spread_evaluation_for_test(candidate.clone(), 80_000_000.0, 0.40, 0.20, 0.18);
         for quote in [
-            sim_quote_for_entry_gate(&candidate.long_leg.symbol, 1_990_000, 2_000_000, opened_at),
-            sim_quote_for_entry_gate(&candidate.short_leg.symbol, 1_000_000, 1_010_000, opened_at),
+            sim_quote_for_entry_gate(&candidate.long_leg().symbol, 1_990_000, 2_000_000, opened_at),
+            sim_quote_for_entry_gate(&candidate.short_leg().symbol, 1_000_000, 1_010_000, opened_at),
         ] {
             runtime.quotes.insert(quote.symbol.clone(), quote.clone());
             let events = runtime.exchange.on_quote(quote).unwrap();
@@ -13434,8 +14680,8 @@ mod tests {
             .unwrap();
         let fill_at = opened_at + ChronoDuration::seconds(1);
         for quote in [
-            sim_quote_for_entry_gate(&candidate.long_leg.symbol, 1_990_000, 2_000_000, fill_at),
-            sim_quote_for_entry_gate(&candidate.short_leg.symbol, 1_000_000, 1_010_000, fill_at),
+            sim_quote_for_entry_gate(&candidate.long_leg().symbol, 1_990_000, 2_000_000, fill_at),
+            sim_quote_for_entry_gate(&candidate.short_leg().symbol, 1_000_000, 1_010_000, fill_at),
         ] {
             runtime.quotes.insert(quote.symbol.clone(), quote.clone());
             let events = runtime.exchange.on_quote(quote).unwrap();
@@ -13465,13 +14711,13 @@ mod tests {
         let during_grace = opened_at + ChronoDuration::seconds(2);
         for quote in [
             sim_quote_for_entry_gate(
-                &candidate.long_leg.symbol,
+                &candidate.long_leg().symbol,
                 1_990_000,
                 2_000_000,
                 during_grace,
             ),
             sim_quote_for_entry_gate(
-                &candidate.short_leg.symbol,
+                &candidate.short_leg().symbol,
                 1_000_000,
                 1_010_000,
                 during_grace,
@@ -13491,13 +14737,13 @@ mod tests {
             opened_at + ChronoDuration::seconds(FORECAST_INVALIDATION_GRACE_SECONDS + 1);
         for quote in [
             sim_quote_for_entry_gate(
-                &candidate.long_leg.symbol,
+                &candidate.long_leg().symbol,
                 1_990_000,
                 2_000_000,
                 after_grace,
             ),
             sim_quote_for_entry_gate(
-                &candidate.short_leg.symbol,
+                &candidate.short_leg().symbol,
                 1_000_000,
                 1_010_000,
                 after_grace,
@@ -13516,9 +14762,9 @@ mod tests {
             .forecast_gates
             .insert("AMD".to_owned(), (true, vec![SpreadKind::BullCallDebit]));
         for quote in [
-            sim_quote_for_entry_gate(&candidate.long_leg.symbol, 1_990_000, 2_000_000, confirm_at),
+            sim_quote_for_entry_gate(&candidate.long_leg().symbol, 1_990_000, 2_000_000, confirm_at),
             sim_quote_for_entry_gate(
-                &candidate.short_leg.symbol,
+                &candidate.short_leg().symbol,
                 1_000_000,
                 1_010_000,
                 confirm_at,
@@ -13536,9 +14782,9 @@ mod tests {
             .insert("AMD".to_owned(), (false, Vec::new()));
         let first_mark = confirm_at + ChronoDuration::seconds(1);
         for quote in [
-            sim_quote_for_entry_gate(&candidate.long_leg.symbol, 1_990_000, 2_000_000, first_mark),
+            sim_quote_for_entry_gate(&candidate.long_leg().symbol, 1_990_000, 2_000_000, first_mark),
             sim_quote_for_entry_gate(
-                &candidate.short_leg.symbol,
+                &candidate.short_leg().symbol,
                 1_000_000,
                 1_010_000,
                 first_mark,
@@ -13554,13 +14800,13 @@ mod tests {
         let second_mark = first_mark + ChronoDuration::seconds(1);
         for quote in [
             sim_quote_for_entry_gate(
-                &candidate.long_leg.symbol,
+                &candidate.long_leg().symbol,
                 1_990_000,
                 2_000_000,
                 second_mark,
             ),
             sim_quote_for_entry_gate(
-                &candidate.short_leg.symbol,
+                &candidate.short_leg().symbol,
                 1_000_000,
                 1_010_000,
                 second_mark,
@@ -13591,12 +14837,12 @@ mod tests {
         let candidate = spread_candidate_for_entry_gate();
         let quotes = BTreeMap::from([
             (
-                candidate.long_leg.symbol.clone(),
-                sim_quote_for_entry_gate(&candidate.long_leg.symbol, 1_900_000, 2_000_000, at),
+                candidate.long_leg().symbol.clone(),
+                sim_quote_for_entry_gate(&candidate.long_leg().symbol, 1_900_000, 2_000_000, at),
             ),
             (
-                candidate.short_leg.symbol.clone(),
-                sim_quote_for_entry_gate(&candidate.short_leg.symbol, 1_000_000, 1_100_000, at),
+                candidate.short_leg().symbol.clone(),
+                sim_quote_for_entry_gate(&candidate.short_leg().symbol, 1_000_000, 1_100_000, at),
             ),
         ]);
 
@@ -13613,12 +14859,12 @@ mod tests {
         let candidate = spread_candidate_for_entry_gate();
         let quotes = BTreeMap::from([
             (
-                candidate.long_leg.symbol.clone(),
-                sim_quote_for_entry_gate(&candidate.long_leg.symbol, 1_990_000, 2_000_000, at),
+                candidate.long_leg().symbol.clone(),
+                sim_quote_for_entry_gate(&candidate.long_leg().symbol, 1_990_000, 2_000_000, at),
             ),
             (
-                candidate.short_leg.symbol.clone(),
-                sim_quote_for_entry_gate(&candidate.short_leg.symbol, 1_000_000, 1_010_000, at),
+                candidate.short_leg().symbol.clone(),
+                sim_quote_for_entry_gate(&candidate.short_leg().symbol, 1_000_000, 1_010_000, at),
             ),
         ]);
 
@@ -13643,8 +14889,8 @@ mod tests {
             .underlying_prices
             .insert("AMD".to_owned(), 187_000_000);
         for quote in [
-            sim_quote_for_entry_gate(&candidate.long_leg.symbol, 1_990_000, 2_000_000, opened_at),
-            sim_quote_for_entry_gate(&candidate.short_leg.symbol, 1_000_000, 1_010_000, opened_at),
+            sim_quote_for_entry_gate(&candidate.long_leg().symbol, 1_990_000, 2_000_000, opened_at),
+            sim_quote_for_entry_gate(&candidate.short_leg().symbol, 1_000_000, 1_010_000, opened_at),
         ] {
             runtime.quotes.insert(quote.symbol.clone(), quote.clone());
             let events = runtime.counterfactual.exchange.on_quote(quote).unwrap();
@@ -13662,8 +14908,8 @@ mod tests {
 
         let fill_at = opened_at + ChronoDuration::seconds(1);
         for quote in [
-            sim_quote_for_entry_gate(&candidate.long_leg.symbol, 1_990_000, 2_000_000, fill_at),
-            sim_quote_for_entry_gate(&candidate.short_leg.symbol, 1_000_000, 1_010_000, fill_at),
+            sim_quote_for_entry_gate(&candidate.long_leg().symbol, 1_990_000, 2_000_000, fill_at),
+            sim_quote_for_entry_gate(&candidate.short_leg().symbol, 1_000_000, 1_010_000, fill_at),
         ] {
             runtime.quotes.insert(quote.symbol.clone(), quote.clone());
             let events = runtime.counterfactual.exchange.on_quote(quote).unwrap();
@@ -13675,8 +14921,8 @@ mod tests {
 
         let close_at = fill_at + ChronoDuration::seconds(1);
         for quote in [
-            sim_quote_for_entry_gate(&candidate.long_leg.symbol, 3_000_000, 3_010_000, close_at),
-            sim_quote_for_entry_gate(&candidate.short_leg.symbol, 1_000_000, 1_010_000, close_at),
+            sim_quote_for_entry_gate(&candidate.long_leg().symbol, 3_000_000, 3_010_000, close_at),
+            sim_quote_for_entry_gate(&candidate.short_leg().symbol, 1_000_000, 1_010_000, close_at),
         ] {
             runtime.quotes.insert(quote.symbol.clone(), quote);
         }
@@ -13752,8 +14998,8 @@ mod tests {
             .unwrap();
         let fill_at = opened_at + ChronoDuration::seconds(1);
         for quote in [
-            sim_quote_for_entry_gate(&candidate.long_leg.symbol, 1_990_000, 2_000_000, fill_at),
-            sim_quote_for_entry_gate(&candidate.short_leg.symbol, 1_000_000, 1_010_000, fill_at),
+            sim_quote_for_entry_gate(&candidate.long_leg().symbol, 1_990_000, 2_000_000, fill_at),
+            sim_quote_for_entry_gate(&candidate.short_leg().symbol, 1_000_000, 1_010_000, fill_at),
         ] {
             runtime.quotes.insert(quote.symbol.clone(), quote.clone());
             let events = runtime.counterfactual.exchange.on_quote(quote).unwrap();
@@ -13767,7 +15013,7 @@ mod tests {
                 "underlying_symbol":"AMD",
                 "generation":2,
                 "add":[],
-                "remove":[candidate.long_leg.symbol, candidate.short_leg.symbol],
+                "remove":[candidate.long_leg().symbol, candidate.short_leg().symbol],
                 "state":"UNSUBSCRIBED",
                 "reason":"RESEARCH_CAPACITY_RECLAIMED"
             }),
@@ -13966,6 +15212,8 @@ mod tests {
             operator_inbox: None,
             duration_seconds: 0,
             skip_gpu_probe: true,
+            debug_heart: None,
+            debug_event_clock: false,
         };
         let source = journal_path
             .canonicalize()
@@ -14046,6 +15294,8 @@ mod tests {
             operator_inbox: Some(inbox),
             duration_seconds: 0,
             skip_gpu_probe: true,
+            debug_heart: None,
+            debug_event_clock: false,
         };
         let mut engine = SessionEngine::new(
             &arguments,
@@ -14144,7 +15394,7 @@ mod tests {
         );
         let too_loose = OperatorCommand {
             command_id: "overlay-loose".to_owned(),
-            payload: Some(json!({ "maximumDailySelectedOrders": 96 })),
+            payload: Some(json!({ "maximumDailySelectedOrders": 20_000 })),
             ..overlay.clone()
         };
         assert!(engine.apply_operator_command(&too_loose, now).is_err());
@@ -14153,7 +15403,7 @@ mod tests {
                 .simulation
                 .execution_policy
                 .maximum_daily_selected_orders,
-            12
+            SIM_MAXIMUM_DAILY_SELECTED_ORDERS
         );
         let clear = OperatorCommand {
             command_id: "overlay-clear".to_owned(),
@@ -14681,20 +15931,22 @@ mod tests {
             underlying_symbol: "AMD".to_owned(),
             expiration: "2026-09-18".to_owned(),
             multiplier: 100,
-            long_leg: tasty6_options::SpreadLeg {
-                symbol: ".AMD260918C185".to_owned(),
-                side: LegSide::Long,
-                right: OptionRight::Call,
-                strike_micros: 185_000_000,
-                quantity: 1,
-            },
-            short_leg: tasty6_options::SpreadLeg {
-                symbol: ".AMD260918C190".to_owned(),
-                side: LegSide::Short,
-                right: OptionRight::Call,
-                strike_micros: 190_000_000,
-                quantity: 1,
-            },
+            legs: vec![
+                tasty6_options::SpreadLeg {
+                    symbol: ".AMD260918C185".to_owned(),
+                    side: LegSide::Long,
+                    right: OptionRight::Call,
+                    strike_micros: 185_000_000,
+                    quantity: 1,
+                },
+                tasty6_options::SpreadLeg {
+                    symbol: ".AMD260918C190".to_owned(),
+                    side: LegSide::Short,
+                    right: OptionRight::Call,
+                    strike_micros: 190_000_000,
+                    quantity: 1,
+                },
+            ],
             price_effect: PriceEffect::Debit,
             entry_price_micros: 1_000_000,
             opening_cash_per_share_micros: -1_000_000,
@@ -14855,6 +16107,7 @@ mod tests {
             capture_ratio: pnl_micros.map(|pnl| pnl as f64 / 20_000_000.0),
             exit_mark_age_ms: Some(500),
             source_lag_ms: Some(100),
+            template_id: None,
         }
     }
 

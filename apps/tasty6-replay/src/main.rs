@@ -547,6 +547,7 @@ fn position_leg_projection(leg: tasty6_options::SpreadLeg) -> tasty6_replay::UiP
         .to_owned(),
         strike: leg.strike_micros as f64 / 1_000_000.0,
         quantity: leg.quantity,
+        liquidation_value: None,
     }
 }
 
@@ -562,6 +563,8 @@ const fn manager_action_label(action: tasty6_positions::ManagerAction) -> &'stat
     match action {
         tasty6_positions::ManagerAction::Hold => "HOLD",
         tasty6_positions::ManagerAction::ExitRequired => "EXIT_REQUIRED",
+        tasty6_positions::ManagerAction::CloseShortKeepLong => "CLOSE_SHORT_KEEP_LONG",
+        tasty6_positions::ManagerAction::CloseResidualLong => "CLOSE_RESIDUAL_LONG",
         tasty6_positions::ManagerAction::ManagementBlocked => "MANAGEMENT_BLOCKED",
         tasty6_positions::ManagerAction::Closed => "CLOSED",
     }
@@ -577,6 +580,11 @@ const fn exit_trigger_label(trigger: tasty6_positions::ExitTrigger) -> &'static 
         tasty6_positions::ExitTrigger::PortfolioRisk => "PORTFOLIO_RISK",
         tasty6_positions::ExitTrigger::LossProtection => "LOSS_PROTECTION",
         tasty6_positions::ExitTrigger::ProtectionRecovery => "PROTECTION_RECOVERY",
+        tasty6_positions::ExitTrigger::ShortLiftRunner => "SHORT_LIFT_RUNNER",
+        tasty6_positions::ExitTrigger::ShortLiftDefense => "SHORT_LIFT_DEFENSE",
+        tasty6_positions::ExitTrigger::ResidualRunnerTarget => "RESIDUAL_RUNNER_TARGET",
+        tasty6_positions::ExitTrigger::ResidualStop => "RESIDUAL_STOP",
+        tasty6_positions::ExitTrigger::IntelFlatten => "INTEL_FLATTEN",
         tasty6_positions::ExitTrigger::DataUnhealthy => "DATA_UNHEALTHY",
         tasty6_positions::ExitTrigger::AlreadyClosed => "ALREADY_CLOSED",
     }

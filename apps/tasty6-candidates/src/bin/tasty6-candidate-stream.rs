@@ -218,6 +218,12 @@ fn select_simulation_candidates(
         tasty6_options::SpreadKind::BullPutCredit,
         tasty6_options::SpreadKind::BearPutDebit,
         tasty6_options::SpreadKind::BearCallCredit,
+        tasty6_options::SpreadKind::CallCalendarDebit,
+        tasty6_options::SpreadKind::PutCalendarDebit,
+        tasty6_options::SpreadKind::IronCondor,
+        tasty6_options::SpreadKind::IronButterfly,
+        tasty6_options::SpreadKind::CallButterfly,
+        tasty6_options::SpreadKind::PutButterfly,
     ] {
         if let Some(evaluation) = output
             .evaluations

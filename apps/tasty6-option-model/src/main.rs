@@ -823,6 +823,7 @@ fn build_candidate_input(
             ask_micros: dollars_to_micros(snapshot.ask)?,
             multiplier: snapshot.multiplier,
             liquidity_score: liquidity_score(snapshot.bid, snapshot.ask),
+            delta: Some(snapshot.delta).filter(|value| value.is_finite()),
         });
         snapshots.insert(symbol.clone(), snapshot);
     }
@@ -869,6 +870,12 @@ fn default_generation_config() -> SpreadGenerationConfig {
             SpreadKind::BullPutCredit,
             SpreadKind::BearPutDebit,
             SpreadKind::BearCallCredit,
+            SpreadKind::CallCalendarDebit,
+            SpreadKind::PutCalendarDebit,
+            SpreadKind::IronCondor,
+            SpreadKind::IronButterfly,
+            SpreadKind::CallButterfly,
+            SpreadKind::PutButterfly,
         ],
         maximum_width_micros: 10_000_000,
         maximum_loss_micros: 2_000_000_000,
@@ -877,8 +884,9 @@ fn default_generation_config() -> SpreadGenerationConfig {
         entry_fee_micros_per_leg: 1_000_000,
         exit_fee_micros_per_leg: 1_000_000,
         maximum_candidates: 250,
-        generator_version: "point_in_time_verticals_v1".to_owned(),
+        generator_version: "point_in_time_structure_v2".to_owned(),
         cost_policy_version: "conservative_quote_costs_v1".to_owned(),
+        underlying_price_micros: None,
     }
 }
 

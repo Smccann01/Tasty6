@@ -8,6 +8,12 @@ const families: Array<[StrategyOpportunityView['kind'], string]> = [
   ['BULL_PUT_CREDIT', 'Bull put credit'],
   ['BEAR_PUT_DEBIT', 'Bear put debit'],
   ['BEAR_CALL_CREDIT', 'Bear call credit'],
+  ['CALL_CALENDAR_DEBIT', 'Call calendar'],
+  ['PUT_CALENDAR_DEBIT', 'Put calendar'],
+  ['IRON_CONDOR', 'Iron condor'],
+  ['IRON_BUTTERFLY', 'Iron butterfly'],
+  ['CALL_BUTTERFLY', 'Call butterfly'],
+  ['PUT_BUTTERFLY', 'Put butterfly'],
 ] as const
 
 const kindLabels: Record<StrategyOpportunityView['kind'], string> = {
@@ -17,6 +23,12 @@ const kindLabels: Record<StrategyOpportunityView['kind'], string> = {
   BULL_PUT_CREDIT: 'Bull put credit',
   BEAR_PUT_DEBIT: 'Bear put debit',
   BEAR_CALL_CREDIT: 'Bear call credit',
+  CALL_CALENDAR_DEBIT: 'Call calendar',
+  PUT_CALENDAR_DEBIT: 'Put calendar',
+  IRON_CONDOR: 'Iron condor',
+  IRON_BUTTERFLY: 'Iron butterfly',
+  CALL_BUTTERFLY: 'Call butterfly',
+  PUT_BUTTERFLY: 'Put butterfly',
 }
 
 const money = (value: number) => `${value < 0 ? '−' : ''}$${Math.abs(value).toFixed(0)}`

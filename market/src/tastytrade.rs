@@ -49,6 +49,10 @@ pub struct EquitySessionInfo {
     pub state: String,
     pub open_at: DateTime<Utc>,
     pub close_at: DateTime<Utc>,
+    /// DXLink stale-reconnect window. For a closed, overnight-eligible equity this spans
+    /// the previous extended close through the next session start, not the next regular open.
+    pub feed_activity_start: DateTime<Utc>,
+    pub feed_activity_end: DateTime<Utc>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -378,6 +382,9 @@ pub fn parse_session_state(body: &[u8]) -> Result<String, TastyApiError> {
 
 /// Extracts the current equity-session state and regular activity window.
 ///
+/// When the venue is between regular sessions the current payload omits top-level
+/// `open-at`/`close-at` and nests those times on `next-session` / `previous-session`.
+///
 /// # Errors
 ///
 /// Returns an error without embedding the response payload.
@@ -387,11 +394,57 @@ pub fn parse_equity_session(body: &[u8]) -> Result<EquitySessionInfo, TastyApiEr
     if response.data.state.trim().is_empty() {
         return Err(TastyApiError::InvalidResponse("session"));
     }
+    let (open_at, close_at) = session_activity_window(&response.data)?;
+    let (feed_activity_start, feed_activity_end) =
+        session_feed_activity_window(&response.data, open_at, close_at)?;
     Ok(EquitySessionInfo {
         state: response.data.state,
-        open_at: response.data.open_at,
-        close_at: response.data.close_at,
+        open_at,
+        close_at,
+        feed_activity_start,
+        feed_activity_end,
     })
+}
+
+fn session_feed_activity_window(
+    data: &SessionData,
+    regular_open: DateTime<Utc>,
+    regular_close: DateTime<Utc>,
+) -> Result<(DateTime<Utc>, DateTime<Utc>), TastyApiError> {
+    if let (Some(previous), Some(next)) = (data.previous_session.as_ref(), data.next_session.as_ref())
+    {
+        let start = previous.close_at_ext.unwrap_or(previous.close_at);
+        let end = next.start_at.unwrap_or(next.open_at);
+        if start < end {
+            return Ok((start, end));
+        }
+    }
+    valid_session_window(regular_open, regular_close)
+}
+
+fn session_activity_window(
+    data: &SessionData,
+) -> Result<(DateTime<Utc>, DateTime<Utc>), TastyApiError> {
+    if let (Some(open_at), Some(close_at)) = (data.open_at, data.close_at) {
+        return valid_session_window(open_at, close_at);
+    }
+    let nested = data
+        .next_session
+        .as_ref()
+        .or(data.previous_session.as_ref())
+        .ok_or(TastyApiError::InvalidResponse("session"))?;
+    valid_session_window(nested.open_at, nested.close_at)
+}
+
+fn valid_session_window(
+    open_at: DateTime<Utc>,
+    close_at: DateTime<Utc>,
+) -> Result<(DateTime<Utc>, DateTime<Utc>), TastyApiError> {
+    if open_at < close_at {
+        Ok((open_at, close_at))
+    } else {
+        Err(TastyApiError::InvalidResponse("session"))
+    }
 }
 
 fn parse_decimal(value: &str) -> Option<f64> {
@@ -513,9 +566,25 @@ struct SessionResponse {
 struct SessionData {
     state: String,
     #[serde(rename = "open-at")]
+    open_at: Option<DateTime<Utc>>,
+    #[serde(rename = "close-at")]
+    close_at: Option<DateTime<Utc>>,
+    #[serde(rename = "next-session")]
+    next_session: Option<SessionWindow>,
+    #[serde(rename = "previous-session")]
+    previous_session: Option<SessionWindow>,
+}
+
+#[derive(Deserialize)]
+struct SessionWindow {
+    #[serde(rename = "open-at")]
     open_at: DateTime<Utc>,
     #[serde(rename = "close-at")]
     close_at: DateTime<Utc>,
+    #[serde(rename = "close-at-ext")]
+    close_at_ext: Option<DateTime<Utc>>,
+    #[serde(rename = "start-at")]
+    start_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
@@ -576,6 +645,29 @@ mod tests {
         let body = br#"{"data":{"state":"Closed","open-at":"2026-09-15T13:30:00Z","close-at":"2026-09-15T20:00:00Z"}}"#;
         assert_eq!(parse_session_state(body).unwrap(), "Closed");
         assert!(parse_session_state(br#"{"data":{"state":""}}"#).is_err());
+    }
+
+    #[test]
+    fn closed_current_session_uses_nested_next_window() {
+        let body = br#"{"data":{"instrument-collection":"Equity","next-session":{"close-at":"2026-09-28T20:00:00.000+00:00","close-at-ext":"2026-09-29T00:00:00.000+00:00","instrument-collection":"Equity","open-at":"2026-09-28T13:30:00.000+00:00","session-date":"2026-09-28","start-at":"2026-09-28T12:15:00.000+00:00"},"previous-session":{"close-at":"2026-09-25T20:00:00.000+00:00","close-at-ext":"2026-09-26T00:00:00.000+00:00","instrument-collection":"Equity","open-at":"2026-09-25T13:30:00.000+00:00","session-date":"2026-09-25","start-at":"2026-09-25T12:15:00.000+00:00"},"state":"Closed"},"context":"/market-time/equities/sessions/current"}"#;
+        let session = parse_equity_session(body).unwrap();
+        assert_eq!(session.state, "Closed");
+        assert_eq!(
+            session.open_at.to_rfc3339(),
+            "2026-09-28T13:30:00+00:00"
+        );
+        assert_eq!(
+            session.close_at.to_rfc3339(),
+            "2026-09-28T20:00:00+00:00"
+        );
+        assert_eq!(
+            session.feed_activity_start.to_rfc3339(),
+            "2026-09-26T00:00:00+00:00"
+        );
+        assert_eq!(
+            session.feed_activity_end.to_rfc3339(),
+            "2026-09-28T12:15:00+00:00"
+        );
     }
 
     #[test]

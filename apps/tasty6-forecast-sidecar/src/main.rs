@@ -701,7 +701,11 @@ impl Sidecar {
                 }
                 if let Some(model) = self.conditional_hazard_model.as_ref()
                     && let Err(error) = attach_feature_conditioned_hazard(&mut forecast, model)
-                    && !matches!(error, TastyCastError::InvalidConditionalHazardModel)
+                    && !matches!(
+                        error,
+                        TastyCastError::InvalidConditionalHazardModel
+                            | TastyCastError::InvalidMarketState
+                    )
                 {
                     return Err(error.into());
                 }
@@ -719,7 +723,10 @@ impl Sidecar {
                 }
                 if let Some(model) = self.joint_price_iv_model.as_ref()
                     && let Err(error) = attach_joint_price_iv_challenger(&mut forecast, model)
-                    && !matches!(error, TastyCastError::InvalidJointPriceIvModel)
+                    && !matches!(
+                        error,
+                        TastyCastError::InvalidJointPriceIvModel | TastyCastError::InvalidMarketState
+                    )
                 {
                     return Err(error.into());
                 }
@@ -1616,6 +1623,14 @@ fn market_state_snapshot(
         .last()
         .map_or(decision_timestamp, |sample| sample.timestamp);
     let mut push = |name: &str, value: Option<f64>, source_timestamp: DateTime<Utc>| {
+        // Focus/mover files stamp `generatedAt` at publication, which can be after the 15s
+        // decision tick. Future-dated features fail snapshot validation and used to kill the
+        // sidecar. Treat them as missing at this decision instead of leaking later evidence.
+        let (value, source_timestamp) = if source_timestamp > decision_timestamp {
+            (None, decision_timestamp)
+        } else {
+            (value, source_timestamp)
+        };
         features.push(CausalFeature {
             name: name.to_owned(),
             value,

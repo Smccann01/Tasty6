@@ -4,7 +4,7 @@ use tasty6_core::{ArmedTicketId, FireDecisionId, HotTriggerId, WaveId};
 
 use crate::{ArmedTicket, FAST_WAVE_AUTHORITY, HotTrigger, HotTriggerAction};
 
-pub const FIRE_POLICY_VERSION: &str = "FAST_WAVE_FIRE_V2";
+pub const FIRE_POLICY_VERSION: &str = "FAST_WAVE_FIRE_V3_OPTION_CADENCE";
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FireGatePolicy {
@@ -18,7 +18,9 @@ pub struct FireGatePolicy {
 impl Default for FireGatePolicy {
     fn default() -> Self {
         Self {
-            quote_ttl_ms: 2_000,
+            // DXLink option quotes often land every few seconds. Two seconds treated a healthy
+            // sparse quote as stale and held every fire. Eight seconds is still a last-look.
+            quote_ttl_ms: 8_000,
             cached_veto_ttl_ms: 20_000,
             max_entry_age_ms: 30_000,
             max_entry_fraction: 0.20,
@@ -81,12 +83,11 @@ pub fn decide_fire(
     policy: FireGatePolicy,
 ) -> FireDecision {
     let mut reasons = Vec::new();
-    let trigger_direction = trigger.action.direction();
+    let _trigger_direction = trigger.action.direction();
     if trigger.action == HotTriggerAction::Hold {
         reasons.push("TRIGGER_HOLD".to_owned());
     }
-    if trigger.symbol != ticket.candidate.symbol || trigger_direction != ticket.candidate.direction
-    {
+    if trigger.symbol != ticket.candidate.symbol {
         reasons.push("TICKET_TRIGGER_MISMATCH".to_owned());
     }
     if dynamic.now < ticket.armed_at || dynamic.now > ticket.armed_until {
@@ -118,10 +119,8 @@ pub fn decide_fire(
     if wave_age_ms < 0 || wave_age_ms > policy.max_entry_age_ms.min(fraction_limit_ms) {
         reasons.push("LATE_WAVE_NO_TRADE".to_owned());
     }
-    if dynamic.predicted_remaining_seconds < policy.minimum_remaining_seconds
-        || dynamic.remaining_move_bps < ticket.candidate.remaining_move_required_bps
-    {
-        reasons.push("REMAINING_EXCURSION_INSUFFICIENT".to_owned());
+    if dynamic.predicted_remaining_seconds < policy.minimum_remaining_seconds {
+        reasons.push("REMAINING_TIME_INSUFFICIENT".to_owned());
     }
     let disposition = if reasons.is_empty() {
         reasons.push("ALL_FAST_FIRE_GATES_PASSED".to_owned());
@@ -247,6 +246,49 @@ mod tests {
         );
         assert_eq!(decision.disposition, FireDisposition::FireSim);
         assert_eq!(decision.decision_latency_ms, 0);
+    }
+
+    #[test]
+    fn leftover_directional_move_does_not_have_to_cover_full_breakeven() {
+        let now = Utc.timestamp_opt(1_750_000_000, 0).unwrap();
+        let (trigger, mut ticket, veto, mut dynamic) = fixture(now);
+        ticket.candidate.remaining_move_required_bps = 25.0;
+        dynamic.remaining_move_bps = 0.0;
+        let decision = decide_fire(
+            &trigger,
+            &ticket,
+            &veto,
+            &dynamic,
+            FireGatePolicy::default(),
+        );
+        assert_eq!(decision.disposition, FireDisposition::FireSim);
+        assert!(
+            !decision
+                .reason_codes
+                .iter()
+                .any(|reason| reason == "REMAINING_EXCURSION_INSUFFICIENT")
+        );
+    }
+
+    #[test]
+    fn an_option_quote_a_few_seconds_old_still_passes_last_look() {
+        let now = Utc.timestamp_opt(1_750_000_000, 0).unwrap();
+        let (trigger, ticket, veto, mut dynamic) = fixture(now);
+        dynamic.quote_observed_at = now - chrono::Duration::seconds(5);
+        let decision = decide_fire(
+            &trigger,
+            &ticket,
+            &veto,
+            &dynamic,
+            FireGatePolicy::default(),
+        );
+        assert_eq!(decision.disposition, FireDisposition::FireSim);
+        assert!(
+            !decision
+                .reason_codes
+                .iter()
+                .any(|reason| reason == "QUOTE_STALE")
+        );
     }
 
     #[test]

@@ -180,6 +180,7 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route("/projection-api/health", get(health))
         .route("/projection-api/view", get(view))
+        .route("/projection-api/heart", get(heart))
         .route("/projection-api/stream", get(projection_stream))
         .route("/projection-api/performance", get(performance))
         .route("/projection-api/learners", get(learners))
@@ -550,6 +551,31 @@ async fn load_projected_learner_activation(
     let activation = serde_json::from_slice::<TradeLearnerActivation>(&bytes).map_err(|_| ())?;
     validate_trade_learner_activation(&activation).map_err(|_| ())?;
     Ok(Some(activation))
+}
+
+async fn heart(State(state): State<AppState>) -> Response {
+    let path = state.projection_root.join("heart.json");
+    match tokio::fs::read(&path).await {
+        Ok(bytes) if !bytes.is_empty() && bytes.len() <= 256 * 1024 => (
+            StatusCode::OK,
+            [
+                ("content-type", "application/json"),
+                ("cache-control", "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "heart snapshot is invalid",
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "heart snapshot is unavailable",
+        )
+            .into_response(),
+    }
 }
 
 async fn view(State(state): State<AppState>, Query(query): Query<ProjectionQuery>) -> Response {

@@ -1,7 +1,7 @@
 #![allow(clippy::cast_precision_loss)]
 
 use crate::{
-    ContractUiView, ForecastCompatibilityEvidence, SpreadEvaluation, SpreadLegUiView,
+    ContractUiView, ForecastCompatibilityEvidence, LegSide, SpreadEvaluation, SpreadLegUiView,
     TradeQualificationInput, TradeQualificationResult,
 };
 use serde::Serialize;
@@ -277,8 +277,21 @@ fn spread_opportunity(
     let candidate = &evaluation.candidate;
     let kind = spread_kind(candidate.kind);
     let strategy_key = format!(
-        "{kind}:{}:{}:{}",
-        candidate.expiration, candidate.long_leg.symbol, candidate.short_leg.symbol
+        "{kind}:{}:{}",
+        candidate.expiration,
+        candidate
+            .legs
+            .iter()
+            .map(|leg| format!(
+                "{}:{}",
+                match leg.side {
+                    LegSide::Long => "BUY",
+                    LegSide::Short => "SELL",
+                },
+                leg.symbol
+            ))
+            .collect::<Vec<_>>()
+            .join(":")
     );
     StrategyOpportunityUiView {
         opportunity_id: format!("{}:{strategy_key}", evaluation.scenario_set_id),
@@ -289,22 +302,20 @@ fn spread_opportunity(
         authority_level: "SCENARIO_EVALUATED",
         kind,
         expiration: candidate.expiration.clone(),
-        legs: vec![
-            SpreadLegUiView {
-                contract_id: candidate.long_leg.symbol.clone(),
-                action: "BUY",
-                side: option_side(candidate.long_leg.right),
-                strike: dollars(candidate.long_leg.strike_micros),
-                quantity: candidate.long_leg.quantity,
-            },
-            SpreadLegUiView {
-                contract_id: candidate.short_leg.symbol.clone(),
-                action: "SELL",
-                side: option_side(candidate.short_leg.right),
-                strike: dollars(candidate.short_leg.strike_micros),
-                quantity: candidate.short_leg.quantity,
-            },
-        ],
+        legs: candidate
+            .legs
+            .iter()
+            .map(|leg| SpreadLegUiView {
+                contract_id: leg.symbol.clone(),
+                action: match leg.side {
+                    LegSide::Long => "BUY",
+                    LegSide::Short => "SELL",
+                },
+                side: option_side(leg.right),
+                strike: dollars(leg.strike_micros),
+                quantity: leg.quantity,
+            })
+            .collect(),
         probability_target: Some(evaluation.probability_target),
         probability_stop: Some(evaluation.probability_stop),
         expected_pnl: evaluation.expected_pnl_micros / 1_000_000.0,
@@ -410,12 +421,7 @@ fn normalize(value: f64, population: &[f64]) -> f64 {
 }
 
 const fn spread_kind(kind: crate::SpreadKind) -> &'static str {
-    match kind {
-        crate::SpreadKind::BullCallDebit => "BULL_CALL_DEBIT",
-        crate::SpreadKind::BullPutCredit => "BULL_PUT_CREDIT",
-        crate::SpreadKind::BearPutDebit => "BEAR_PUT_DEBIT",
-        crate::SpreadKind::BearCallCredit => "BEAR_CALL_CREDIT",
-    }
+    kind.as_label()
 }
 
 const fn option_side(right: crate::OptionRight) -> &'static str {

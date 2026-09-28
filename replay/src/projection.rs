@@ -201,6 +201,8 @@ pub struct UiPositionLeg {
     pub side: String,
     pub strike: f64,
     pub quantity: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liquidation_value: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

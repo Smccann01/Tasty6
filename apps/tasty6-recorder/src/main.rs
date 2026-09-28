@@ -198,7 +198,12 @@ async fn run(arguments: Arguments) -> Result<()> {
     .await?;
 
     let quote_token = client.quote_token(&access_token).await?;
-    let subscription = stream_subscription(&mover_universe, &selected, &market_session);
+    let subscription = stream_subscription(
+        &mover_universe,
+        &selected,
+        &market_session,
+        trading_info.overnight_trading_permitted,
+    );
     print_stream_configuration(
         &market_session,
         &trading_info,
@@ -642,7 +647,17 @@ fn stream_subscription(
     mover_universe: &[tasty6_market::ActiveEquityInfo],
     selected_options: &[EquityOption],
     market_session: &EquitySessionInfo,
+    overnight_permitted: bool,
 ) -> DxlinkSubscription {
+    let open = market_session.state.eq_ignore_ascii_case("open");
+    let (activity_start, activity_end) = if open || overnight_permitted {
+        (
+            market_session.feed_activity_start,
+            market_session.feed_activity_end,
+        )
+    } else {
+        (market_session.open_at, market_session.close_at)
+    };
     DxlinkSubscription {
         underlying_streamer_symbols: mover_universe
             .iter()
@@ -652,8 +667,8 @@ fn stream_subscription(
             .iter()
             .map(|contract| contract.streamer_symbol.clone())
             .collect(),
-        activity_start: Some(market_session.open_at),
-        activity_end: Some(market_session.close_at),
+        activity_start: Some(activity_start),
+        activity_end: Some(activity_end),
     }
 }
 
@@ -685,6 +700,17 @@ fn print_stream_configuration(
     println!("MARKET_STATE   {}", market_session.state);
     println!("REGULAR_OPEN   {}", market_session.open_at.to_rfc3339());
     println!("REGULAR_CLOSE  {}", market_session.close_at.to_rfc3339());
+    println!(
+        "FEED_WINDOW    {} .. {}",
+        subscription
+            .activity_start
+            .map(|at| at.to_rfc3339())
+            .unwrap_or_else(|| "UNBOUNDED".to_owned()),
+        subscription
+            .activity_end
+            .map(|at| at.to_rfc3339())
+            .unwrap_or_else(|| "UNBOUNDED".to_owned())
+    );
     println!(
         "OVERNIGHT      {}",
         trading_info.overnight_trading_permitted

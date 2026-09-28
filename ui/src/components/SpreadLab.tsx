@@ -10,6 +10,20 @@ const kindLabels: Record<SpreadKind, string> = {
   BULL_PUT_CREDIT: 'Bull put credit spread',
   BEAR_PUT_DEBIT: 'Bear put debit spread',
   BEAR_CALL_CREDIT: 'Bear call credit spread',
+  CALL_CALENDAR_DEBIT: 'Call calendar debit',
+  PUT_CALENDAR_DEBIT: 'Put calendar debit',
+  IRON_CONDOR: 'Iron condor',
+  IRON_BUTTERFLY: 'Iron butterfly',
+  CALL_BUTTERFLY: 'Call butterfly',
+  PUT_BUTTERFLY: 'Put butterfly',
+}
+
+function spreadLegs(spread: SpreadView): SpreadView['longLeg'][] {
+  return spread.legs && spread.legs.length > 0 ? spread.legs : [spread.longLeg, spread.shortLeg]
+}
+
+function structureLabel(spread: SpreadView): string {
+  return spreadLegs(spread).map((leg) => `${leg.action} ${legLabel(leg)}`).join(' / ')
 }
 
 export function SpreadLab({ view }: { view: PredictiveTradeView }) {
@@ -39,9 +53,16 @@ export function SpreadLab({ view }: { view: PredictiveTradeView }) {
       </div>
       <div className="spread-summary">
         <div className="spread-identity">
-          <span className={`direction-badge ${selected.kind.startsWith('BULL') ? 'bull' : 'bear'}`}>{kindLabels[selected.kind]}</span>
-          <h3>{legLabel(selected.longLeg)} <span>/</span> {legLabel(selected.shortLeg)}</h3>
+          <span className={`direction-badge ${selected.kind.startsWith('BULL') ? 'bull' : selected.kind.startsWith('BEAR') ? 'bear' : 'range'}`}>{kindLabels[selected.kind]}</span>
+          <h3>{structureLabel(selected)}</h3>
           <p>{selected.expiration} · net {selected.priceEffect.toLowerCase()} {money(selected.netPrice)} · width {money(selected.width)}</p>
+          {selected.playbook ? (
+            <>
+              <p>{selected.playbook.templateId} · {selected.playbook.horizon} · {selected.playbook.entry}</p>
+              <p>When {selected.playbook.useWhen}</p>
+              <p>Exit {selected.playbook.exit}</p>
+            </>
+          ) : null}
           <p>Authority {selected.authorityLevel.replaceAll('_', ' ')} · Scenario {selected.scenarioSetId}</p>
           <div className="ranking-tags">
             {selected.rankingLabels.length > 0
@@ -90,7 +111,7 @@ export function SpreadLab({ view }: { view: PredictiveTradeView }) {
           <tbody>
             {view.spreads.map((spread) => (
               <tr key={spread.candidateId} className={spread.candidateId === selected.candidateId ? 'selected' : ''}>
-                <td><button type="button" aria-label={`Select spread ${legLabel(spread.longLeg)} by ${legLabel(spread.shortLeg)}`} onClick={() => setSelectedId(spread.candidateId)}>{legLabel(spread.longLeg)} / {legLabel(spread.shortLeg)}</button></td>
+                <td><button type="button" aria-label={`Select spread ${structureLabel(spread)}`} onClick={() => setSelectedId(spread.candidateId)}>{structureLabel(spread)}</button></td>
                 <td>{kindLabels[spread.kind]}</td>
                 <td>{percent(spread.probabilityTarget - spread.probabilityStop)}</td>
                 <td className={spread.expectedPnl >= 0 ? 'positive' : 'negative'}>{money(spread.expectedPnl)}</td>
@@ -119,7 +140,7 @@ function SpreadPayoffChart({ view, spread }: { view: PredictiveTradeView; spread
   const width = 920
   const height = 330
   const margin = { left: 58, right: 18, top: 22, bottom: 34 }
-  const prices = [view.underlyingPrice, spread.longLeg.strike, spread.shortLeg.strike, spread.breakeven, ...view.forecast.flatMap((point) => [point.p10, point.p90])]
+  const prices = [view.underlyingPrice, ...spreadLegs(spread).map((leg) => leg.strike), spread.breakeven, ...view.forecast.flatMap((point) => [point.p10, point.p90])]
   const minimum = Math.min(...prices)
   const maximum = Math.max(...prices)
   const padding = Math.max((maximum - minimum) * 0.16, view.underlyingPrice * 0.005)
@@ -130,8 +151,9 @@ function SpreadPayoffChart({ view, spread }: { view: PredictiveTradeView; spread
   const upper = view.forecast.map((point) => ({ x: x(point.minute), y: y(point.p90) }))
   const median = view.forecast.map((point) => ({ x: x(point.minute), y: y(point.p50) }))
   const bullish = spread.kind.startsWith('BULL')
-  const lowerStrike = Math.min(spread.longLeg.strike, spread.shortLeg.strike)
-  const upperStrike = Math.max(spread.longLeg.strike, spread.shortLeg.strike)
+  const strikes = spreadLegs(spread).map((leg) => leg.strike)
+  const lowerStrike = Math.min(...strikes)
+  const upperStrike = Math.max(...strikes)
   const zoneBoundaries = [...new Set([lowerStrike, spread.breakeven, upperStrike])].sort((left, right) => left - right)
 
   return (
@@ -144,8 +166,9 @@ function SpreadPayoffChart({ view, spread }: { view: PredictiveTradeView; spread
         {[minimum, (minimum + maximum) / 2, maximum].map((value) => <g key={value}><line className="grid-line" x1={margin.left} x2={width - margin.right} y1={y(value)} y2={y(value)} /><text className="axis-label" x={margin.left - 9} y={y(value) + 4} textAnchor="end">${value.toFixed(0)}</text></g>)}
         {lower.length > 1 && <path className="spread-forecast-cone" d={areaPath(lower, upper)} />}
         {median.length > 1 && <path className="underlying-forecast-path" d={linePath(median)} />}
-        <SpreadLine value={spread.longLeg.strike} label={`LONG ${legLabel(spread.longLeg)}`} y={y} width={width} margin={margin} css="long" />
-        <SpreadLine value={spread.shortLeg.strike} label={`SHORT ${legLabel(spread.shortLeg)}`} y={y} width={width} margin={margin} css="short" />
+        {spreadLegs(spread).map((leg) => (
+          <SpreadLine key={`${leg.action}-${leg.contractId}`} value={leg.strike} label={`${leg.action} ${legLabel(leg)}`} y={y} width={width} margin={margin} css={leg.action === 'BUY' ? 'long' : 'short'} />
+        ))}
         <SpreadLine value={spread.breakeven} label={`BE ${spread.breakeven.toFixed(2)}`} y={y} width={width} margin={margin} css="breakeven" />
         <circle className="now-dot" cx={margin.left} cy={y(view.underlyingPrice)} r="5" />
         <text className="now-label" x={margin.left + 10} y={y(view.underlyingPrice) - 10}>${view.underlyingPrice.toFixed(2)}</text>
