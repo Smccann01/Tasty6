@@ -2,6 +2,7 @@ import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { App } from '../src/app/App'
+import { parseAuthoritativeView } from '../src/adapters/authoritativeAdapter'
 import type { ResearchTradeView, StrategyOpportunityView, StrikeModelEvidenceView } from '../src/domain/view'
 import { authoritativeConnectedSimTestView, authoritativeHybridPositionTestView, authoritativePositionTestView, authoritativeSpreadTestView, authoritativeTestView, controlPlaneTestView, marketOnlyTestView } from './support/authoritativeView'
 
@@ -455,6 +456,73 @@ describe('authoritative market application', () => {
     expect(screen.getByText('candidate candidate-sim-win')).toBeInTheDocument()
   })
 
+  it('accepts range research trades with their authoritative leg counts', () => {
+    const view = marketOnlyTestView()
+    const callFly = researchTrade('call-fly', '2026-09-29', 'SPY', -10_000_000)
+    callFly.structure = 'CALL_BUTTERFLY'
+    callFly.legs.push({
+      contract_id: 'call-fly-upper',
+      action: 'BUY',
+      side: 'CALL',
+      strike_micros: 110_000_000,
+      quantity: 1,
+    })
+    const ironFly = researchTrade('iron-fly', '2026-09-29', 'SPY', -20_000_000)
+    ironFly.structure = 'IRON_BUTTERFLY'
+    ironFly.legs.push(
+      { contract_id: 'iron-fly-short-call', action: 'SELL', side: 'CALL', strike_micros: 105_000_000, quantity: 1 },
+      { contract_id: 'iron-fly-long-call', action: 'BUY', side: 'CALL', strike_micros: 110_000_000, quantity: 1 },
+    )
+    view.research = {
+      schema_version: 1,
+      status: 'LIVE_SESSION_RESEARCH_UNVALIDATED',
+      experiment_name: 'range-ledger-test',
+      source_sha256: 'b'.repeat(64),
+      code_version: 'test-code-v1',
+      config_hash: 'a'.repeat(64),
+      cost_model_version: 'cost-v1',
+      fill_policy_version: 'fill-v1',
+      observations: 2,
+      filled_trades: 2,
+      daily_summaries: [{
+        trading_date: '2026-09-29', filled_trades: 2, completed_trades: 2, open_trades: 0,
+        wins: 0, losses: 2, win_rate: 0, realized_pnl_micros: -30_000_000,
+        expectancy_micros: -15_000_000, maximum_drawdown_micros: 30_000_000,
+        total_fees_micros: 4_000_000,
+      }],
+      trades: [callFly, ironFly],
+      metrics: [{
+        population: 'SIMULATION_SELECTED', observations: 2, completed_trades: 2,
+        wins: 0, losses: 2, win_rate: 0, average_win_micros: null,
+        average_loss_micros: -15_000_000, expectancy_micros: -15_000_000,
+        total_pnl_micros: -30_000_000, maximum_drawdown_micros: 30_000_000,
+        total_slippage_micros: 0, total_fees_micros: 4_000_000,
+      }],
+    }
+
+    expect(parseAuthoritativeView(view).research?.trades).toHaveLength(2)
+
+    const malformed = structuredClone(view)
+    malformed.research?.trades?.[1]?.legs.pop()
+    expect(() => parseAuthoritativeView(malformed)).toThrow(/runtime contract \(research\)/)
+
+    const positionView = authoritativePositionTestView()
+    const position = positionView.positions[0]
+    position.structure = 'CALLBUTTERFLY'
+    position.legs?.push({
+      contractId: 'position-upper-call',
+      action: 'BUY',
+      side: 'CALL',
+      strike: 110,
+      quantity: 1,
+    })
+    expect(parseAuthoritativeView(positionView).positions[0]?.legs).toHaveLength(3)
+
+    const malformedPosition = structuredClone(positionView)
+    malformedPosition.positions[0]?.legs?.pop()
+    expect(() => parseAuthoritativeView(malformedPosition)).toThrow(/runtime contract \(positions\)/)
+  })
+
   it('rejects internally inconsistent research evidence', async () => {
     const view = marketOnlyTestView()
     view.research = {
@@ -741,6 +809,25 @@ describe('authoritative market application', () => {
 
     expect(await screen.findByText('SPY')).toBeInTheDocument()
     expect(screen.queryByText('Market data unavailable')).not.toBeInTheDocument()
+  })
+
+  it('drops stale warm spreads when the current forecast abstains', () => {
+    const view = authoritativeSpreadTestView()
+    if (!view.forecastAcceptance) throw new Error('forecast acceptance fixture is missing')
+    view.forecastAcceptance.acceptanceId = 'current-abstain-acceptance'
+    view.forecastAcceptance.disposition = 'ABSTAIN'
+    view.forecastAcceptance.authority = 'ABSTAIN'
+
+    const parsed = parseAuthoritativeView(view)
+
+    expect(parsed.spreads).toEqual([])
+    expect(parsed.strategyOpportunities ?? []).toEqual([])
+
+    const malformedCurrent = authoritativeSpreadTestView()
+    if (!malformedCurrent.forecastAcceptance) throw new Error('forecast acceptance fixture is missing')
+    malformedCurrent.forecastAcceptance.disposition = 'ABSTAIN'
+    malformedCurrent.forecastAcceptance.authority = 'ABSTAIN'
+    expect(() => parseAuthoritativeView(malformedCurrent)).toThrow(/runtime contract/)
   })
 
   it('still rejects malformed compatibility for the current forecast', async () => {

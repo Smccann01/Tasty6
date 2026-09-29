@@ -10258,6 +10258,13 @@ fn drop_mismatched_forecast_compatibility(projection: &mut ReplayUiProjection) {
 }
 
 fn apply_warm_option_projection(projection: &mut ReplayUiProjection, warmed: &FastWarmProjection) {
+    // The fast worker completes asynchronously. Never attach forecast-bound option evidence to a
+    // newer forecast that has already replaced the worker's source forecast.
+    if projection.prediction_id.is_none()
+        || projection.prediction_id != warmed.projection.prediction_id
+    {
+        return;
+    }
     projection
         .contracts
         .clone_from(&warmed.projection.contracts);
@@ -13581,6 +13588,30 @@ mod tests {
                 .get("forecastCompatibility")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn stale_warm_option_projection_is_not_attached_to_a_new_forecast() {
+        let mut projection = serde_json::from_slice::<ReplayUiProjection>(include_bytes!(
+            "../../../../ui/public/replay-view.json"
+        ))
+        .unwrap();
+        projection.prediction_id = Some("current-forecast".to_owned());
+        projection.spreads.clear();
+        projection.strategy_opportunities.clear();
+        let mut stale = projection.clone();
+        stale.prediction_id = Some("stale-forecast".to_owned());
+        stale.spreads = vec![json!({"candidateId":"stale-spread"})];
+        stale.strategy_opportunities = vec![json!({"opportunityId":"stale-opportunity"})];
+        let warmed = FastWarmProjection {
+            projection: stale,
+            timings: OptionPassTimings::default(),
+        };
+
+        apply_warm_option_projection(&mut projection, &warmed);
+
+        assert!(projection.spreads.is_empty());
+        assert!(projection.strategy_opportunities.is_empty());
     }
 
     #[test]

@@ -43,6 +43,22 @@ const spreadKinds = new Set([
 const strategyKinds = new Set(['LONG_CALL', 'LONG_PUT', ...spreadKinds])
 const researchTradeStatuses = new Set(['OPEN', 'EXIT_PENDING', 'CLOSED'])
 const researchTradeResults = new Set(['OPEN', 'WIN', 'LOSS', 'BREAKEVEN'])
+const structureLegCounts = new Map<string, number>([
+  ['BULLCALLDEBIT', 2],
+  ['BULLPUTCREDIT', 2],
+  ['BEARPUTDEBIT', 2],
+  ['BEARCALLCREDIT', 2],
+  ['CALLCALENDARDEBIT', 2],
+  ['PUTCALENDARDEBIT', 2],
+  ['IRONCONDOR', 4],
+  ['IRONBUTTERFLY', 4],
+  ['CALLBUTTERFLY', 3],
+  ['PUTBUTTERFLY', 3],
+])
+
+function structureLegCount(structure: string): number {
+  return structureLegCounts.get(structure.replaceAll('_', '').toUpperCase()) ?? 2
+}
 const strategyRankingLabels = new Set(['BEST_DIRECTIONAL_EDGE', 'HIGHEST_EXPECTED_VALUE', 'BEST_RISK_EFFICIENCY', 'BEST_BALANCED'])
 const priceEffects = new Set(['DEBIT', 'CREDIT'])
 const spreadRankingLabels = new Set([
@@ -84,17 +100,32 @@ export function parseAuthoritativeView(candidate: unknown): PredictiveTradeView 
 }
 
 function dropMismatchedForecastCompatibility(value: unknown): void {
-  if (!record(value) || !nonEmpty(value.predictionId) || !record(value.forecastCompatibility)) return
-  const evidence = value.forecastCompatibility.evidence
-  if (!Array.isArray(evidence)) return
-  const mismatched = evidence.some((item) => record(item)
-    && nonEmpty(item.forecastId)
-    && item.forecastId !== value.predictionId)
-  if (!mismatched) return
-  delete value.forecastCompatibility
-  if (!Array.isArray(value.strategyOpportunities)) return
-  for (const item of value.strategyOpportunities) {
-    if (record(item)) delete item.forecastCompatibility
+  if (!record(value) || !nonEmpty(value.predictionId)) return
+  if (record(value.forecastCompatibility)) {
+    const evidence = value.forecastCompatibility.evidence
+    const mismatched = Array.isArray(evidence) && evidence.some((item) => record(item)
+      && nonEmpty(item.forecastId)
+      && item.forecastId !== value.predictionId)
+    if (mismatched) {
+      delete value.forecastCompatibility
+      if (Array.isArray(value.strategyOpportunities)) {
+        for (const item of value.strategyOpportunities) {
+          if (record(item)) delete item.forecastCompatibility
+        }
+      }
+    }
+  }
+  if (!record(value.forecastAcceptance) || !nonEmpty(value.forecastAcceptance.acceptanceId)) return
+  const acceptanceId = value.forecastAcceptance.acceptanceId
+  if (Array.isArray(value.spreads)) {
+    value.spreads = value.spreads.filter((item) => !record(item)
+      || !nonEmpty(item.forecastAcceptanceId)
+      || item.forecastAcceptanceId === acceptanceId)
+  }
+  if (Array.isArray(value.strategyOpportunities)) {
+    value.strategyOpportunities = value.strategyOpportunities.filter((item) => !record(item)
+      || !nonEmpty(item.forecastAcceptanceId)
+      || item.forecastAcceptanceId === acceptanceId)
   }
 }
 
@@ -1190,7 +1221,7 @@ function researchTrade(value: unknown): value is ResearchTradeView {
     && nonEmpty(trade.candidate_id)
     && nonEmpty(trade.policy_version)
     && Array.isArray(trade.legs)
-    && trade.legs.length === 2
+    && trade.legs.length === structureLegCount(trade.structure)
     && trade.legs.every((leg) => record(leg)
       && nonEmpty(leg.contract_id)
       && (leg.action === 'BUY' || leg.action === 'SELL')
@@ -1275,7 +1306,7 @@ function position(value: unknown): value is PositionView {
     && nonEmpty(item.candidateId)
     && (item.legs === undefined
       || (Array.isArray(item.legs)
-        && (item.legs.length === 1 || item.legs.length === 2)
+        && item.legs.length === structureLegCount(item.structure)
         && item.legs.every(positionLeg)))
     && (item.markHistory === undefined
       || (Array.isArray(item.markHistory)
@@ -1440,7 +1471,7 @@ function strategyOpportunity(value: unknown): value is StrategyOpportunityView {
   const item = value as unknown as StrategyOpportunityView
   const isSingle = item.kind === 'LONG_CALL' || item.kind === 'LONG_PUT'
   const legsValid = Array.isArray(item.legs)
-    && item.legs.length === (isSingle ? 1 : 2)
+    && item.legs.length === (isSingle ? 1 : structureLegCount(item.kind))
     && item.legs.every((leg) => record(leg)
       && nonEmpty(leg.contractId)
       && (leg.action === 'BUY' || leg.action === 'SELL')
