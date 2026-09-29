@@ -707,6 +707,63 @@ describe('authoritative market application', () => {
     expect(screen.getAllByText('SCENARIO_EVALUATED').length).toBeGreaterThanOrEqual(1)
   })
 
+  it('keeps the cockpit open when warm compatibility lags the current forecast', async () => {
+    const view = structuredClone(authoritativeTestView)
+    view.forecastCompatibility = {
+      gateMode: 'SHADOW',
+      policyVersion: 'TASTYCAST_FORECAST_COMPATIBILITY_SHADOW_V1',
+      authority: 'SHADOW_ONLY_UNCALIBRATED',
+      observations: 1,
+      passes: 1,
+      shadowRejections: 0,
+      indeterminate: 0,
+      gateEligible: false,
+      evidence: [{
+        compatibilityId: 'compatibility/stale-forecast/test-snapshot/candidate/shadow-v1',
+        forecastId: 'stale-forecast',
+        snapshotId: 'test-snapshot',
+        candidateId: 'candidate-1',
+        structureKind: 'LONG_CALL',
+        objective: 'REACH_ECONOMIC_BREAKEVEN',
+        fit: 'HIGH',
+        disposition: 'PASS',
+        gateMode: 'SHADOW',
+        gateEligible: false,
+        primaryBarrier: null,
+        secondaryBarrier: null,
+        reasonCodes: ['ECONOMIC_BREAKEVEN_HIGH_REACHABILITY'],
+        policyVersion: 'TASTYCAST_FORECAST_COMPATIBILITY_SHADOW_V1',
+      }],
+    }
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue({ ok: true, json: async () => view } as Response)
+
+    render(<App />)
+
+    expect(await screen.findByText('SPY')).toBeInTheDocument()
+    expect(screen.queryByText('Market data unavailable')).not.toBeInTheDocument()
+  })
+
+  it('still rejects malformed compatibility for the current forecast', async () => {
+    const view = structuredClone(authoritativeTestView)
+    view.forecastCompatibility = {
+      gateMode: 'SHADOW',
+      policyVersion: 'TASTYCAST_FORECAST_COMPATIBILITY_SHADOW_V1',
+      authority: 'SHADOW_ONLY_UNCALIBRATED',
+      observations: 1,
+      passes: 1,
+      shadowRejections: 0,
+      indeterminate: 0,
+      gateEligible: false,
+      evidence: [],
+    }
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue({ ok: true, json: async () => view } as Response)
+
+    render(<App />)
+
+    expect(await screen.findByText('Market data unavailable')).toBeInTheDocument()
+    expect(screen.getByText(/failed its runtime contract/i)).toBeInTheDocument()
+  })
+
   it('hides legacy expressions and spreads when the forecast gate is missing', async () => {
     const view = authoritativeSpreadTestView()
     view.forecastAcceptance = undefined

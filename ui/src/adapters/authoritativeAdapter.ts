@@ -75,11 +75,27 @@ export function authoritativeAdapter(url: string): PredictiveViewAdapter {
 
 export function parseAuthoritativeView(candidate: unknown): PredictiveTradeView {
   normalizeOptionalShadowChallengers(candidate)
+  dropMismatchedForecastCompatibility(candidate)
   const reason = contractBreakReason(candidate)
   if (reason) {
     throw new Error(`Authoritative projection failed its runtime contract (${reason})`)
   }
   return candidate as PredictiveTradeView
+}
+
+function dropMismatchedForecastCompatibility(value: unknown): void {
+  if (!record(value) || !nonEmpty(value.predictionId) || !record(value.forecastCompatibility)) return
+  const evidence = value.forecastCompatibility.evidence
+  if (!Array.isArray(evidence)) return
+  const mismatched = evidence.some((item) => record(item)
+    && nonEmpty(item.forecastId)
+    && item.forecastId !== value.predictionId)
+  if (!mismatched) return
+  delete value.forecastCompatibility
+  if (!Array.isArray(value.strategyOpportunities)) return
+  for (const item of value.strategyOpportunities) {
+    if (record(item)) delete item.forecastCompatibility
+  }
 }
 
 function normalizeOptionalShadowChallengers(value: unknown): void {
@@ -469,6 +485,7 @@ function controlPlaneBreakReason(value: unknown): string | null {
 
 function sensorHeader(value: unknown): boolean {
   if (!record(value) || !record(value.evidence)) return false
+  const evidence = value.evidence
   const tags = new Set(['REAL', 'PROXY', 'MISSING'])
   const evidenceKeys = [
     'ivRank', 'ivMinusHv', 'liquidity', 'earnings', 'macro',
@@ -491,7 +508,7 @@ function sensorHeader(value: unknown): boolean {
     && typeof value.noTrade === 'boolean'
     && (value.primaryTemplateId === null || nonEmpty(value.primaryTemplateId))
     && (value.alternateTemplateId === null || nonEmpty(value.alternateTemplateId))
-    && evidenceKeys.every((key) => tags.has(String(value.evidence[key])))
+    && evidenceKeys.every((key) => tags.has(String(evidence[key])))
     && Array.isArray(value.reasons)
     && value.reasons.every(nonEmpty)
 }

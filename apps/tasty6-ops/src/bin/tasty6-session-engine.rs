@@ -1018,6 +1018,12 @@ struct FastWarmOutput {
     oi_landscapes: BTreeMap<String, OiLandscape>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct ForecastSensorState {
+    probability_up: Option<f64>,
+    quality_low: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 struct FastFlowBucket {
     bucket: i64,
@@ -2315,6 +2321,12 @@ impl LiveSimulationRuntime {
         probe.last_rejection = None;
         probe.forced_wave_id = None;
         probe.forced_candidate_id = Some(evaluation.candidate.candidate_id.to_string());
+        // Range structures take the same risk-first path in warm preflight that they use at
+        // submission time. Without this, the magazine can reject an iron condor or butterfly on
+        // directional target/EV gates even though the final range submission intentionally skips
+        // those gates.
+        probe.forced_range_condor =
+            spread_wave_direction(evaluation.candidate.kind) == WaveDirection::None;
         let selected_before = probe.selected_orders;
         let rejections_before = probe.selection_rejections.clone();
         probe.consider_with_wave(
@@ -4563,6 +4575,11 @@ impl LiveOptionSurfaces {
             .filter(|candidate| spread_wave_direction(candidate.kind) == WaveDirection::Down)
             .cloned()
             .collect::<Vec<_>>();
+        let fast_range_candidates = fast_candidates_to_evaluate
+            .iter()
+            .filter(|candidate| spread_wave_direction(candidate.kind) == WaveDirection::None)
+            .cloned()
+            .collect::<Vec<_>>();
         let magazine_exit_policy = fast_magazine_exit_policy(projection);
         let mut fast_spread_evaluations = evaluate_spreads(
             &fast_up_candidates,
@@ -4583,6 +4600,13 @@ impl LiveOptionSurfaces {
                 eprintln!("FAST_DOWN_SPREAD_EVALUATION_FAILED: {error}");
                 Vec::new()
             }),
+        );
+        fast_spread_evaluations.extend(
+            evaluate_spreads(&fast_range_candidates, &scenario_set, &magazine_exit_policy)
+                .unwrap_or_else(|error| {
+                    eprintln!("FAST_RANGE_SPREAD_EVALUATION_FAILED: {error}");
+                    Vec::new()
+                }),
         );
         let separately_evaluated_counterfactuals =
             if forecast_accepted && compatibility_policy.mode == CompatibilityGateMode::Hard {
@@ -4924,6 +4948,7 @@ struct SessionEngine {
     sensor_cache: SensorCache,
     daily_bars: DailyBarCache,
     economic_calendar: EconomicCalendar,
+    forecast_sensor_state: BTreeMap<String, ForecastSensorState>,
 }
 
 impl SessionEngine {
@@ -5170,6 +5195,7 @@ impl SessionEngine {
             sensor_cache: load_sensor_cache(&arguments.sensor_cache_file),
             daily_bars: load_daily_bar_cache(&arguments.daily_bars_file),
             economic_calendar: load_economic_calendar(&arguments.economic_calendar_file),
+            forecast_sensor_state: BTreeMap::new(),
         })
     }
 
@@ -5835,25 +5861,13 @@ impl SessionEngine {
             .warm_projections
             .get(symbol)
             .map(|warmed| &warmed.projection);
+        let probability_up = self.probability_for(symbol).unwrap_or(0.5);
         let archetype = projection
             .and_then(|item| item.forecast_acceptance.as_ref())
             .and_then(|value| value.get("archetype"))
             .and_then(Value::as_str)
             .map(match_archetype_from_label)
-            .unwrap_or(MatchArchetype::Uncertain);
-        let probability_up = self
-            .fast_entry
-            .latest_evidence
-            .iter()
-            .find(|item| item.symbol == symbol)
-            .and_then(|item| item.probability_up)
-            .or_else(|| {
-                projection
-                    .and_then(|item| item.forecast_acceptance.as_ref())
-                    .and_then(|value| value.get("probabilityUp"))
-                    .and_then(Value::as_f64)
-            })
-            .unwrap_or(0.5);
+            .unwrap_or_else(|| match_archetype_from_probability(probability_up));
         let iv_regime = projection
             .and_then(|item| item.tastycast.as_ref())
             .and_then(|value| value.get("regime").or_else(|| value.get("marketRegime")))
@@ -7231,6 +7245,13 @@ impl SessionEngine {
                 now,
                 self.last_snapshot_at,
             )?;
+            self.forecast_sensor_state.insert(
+                symbol.to_ascii_uppercase(),
+                ForecastSensorState {
+                    probability_up: projection.model_up_probability,
+                    quality_low: low_or_abstain_forecast_quality(projection.tastycast.as_ref()),
+                },
+            );
             attach_v4_forecast_center(
                 &mut projection,
                 self.skill_matrix.as_ref(),
@@ -7274,6 +7295,7 @@ impl SessionEngine {
             if let Some(warmed) = self.fast_entry.warm_projections.get(symbol) {
                 apply_warm_option_projection(&mut projection, warmed);
             }
+            drop_mismatched_forecast_compatibility(&mut projection);
             attach_wave_chart(&mut projection, self.fast_entry.oi_landscapes.get(symbol))?;
             published.insert(symbol.clone(), projection);
         }
@@ -9113,7 +9135,7 @@ impl SessionEngine {
         };
         SensorInputs {
             probability_up: Some(snapshot.probability_up),
-            forecast_quality_low: snapshot.archetype == MatchArchetype::Uncertain,
+            forecast_quality_low: self.forecast_quality_is_low(symbol),
             regime,
             iv_rank,
             iv_acceleration_z,
@@ -9133,6 +9155,10 @@ impl SessionEngine {
     }
 
     fn probability_for(&self, symbol: &str) -> Option<f64> {
+        let key = symbol.to_ascii_uppercase();
+        if let Some(current) = self.forecast_sensor_state.get(&key) {
+            return current.probability_up;
+        }
         self.fast_entry
             .latest_evidence
             .iter()
@@ -9141,8 +9167,25 @@ impl SessionEngine {
             .or_else(|| {
                 self.fast_entry
                     .warm_projections
-                    .get(symbol)
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(symbol))
+                    .map(|(_, warmed)| warmed)
                     .and_then(|warmed| warmed.projection.model_up_probability)
+            })
+    }
+
+    fn forecast_quality_is_low(&self, symbol: &str) -> bool {
+        let key = symbol.to_ascii_uppercase();
+        if let Some(current) = self.forecast_sensor_state.get(&key) {
+            return current.quality_low;
+        }
+        self.fast_entry
+            .warm_projections
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(symbol))
+            .map(|(_, warmed)| warmed)
+            .is_some_and(|warmed| {
+                low_or_abstain_forecast_quality(warmed.projection.tastycast.as_ref())
             })
     }
 
@@ -10186,6 +10229,34 @@ fn attach_live_option_contracts(
     ))
 }
 
+fn drop_mismatched_forecast_compatibility(projection: &mut ReplayUiProjection) {
+    let Some(prediction_id) = projection.prediction_id.as_deref() else {
+        return;
+    };
+    let matches_prediction = projection
+        .forecast_compatibility
+        .as_ref()
+        .is_none_or(|summary| {
+            summary
+                .get("evidence")
+                .and_then(Value::as_array)
+                .is_some_and(|evidence| {
+                    evidence.iter().all(|item| {
+                        item.get("forecastId").and_then(Value::as_str) == Some(prediction_id)
+                    })
+                })
+        });
+    if matches_prediction {
+        return;
+    }
+    projection.forecast_compatibility = None;
+    for opportunity in &mut projection.strategy_opportunities {
+        if let Some(object) = opportunity.as_object_mut() {
+            object.remove("forecastCompatibility");
+        }
+    }
+}
+
 fn apply_warm_option_projection(projection: &mut ReplayUiProjection, warmed: &FastWarmProjection) {
     projection
         .contracts
@@ -10710,6 +10781,29 @@ fn match_archetype_from_label(label: &str) -> MatchArchetype {
         "STRONG_BEARISH" => MatchArchetype::StrongBearish,
         _ => MatchArchetype::Uncertain,
     }
+}
+
+fn match_archetype_from_probability(probability_up: f64) -> MatchArchetype {
+    if probability_up >= 0.70 {
+        MatchArchetype::StrongBullish
+    } else if probability_up >= 0.55 {
+        MatchArchetype::ModerateBullish
+    } else if probability_up <= 0.30 {
+        MatchArchetype::StrongBearish
+    } else if probability_up <= 0.45 {
+        MatchArchetype::ModerateBearish
+    } else {
+        MatchArchetype::Neutral
+    }
+}
+
+fn low_or_abstain_forecast_quality(tastycast: Option<&Value>) -> bool {
+    tastycast
+        .and_then(|value| value.get("quality"))
+        .and_then(Value::as_str)
+        .is_some_and(|quality| {
+            quality.eq_ignore_ascii_case("LOW") || quality.eq_ignore_ascii_case("ABSTAIN")
+        })
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -13411,6 +13505,85 @@ mod tests {
     use chrono::TimeZone;
 
     #[test]
+    fn forecast_sensor_fallbacks_match_the_served_forecast_contract() {
+        assert_eq!(
+            match_archetype_from_probability(0.70),
+            MatchArchetype::StrongBullish
+        );
+        assert_eq!(
+            match_archetype_from_probability(0.69),
+            MatchArchetype::ModerateBullish
+        );
+        assert_eq!(
+            match_archetype_from_probability(0.31),
+            MatchArchetype::ModerateBearish
+        );
+        assert_eq!(
+            match_archetype_from_probability(0.30),
+            MatchArchetype::StrongBearish
+        );
+        assert!(low_or_abstain_forecast_quality(Some(
+            &json!({"quality":"LOW"})
+        )));
+        assert!(low_or_abstain_forecast_quality(Some(
+            &json!({"quality":"ABSTAIN"})
+        )));
+        assert!(!low_or_abstain_forecast_quality(Some(
+            &json!({"quality":"MEDIUM"})
+        )));
+    }
+
+    #[test]
+    fn stale_warm_compatibility_is_removed_from_the_current_forecast() {
+        let mut projection = serde_json::from_slice::<ReplayUiProjection>(include_bytes!(
+            "../../../../ui/public/replay-view.json"
+        ))
+        .unwrap();
+        projection.prediction_id = Some("current-forecast".to_owned());
+        projection.forecast_compatibility = Some(json!({
+            "evidence": [{"forecastId":"stale-forecast"}]
+        }));
+        projection.strategy_opportunities = vec![json!({
+            "candidateId":"candidate-1",
+            "forecastCompatibility":{"forecastId":"stale-forecast"}
+        })];
+
+        drop_mismatched_forecast_compatibility(&mut projection);
+
+        assert!(projection.forecast_compatibility.is_none());
+        assert!(
+            projection.strategy_opportunities[0]
+                .get("forecastCompatibility")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn current_warm_compatibility_is_preserved() {
+        let mut projection = serde_json::from_slice::<ReplayUiProjection>(include_bytes!(
+            "../../../../ui/public/replay-view.json"
+        ))
+        .unwrap();
+        projection.prediction_id = Some("current-forecast".to_owned());
+        projection.forecast_compatibility = Some(json!({
+            "evidence": [{"forecastId":"current-forecast"}]
+        }));
+        projection.strategy_opportunities = vec![json!({
+            "candidateId":"candidate-1",
+            "forecastCompatibility":{"forecastId":"current-forecast"}
+        })];
+
+        drop_mismatched_forecast_compatibility(&mut projection);
+
+        assert!(projection.forecast_compatibility.is_some());
+        assert!(
+            projection.strategy_opportunities[0]
+                .get("forecastCompatibility")
+                .is_some()
+        );
+    }
+
+    #[test]
     fn decision_trace_primary_blocker_is_deterministic_and_specific() {
         let blockers = vec![
             decision_blocker(
@@ -14073,6 +14246,37 @@ mod tests {
         let (passed, reasons) = runtime.preflight_candidate(&evidence, &evaluation).unwrap();
         assert!(!passed);
         assert_eq!(reasons, vec!["NON_POSITIVE_EXPECTED_PNL"]);
+    }
+
+    #[test]
+    fn magazine_preflight_uses_range_submission_semantics() {
+        let at = Utc.with_ymd_and_hms(2026, 9, 18, 15, 0, 0).unwrap();
+        let mut runtime = LiveSimulationRuntime::new(SimExecutionPolicy::default()).unwrap();
+        runtime.last_market_at = Some(at);
+        let mut evaluation =
+            spread_evaluation_for_test(spread_candidate_for_entry_gate(), -1.0, 0.40, 0.20, 0.18);
+        evaluation.candidate.kind = SpreadKind::IronCondor;
+        evaluation.candidate.price_effect = PriceEffect::Credit;
+        evaluation.candidate.candidate_id = tasty6_core::CandidateId::derived("range-preflight");
+        arm_consider_quotes(&mut runtime, &evaluation.candidate, at);
+        let evidence = SimulationEvidence {
+            symbol: "AMD".to_owned(),
+            probability_up: Some(0.5),
+            evaluations: vec![evaluation.clone()],
+            fast_evaluations: vec![evaluation.clone()],
+            counterfactuals: Vec::new(),
+            forecast_accepted: true,
+            advised_kinds: vec![SpreadKind::IronCondor],
+            horizon_seconds: 300,
+            run_state: RunDirection::None,
+            forecast_observed_at: at,
+            predicted_move_bps: 10.0,
+        };
+
+        let (passed, reasons) = runtime.preflight_candidate(&evidence, &evaluation).unwrap();
+
+        assert!(passed, "range preflight was rejected: {reasons:?}");
+        assert_eq!(reasons, vec!["CONSIDER_GREEN"]);
     }
 
     #[test]
