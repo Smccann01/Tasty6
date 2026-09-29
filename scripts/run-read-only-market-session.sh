@@ -4,6 +4,7 @@ set -Eeuo pipefail
 
 readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly REPOSITORY_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+cd -- "${REPOSITORY_DIR}"
 readonly DURATION_SECONDS="${1:-28800}"
 readonly PRIMARY_SYMBOL="${2:-SPY}"
 readonly TRADING_DATE="$(TZ=America/Chicago date +%F)"
@@ -86,6 +87,8 @@ mv -- "${RESEARCH_PINS}.partial" "${RESEARCH_PINS}"
   --chain-refresh-seconds 900 \
   --position-pins-file "${POSITION_PINS}" \
   --research-pins-file "${RESEARCH_PINS}" \
+  --sensor-cache-file "${OPERATIONS_DIR}/sensor-cache.json" \
+  --daily-bars-file "${OPERATIONS_DIR}/daily-bars.json" \
   >"${SESSION_ROOT}/recorder.log" 2>&1 &
 readonly RECORDER_PID="$!"
 
@@ -286,6 +289,9 @@ fi
   --tastycast-state-dir "${TASTYCAST_STATE}" \
   --research-trade-ledger-file "${RESEARCH_TRADE_LEDGER}" \
   --operator-inbox "${OPERATOR_INBOX}" \
+  --sensor-cache-file "${OPERATIONS_DIR}/sensor-cache.json" \
+  --daily-bars-file "${OPERATIONS_DIR}/daily-bars.json" \
+  --economic-calendar-file "${REPOSITORY_DIR}/config/economic-calendar.json" \
   "${STRIKE_EVIDENCE_ARGS[@]}" \
   "${V4_RESEARCH_ARGS[@]}" \
   "${FAST_WAVE_ARGS[@]}" \

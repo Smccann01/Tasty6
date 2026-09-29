@@ -74,6 +74,10 @@ struct Arguments {
     /// Rolling daily OHLC used for pre-open 20/50 SMA and 10-day ATR.
     #[arg(long, default_value = "data/operations/daily-bars.json")]
     daily_bars_file: PathBuf,
+    /// Authenticate, write market-metrics + VIX, pull historical daily bars, then exit.
+    /// Does not open a DXLink quote stream or keep a session running.
+    #[arg(long, default_value_t = false)]
+    seed_sensor_feeds: bool,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -122,6 +126,9 @@ async fn run(arguments: Arguments) -> Result<()> {
     let environment = TastyEnvironment::from(arguments.environment);
     if environment == TastyEnvironment::Certification {
         bail!("certification does not provide market data; use --environment production");
+    }
+    if arguments.seed_sensor_feeds {
+        return seed_sensor_feeds_and_exit(&arguments).await;
     }
 
     let symbol = arguments.symbol.to_ascii_uppercase();
@@ -220,7 +227,13 @@ async fn run(arguments: Arguments) -> Result<()> {
     ));
 
     let quote_token = client.quote_token(&access_token).await?;
-    match seed_daily_bars(&quote_token, &poll_symbols, &arguments.daily_bars_file).await {
+    match seed_daily_bars(
+        &quote_token,
+        &poll_symbols,
+        &arguments.daily_bars_file,
+        Duration::from_secs(20),
+    )
+    .await {
         Ok(count) => println!(
             "DAILY_BARS     {count} symbols -> {}",
             arguments.daily_bars_file.display()
@@ -1305,13 +1318,59 @@ async fn refresh_sensor_cache(
     Ok(metrics.len())
 }
 
+async fn seed_sensor_feeds_and_exit(arguments: &Arguments) -> Result<()> {
+    let symbol = arguments.symbol.to_ascii_uppercase();
+    let mut poll_symbols = vec![symbol];
+    for extra in ["SPY", "QQQ", "IWM"] {
+        if !poll_symbols
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case(extra))
+        {
+            poll_symbols.push(extra.to_owned());
+        }
+    }
+    println!("MODE           SEED_SENSOR_FEEDS");
+    println!("AUTH           KEYRING");
+    let credentials = load_tasty_credentials(TastyEnvironment::Production).await?;
+    let client = ReadOnlyTastyClient::new(TastyEnvironment::Production)?;
+    let access_token = client.authenticate(&credentials).await?;
+    let metrics = refresh_sensor_cache(
+        &client,
+        &credentials,
+        &poll_symbols,
+        &arguments.sensor_cache_file,
+    )
+    .await
+    .context("sensor cache")?;
+    println!(
+        "SENSOR_CACHE    {metrics} symbols -> {}",
+        arguments.sensor_cache_file.display()
+    );
+    let quote_token = client.quote_token(&access_token).await?;
+    let bars = seed_daily_bars(
+        &quote_token,
+        &poll_symbols,
+        &arguments.daily_bars_file,
+        Duration::from_secs(60),
+    )
+    .await
+    .context("daily bars")?;
+    println!(
+        "DAILY_BARS     {bars} symbols -> {}",
+        arguments.daily_bars_file.display()
+    );
+    println!("SEED_SENSOR_FEEDS=PASS");
+    Ok(())
+}
+
 async fn seed_daily_bars(
     quote_token: &tasty6_market::QuoteToken,
     symbols: &[String],
     path: &Path,
+    timeout: Duration,
 ) -> Result<usize> {
     let from = Utc::now() - ChronoDuration::days(80);
-    let fetched = fetch_daily_candles(quote_token, symbols, from, Duration::from_secs(20)).await?;
+    let fetched = fetch_daily_candles(quote_token, symbols, from, timeout).await?;
     let mut cache: serde_json::Value = if path.exists() {
         serde_json::from_slice(&fs::read(path)?).unwrap_or_else(|_| {
             json!({"version":"daily-bars-v1","symbols":{}})
