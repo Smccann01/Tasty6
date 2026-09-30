@@ -58,6 +58,7 @@ function strikeModelEvidence(): StrikeModelEvidenceView {
 
 afterEach(() => {
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
   window.history.replaceState({}, '', '/')
 })
 
@@ -187,6 +188,24 @@ describe('authoritative market application', () => {
   })
 
   it('opens a recorded forecast when the live session has not published the ticker', async () => {
+    const streams: Array<{ url: string; closed: boolean }> = []
+    class EventSourceStub {
+      readonly url: string
+      closed = false
+
+      constructor(url: string | URL) {
+        this.url = String(url)
+        streams.push(this)
+      }
+
+      addEventListener() {}
+      removeEventListener() {}
+
+      close() {
+        this.closed = true
+      }
+    }
+    vi.stubGlobal('EventSource', EventSourceStub)
     const reference = marketOnlyTestView()
     reference.symbol = 'SPY'
     reference.discoveryUniverse = ['SPY', 'AMD']
@@ -214,6 +233,8 @@ describe('authoritative market application', () => {
     expect(screen.getByRole('dialog', { name: 'AMD' })).toBeInTheDocument()
     expect(screen.getByText(/Recorded forecast for AMD/)).toBeInTheDocument()
     expect(screen.queryByText('Market data unavailable')).not.toBeInTheDocument()
+    const liveAmdStream = streams.find(({ url }) => url.includes('symbol=AMD'))
+    expect(liveAmdStream?.closed).toBe(true)
   })
 
   it('does not confuse the SIM context selector with an active simulated execution loop', async () => {

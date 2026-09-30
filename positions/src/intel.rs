@@ -1,5 +1,9 @@
 //! Causal position intelligence: rank legal futures, never a naked short.
 
+// Values are bounded currency micros and the scenario scorer intentionally truncates fractional
+// micros after applying floating-point probabilities.
+#![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+
 use crate::{LegMark, LegPhase};
 use serde::{Deserialize, Serialize};
 
@@ -266,14 +270,19 @@ fn score_vertical_futures(snapshot: &PositionIntelSnapshot) -> (i64, i64, Vec<St
 
 fn mix(wave: Option<&IntelWave>) -> (f64, f64, f64) {
     let (p_c, p_r) = wave.map_or((DEFAULT_CONTINUATION, DEFAULT_FAIL), |wave| {
-        (wave.continuation.clamp(0.0, 1.0), wave.reversal.clamp(0.0, 1.0))
+        (
+            wave.continuation.clamp(0.0, 1.0),
+            wave.reversal.clamp(0.0, 1.0),
+        )
     });
     let stall = (1.0 - p_c - p_r).max(0.0);
     (p_c, p_r, stall)
 }
 
 fn capture_scale(wave: Option<&IntelWave>) -> f64 {
-    wave.map_or(0.0, |wave| (wave.remaining_mfe_bps / MFE_CAPTURE_BPS).clamp(0.0, 1.0))
+    wave.map_or(0.0, |wave| {
+        (wave.remaining_mfe_bps / MFE_CAPTURE_BPS).clamp(0.0, 1.0)
+    })
 }
 
 fn width_bps(snapshot: &PositionIntelSnapshot) -> f64 {
@@ -386,6 +395,7 @@ fn pick_hold_or_flatten(
     hold_vertical(ev_flatten, ev_hold, ev_lift, reasons)
 }
 
+#[must_use]
 pub fn map_intel_to_manager(
     decision: &PositionIntelDecision,
 ) -> Option<(crate::ManagerAction, crate::ExitTrigger, &'static str)> {
@@ -458,7 +468,13 @@ mod tests {
         }
     }
 
-    fn debit_snap(mfe: f64, long_v: i64, short_c: i64, spot: i64, short_k: i64) -> PositionIntelSnapshot {
+    fn debit_snap(
+        mfe: f64,
+        long_v: i64,
+        short_c: i64,
+        spot: i64,
+        short_k: i64,
+    ) -> PositionIntelSnapshot {
         let pnl = -248_000_000 + long_v - short_c - 2_000_000;
         PositionIntelSnapshot {
             structure: "CALL_DEBIT_SPREAD".to_owned(),
@@ -487,10 +503,12 @@ mod tests {
         assert_eq!(decision.target_contract_id.as_deref(), Some("C190"));
         assert!(decision.ev_lift > decision.ev_hold);
         assert!(decision.ev_lift > decision.ev_flatten);
-        assert!(decision
-            .reason_codes
-            .iter()
-            .any(|code| code == "REMAINING_MFE_BEHIND_SHORT_STRIKE"));
+        assert!(
+            decision
+                .reason_codes
+                .iter()
+                .any(|code| code == "REMAINING_MFE_BEHIND_SHORT_STRIKE")
+        );
     }
 
     #[test]
@@ -498,10 +516,12 @@ mod tests {
         let snap = debit_snap(10.0, 400_000_000, 80_000_000, 185_000_000, 190_000_000);
         let decision = decide(&snap);
         assert_ne!(decision.action, IntelAction::LiftShortRunner);
-        assert!(decision
-            .reason_codes
-            .iter()
-            .any(|code| code == "WIDTH_ALREADY_CONSUMED"));
+        assert!(
+            decision
+                .reason_codes
+                .iter()
+                .any(|code| code == "WIDTH_ALREADY_CONSUMED")
+        );
     }
 
     #[test]
@@ -607,10 +627,12 @@ mod tests {
         snap.wave = None;
         let decision = decide(&snap);
         assert_ne!(decision.action, IntelAction::LiftShortRunner);
-        assert!(decision
-            .reason_codes
-            .iter()
-            .any(|code| code == "NO_WAVE_HEALTH_NO_RUNNER"));
+        assert!(
+            decision
+                .reason_codes
+                .iter()
+                .any(|code| code == "NO_WAVE_HEALTH_NO_RUNNER")
+        );
     }
 
     #[test]
@@ -706,9 +728,11 @@ mod tests {
         };
         let decision = decide(&snap);
         assert_eq!(decision.action, IntelAction::FlattenResidual);
-        assert!(decision
-            .reason_codes
-            .iter()
-            .any(|code| code == "ROOT_ABSOLUTE_STOP"));
+        assert!(
+            decision
+                .reason_codes
+                .iter()
+                .any(|code| code == "ROOT_ABSOLUTE_STOP")
+        );
     }
 }

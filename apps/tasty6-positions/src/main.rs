@@ -640,7 +640,7 @@ fn manage_replay(
             let action = update.decision.action;
             match action {
                 ManagerAction::Hold | ManagerAction::CloseShortKeepLong => {
-                    hold_count = hold_count.saturating_add(1)
+                    hold_count = hold_count.saturating_add(1);
                 }
                 ManagerAction::ExitRequired | ManagerAction::CloseResidualLong => {
                     exit_count = exit_count.saturating_add(1);

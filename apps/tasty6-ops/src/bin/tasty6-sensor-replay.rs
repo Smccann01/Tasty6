@@ -12,14 +12,14 @@ use tasty6_options::{
 #[command(name = "tasty6-sensor-replay")]
 #[command(about = "Replay recorded sensor frames and group picks by market state")]
 struct Arguments {
-    /// JSON array of SensorReplayFrame objects, or { "frames": [...] }.
+    /// JSON array of `SensorReplayFrame` objects, or { "frames": [...] }.
     fixture: Option<PathBuf>,
     /// Recorded session directory with tastycast/forecasts.t6j.
     #[arg(long)]
     session: Option<PathBuf>,
     #[arg(long)]
     output: Option<PathBuf>,
-    /// Maximum TastyCast forecast frames to keep after striding.
+    /// Maximum `TastyCast` forecast frames to keep after striding.
     #[arg(long, default_value_t = 400)]
     max_frames: usize,
     /// Keep every Nth forecast event.
@@ -36,16 +36,14 @@ struct Arguments {
 fn main() -> Result<()> {
     let arguments = Arguments::parse();
     let frames = if let Some(session) = arguments.session.as_deref() {
-        frames_from_session(
-            session,
-            &arguments,
-        )?
+        frames_from_session(session, &arguments)?
     } else {
         let fixture = arguments
             .fixture
             .as_ref()
             .context("pass a fixture path or --session")?;
-        let bytes = fs::read(fixture).with_context(|| format!("could not read {}", fixture.display()))?;
+        let bytes =
+            fs::read(fixture).with_context(|| format!("could not read {}", fixture.display()))?;
         parse_frames(&bytes)?
     };
     let report = replay_sensor_frames(&frames);
@@ -108,8 +106,11 @@ fn frames_from_session(session: &Path, arguments: &Arguments) -> Result<Vec<Sens
         if !seen.is_multiple_of(stride) {
             continue;
         }
-        if let Some(symbol) = event.payload.get("symbol").and_then(serde_json::Value::as_str) {
-            if let Some(probability) = event
+        if let Some(symbol) = event
+            .payload
+            .get("symbol")
+            .and_then(serde_json::Value::as_str)
+            && let Some(probability) = event
                 .payload
                 .get("horizons")
                 .and_then(serde_json::Value::as_array)
@@ -129,11 +130,10 @@ fn frames_from_session(session: &Path, arguments: &Arguments) -> Result<Vec<Sens
                                 .and_then(serde_json::Value::as_f64)
                         })
                 })
-            {
-                extras
-                    .index_p_up
-                    .insert(symbol.to_ascii_uppercase(), probability);
-            }
+        {
+            extras
+                .index_p_up
+                .insert(symbol.to_ascii_uppercase(), probability);
         }
         if let Some(frame) = sensor_frame_from_tastycast_forecast(&event.payload, &extras) {
             frames.push(frame);

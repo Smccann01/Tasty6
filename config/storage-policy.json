@@ -12,7 +12,17 @@
     "maximum_bytes": 1073741824
   },
   "checkpoints": {
-    "interval_seconds": 180
+    "interval_seconds": 0,
+    "mode": "online_state_at_clean_shutdown_or_material_change"
+  },
+  "runtime": {
+    "medium": "tmpfs",
+    "root": "$XDG_RUNTIME_DIR/tasty6",
+    "maximum_session_bytes": 1073741824,
+    "swap_allowed": false,
+    "raw_market_capture": "disabled",
+    "forecast_evidence_journals": "disabled",
+    "cleanup": "delete_transient_session_after_compact_checkpoint"
   },
   "retention_days": {
     "ordinary_session_hot": 1,
@@ -21,13 +31,15 @@
     "tier_d_projection": 2
   },
   "budgets": {
-    "live_session_root_bytes": 12884901888,
+    "live_session_root_bytes": 0,
+    "persistent_session_summary_bytes": 10485760,
+    "persistent_safety_ledger_bytes": 10485760,
     "minimum_free_bytes_before_session": 21474836480,
-    "learning_database_bytes": 2147483648,
-    "retained_recent_sessions": 2,
-    "forecast_examples": 250000,
-    "forecast_examples_per_horizon_regime": 5000,
-    "trade_examples": 100000,
+    "learning_database_bytes": 0,
+    "retained_recent_sessions": 0,
+    "forecast_examples": 0,
+    "forecast_examples_per_horizon_regime": 0,
+    "trade_examples": 0,
     "conformal_observations_per_horizon": 512
   },
   "golden_sessions": {
@@ -36,5 +48,5 @@
     "retention_days": null,
     "required_checks": ["manifest", "sha256", "replay_restore"]
   },
-  "deletion_mode": "automatic-after-verified-learning-compilation"
+  "deletion_mode": "online_learn_then_discard_from_tmpfs"
 }

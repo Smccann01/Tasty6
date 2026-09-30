@@ -37,6 +37,7 @@ pub struct NormalizedMarketEvent {
 pub struct DxlinkSubscription {
     pub underlying_streamer_symbols: Vec<String>,
     pub option_streamer_symbols: Vec<String>,
+    pub aggregation_period_seconds: f64,
     pub activity_start: Option<DateTime<Utc>>,
     pub activity_end: Option<DateTime<Utc>>,
 }
@@ -137,6 +138,7 @@ fn parse_compact_rows(
     Ok(events)
 }
 
+#[allow(clippy::too_many_lines)]
 fn field_layouts(event_type: &str) -> Result<&'static [&'static [&'static str]], DxlinkParseError> {
     match event_type {
         "Quote" => Ok(&[
@@ -788,7 +790,11 @@ where
         "CHANNEL_OPENED"
             if frame.get("channel").and_then(Value::as_u64) == Some(u64::from(FEED_CHANNEL)) =>
         {
-            send_json(socket, feed_setup_frame()).await?;
+            send_json(
+                socket,
+                feed_setup_frame(subscription.aggregation_period_seconds),
+            )
+            .await?;
         }
         "FEED_CONFIG"
             if frame.get("channel").and_then(Value::as_u64) == Some(u64::from(FEED_CHANNEL)) =>
@@ -839,10 +845,10 @@ fn channel_request_frame() -> Value {
     json!({"type":"CHANNEL_REQUEST","channel":FEED_CHANNEL,"service":"FEED","parameters":{"contract":"AUTO"}})
 }
 
-fn feed_setup_frame() -> Value {
+fn feed_setup_frame(aggregation_period_seconds: f64) -> Value {
     json!({
         "type":"FEED_SETUP", "channel":FEED_CHANNEL,
-        "acceptAggregationPeriod":0.1, "acceptDataFormat":"COMPACT",
+        "acceptAggregationPeriod":aggregation_period_seconds, "acceptDataFormat":"COMPACT",
         "acceptEventFields": {
             "Quote":["eventType","eventSymbol","eventTime","sequence","timeNanoPart","bidTime","bidExchangeCode","bidPrice","bidSize","askTime","askExchangeCode","askPrice","askSize"],
             "Trade":["eventType","eventSymbol","eventTime","time","sequence","timeNanoPart","exchangeCode","price","change","size","dayVolume","dayTurnover","tickDirection","extendedTradingHours"],
@@ -955,6 +961,8 @@ fn validate_subscription(subscription: &DxlinkSubscription) -> Result<(), Dxlink
             .any(|symbol| symbol.trim().is_empty())
         || has_duplicates(&subscription.underlying_streamer_symbols)
         || has_duplicates(&subscription.option_streamer_symbols)
+        || !subscription.aggregation_period_seconds.is_finite()
+        || !(0.1..=5.0).contains(&subscription.aggregation_period_seconds)
     {
         return Err(DxlinkError::InvalidSubscription);
     }
@@ -1004,10 +1012,13 @@ pub async fn fetch_daily_candles(
     if symbols.is_empty() || limit.is_zero() {
         return Err(DxlinkError::InvalidDuration);
     }
-    let (mut socket, _) = timeout(Duration::from_secs(10), connect_async(&quote_token.dxlink_url))
-        .await
-        .map_err(|_| DxlinkError::Transport)?
-        .map_err(|_| DxlinkError::Transport)?;
+    let (mut socket, _) = timeout(
+        Duration::from_secs(10),
+        connect_async(&quote_token.dxlink_url),
+    )
+    .await
+    .map_err(|_| DxlinkError::Transport)?
+    .map_err(|_| DxlinkError::Transport)?;
     send_json(&mut socket, setup_frame()).await?;
     let deadline = Instant::now() + limit;
     let mut subscribed = false;
@@ -1055,12 +1066,14 @@ pub async fn fetch_daily_candles(
                 send_json(&mut socket, channel_request_frame()).await?;
             }
             "CHANNEL_OPENED"
-                if frame.get("channel").and_then(Value::as_u64) == Some(u64::from(FEED_CHANNEL)) =>
+                if frame.get("channel").and_then(Value::as_u64)
+                    == Some(u64::from(FEED_CHANNEL)) =>
             {
-                send_json(&mut socket, feed_setup_frame()).await?;
+                send_json(&mut socket, feed_setup_frame(0.1)).await?;
             }
             "FEED_CONFIG"
-                if frame.get("channel").and_then(Value::as_u64) == Some(u64::from(FEED_CHANNEL))
+                if frame.get("channel").and_then(Value::as_u64)
+                    == Some(u64::from(FEED_CHANNEL))
                     && !subscribed =>
             {
                 let from_ms = from.timestamp_millis();
@@ -1326,6 +1339,7 @@ mod tests {
         let subscription = DxlinkSubscription {
             underlying_streamer_symbols: vec!["SPY".to_owned(), "AMD".to_owned()],
             option_streamer_symbols: vec![".SPY-A".to_owned(), ".SPY-B".to_owned()],
+            aggregation_period_seconds: 0.1,
             activity_start: None,
             activity_end: None,
         };
@@ -1351,6 +1365,7 @@ mod tests {
             option_streamer_symbols: (0..MAXIMUM_OPTION_STREAM_SYMBOLS)
                 .map(|index| format!(".OPT-{index}"))
                 .collect(),
+            aggregation_period_seconds: 0.1,
             activity_start: None,
             activity_end: None,
         };
@@ -1429,6 +1444,7 @@ mod tests {
         let duplicate = DxlinkSubscription {
             underlying_streamer_symbols: vec!["SPY".to_owned(), "SPY".to_owned()],
             option_streamer_symbols: vec![".SPY-A".to_owned()],
+            aggregation_period_seconds: 0.1,
             activity_start: None,
             activity_end: None,
         };
@@ -1440,6 +1456,7 @@ mod tests {
         let unbounded = DxlinkSubscription {
             underlying_streamer_symbols: (0..101).map(|index| format!("S{index}")).collect(),
             option_streamer_symbols: vec![".SPY-A".to_owned()],
+            aggregation_period_seconds: 0.1,
             activity_start: None,
             activity_end: None,
         };
@@ -1453,6 +1470,7 @@ mod tests {
             option_streamer_symbols: (0..=MAXIMUM_OPTION_STREAM_SYMBOLS)
                 .map(|index| format!(".SPY-{index}"))
                 .collect(),
+            aggregation_period_seconds: 0.1,
             activity_start: None,
             activity_end: None,
         };
@@ -1467,6 +1485,7 @@ mod tests {
         let mut subscription = DxlinkSubscription {
             underlying_streamer_symbols: vec!["AMD".to_owned()],
             option_streamer_symbols: vec![".AMD-A".to_owned(), ".AMD-B".to_owned()],
+            aggregation_period_seconds: 0.1,
             activity_start: None,
             activity_end: None,
         };
@@ -1494,6 +1513,7 @@ mod tests {
         let subscription = || DxlinkSubscription {
             underlying_streamer_symbols: vec!["AMD".to_owned()],
             option_streamer_symbols: vec![".AMD-A".to_owned(), ".AMD-B".to_owned()],
+            aggregation_period_seconds: 0.1,
             activity_start: None,
             activity_end: None,
         };

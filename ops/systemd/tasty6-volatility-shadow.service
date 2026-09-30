@@ -1,0 +1,27 @@
+[Unit]
+Description=Tasty 6 live multi-expiry volatility shadow (no broker writes)
+Wants=network-online.target tasty6-projection.service
+After=network-online.target tasty6-projection.service
+
+[Service]
+Type=exec
+EnvironmentFile=%h/.config/tasty6/environment
+ExecStart=/usr/bin/bash -c 'exec "$TASTY6_HOME/scripts/run-live-volatility-shadow.sh" 25200 SPY'
+TimeoutStartSec=infinity
+TimeoutStopSec=2min
+KillSignal=SIGINT
+SuccessExitStatus=130
+Restart=on-failure
+RestartSec=10s
+NoNewPrivileges=true
+PrivateTmp=true
+IPAccounting=true
+IOAccounting=true
+MemoryHigh=1536M
+MemoryMax=2G
+MemorySwapMax=0
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

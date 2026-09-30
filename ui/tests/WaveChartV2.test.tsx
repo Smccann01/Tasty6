@@ -78,6 +78,8 @@ describe('Wave Chart V2', () => {
     expect(screen.getAllByText('EXPANSION UP')).toHaveLength(2)
     expect(screen.getByText('63%')).toBeInTheDocument()
     expect(screen.getByText('Primary trade view')).toBeInTheDocument()
+    expect(screen.getByText('Top open interest')).toBeInTheDocument()
+    expect(screen.getByText('5,400')).toBeInTheDocument()
     expect(container.querySelectorAll('.wave-volume-bar')).toHaveLength(2)
     expect(container.querySelector('.wave-future-field')).toBeInTheDocument()
   })

@@ -212,5 +212,27 @@ describe('predictive chart health behavior', () => {
     expect(screen.getByText('TARGET +30%')).toBeInTheDocument()
     expect(screen.getByText('STOP -20%')).toBeInTheDocument()
     expect(screen.getByText('OPEN TRADE +13%')).toBeInTheDocument()
+    expect(screen.getByText('Scratch review')).toBeInTheDocument()
+    expect(screen.getByText(/hard ceiling unavailable from this producer/)).toBeInTheDocument()
+  })
+
+  it('separates the soft scratch review from the unconditional hard exit', () => {
+    const view = authoritativePositionTestView()
+    view.positions[0].hardExitDeadline = '2026-09-16T01:05:00Z'
+    const pair = contractPairs(view.contracts)[0]
+    render(
+      <PredictiveChart
+        view={view}
+        callContract={pair.call}
+        putContract={pair.put}
+        position={view.positions[0]}
+        onPause={() => undefined}
+        onResume={() => undefined}
+      />,
+    )
+
+    expect(screen.getByText('Hard-exit remaining')).toBeInTheDocument()
+    expect(screen.getByText(/hard exit/)).toBeInTheDocument()
+    expect(screen.getByText(/scratch review/)).toBeInTheDocument()
   })
 })

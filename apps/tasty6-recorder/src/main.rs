@@ -12,10 +12,11 @@ use tasty6_core::{OperatingMode, SessionId, SystemConfig, hash_config};
 use tasty6_market::{
     AccessToken, DxlinkSubscription, EquityOption, EquitySessionInfo, EquityTradingInfo,
     MarketRecorder, OptionRootHydration, OptionRosterCommand, OptionSubscriptionManager,
-    ReadOnlyTastyClient, SubscriptionOutcome, TastyCredentials, TastyEnvironment,
-    fetch_daily_candles, load_tasty_credentials, parse_active_equities, parse_chain,
-    parse_equity_session, parse_equity_trading_info, parse_market_metrics, parse_reference_price,
-    run_dxlink_stream, run_dxlink_stream_orchestrated,
+    ReadOnlyTastyClient, SubscriptionOutcome, SurfaceRosterPolicy, TastyCredentials,
+    TastyEnvironment, fetch_daily_candles, load_tasty_credentials, parse_active_equities,
+    parse_chain, parse_equity_session, parse_equity_trading_info, parse_market_metrics,
+    parse_reference_price, run_dxlink_stream, run_dxlink_stream_orchestrated,
+    select_surface_roster,
 };
 use tasty6_movers::{
     DailyMoverTracker, DailyTrackingConfig, MoverConfig, MoverEngine, TrackedMover, TrackingReason,
@@ -24,17 +25,185 @@ use tasty6_replay::SnapshotBuilder;
 use tokio::{sync::mpsc, time::sleep};
 
 const BUILTIN_MOVER_UNIVERSE: &str = include_str!("../../../config/mover-universe.txt");
+const FOCUS_ROOT_ADMISSION_SAMPLES: u8 = 3;
+const ATTACK_ROOT_ADMISSION_SAMPLES: u8 = 2;
+const FOCUS_ROOT_MISS_GRACE_SAMPLES: u8 = 12;
+const OPTION_ROOT_MINIMUM_RESIDENCY_SECONDS: i64 = 300;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct OptionPriorityPins {
+    attack: Vec<String>,
+    hot: Vec<String>,
+    research: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FocusRootObservation {
+    hits: u8,
+    misses: u8,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FocusRootTracker {
+    observations: BTreeMap<String, FocusRootObservation>,
+    stable: Vec<String>,
+}
+
+impl FocusRootTracker {
+    fn observe(
+        &mut self,
+        pins: &OptionPriorityPins,
+        primary: &str,
+        maximum_roots: usize,
+    ) -> Vec<String> {
+        let primary = primary.to_ascii_uppercase();
+        let current = pins
+            .attack
+            .iter()
+            .chain(&pins.hot)
+            .filter(|symbol| **symbol != primary)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        for (symbol, observation) in &mut self.observations {
+            if !current.contains(symbol) {
+                observation.misses = observation.misses.saturating_add(1);
+                // Admission is based on consecutive control-plane observations. Keeping the old
+                // hit count across a miss allowed a briefly recurring attack symbol to bypass the
+                // root-residency guard immediately, producing short-lived chain subscriptions
+                // that rarely survived long enough to collect both quotes and Greeks.
+                observation.hits = 0;
+            }
+        }
+        for symbol in &current {
+            let observation = self.observations.entry(symbol.clone()).or_default();
+            observation.hits = observation.hits.saturating_add(1);
+            observation.misses = 0;
+        }
+        self.observations
+            .retain(|_, observation| observation.misses <= FOCUS_ROOT_MISS_GRACE_SAMPLES);
+
+        let admitted = |symbol: &str, required: u8| {
+            self.observations
+                .get(symbol)
+                .is_some_and(|observation| observation.hits >= required)
+        };
+        let mut next = Vec::new();
+        for symbol in &pins.attack {
+            if symbol != &primary
+                && admitted(symbol, ATTACK_ROOT_ADMISSION_SAMPLES)
+                && !next.contains(symbol)
+            {
+                next.push(symbol.clone());
+            }
+        }
+        for symbol in &pins.hot {
+            if symbol != &primary
+                && admitted(symbol, FOCUS_ROOT_ADMISSION_SAMPLES)
+                && !next.contains(symbol)
+            {
+                next.push(symbol.clone());
+            }
+        }
+        // Preserve recently focused roots only as fallbacks. Current ranked attack/hot symbols
+        // must lead the next controlled rotation, while the residency guard below prevents this
+        // ordering from turning into network churn.
+        for symbol in &self.stable {
+            if symbol != &primary
+                && self.observations.contains_key(symbol)
+                && !next.contains(symbol)
+            {
+                next.push(symbol.clone());
+            }
+        }
+        next.truncate(maximum_roots);
+        self.stable.clone_from(&next);
+        next
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stabilize_option_roster(
+    proposed: &BTreeSet<String>,
+    subscribed: &BTreeSet<String>,
+    hydrated_at: &BTreeMap<String, chrono::DateTime<Utc>>,
+    position_pins: &BTreeSet<String>,
+    confirmed_attack_roots: &BTreeSet<String>,
+    focus_roots: &[String],
+    at: chrono::DateTime<Utc>,
+    maximum_roots: usize,
+) -> BTreeSet<String> {
+    let mut stable = BTreeSet::new();
+    let mut admit = |symbol: &String| {
+        if stable.len() < maximum_roots {
+            stable.insert(symbol.clone());
+        }
+    };
+    // Open positions always win. A confirmed attack may claim one of the remaining bounded slots
+    // immediately: attack windows are shorter than the ordinary five-minute root residency, so
+    // making them wait rendered the executable path unreachable. Hot/watch roots still respect
+    // residency and cannot churn subscriptions.
+    for symbol in position_pins {
+        admit(symbol);
+    }
+    for symbol in focus_roots
+        .iter()
+        .filter(|symbol| confirmed_attack_roots.contains(*symbol) && proposed.contains(*symbol))
+    {
+        admit(symbol);
+    }
+    let residency_cutoff = at - ChronoDuration::seconds(OPTION_ROOT_MINIMUM_RESIDENCY_SECONDS);
+    for symbol in subscribed.iter().filter(|symbol| {
+        hydrated_at
+            .get(*symbol)
+            .is_some_and(|hydrated| *hydrated > residency_cutoff)
+    }) {
+        admit(symbol);
+    }
+    // Once the dwell window has elapsed, hydrate the ranked focus path before ordinary movers.
+    // The tracker has already required repeated observations, and ordering is attack then hot.
+    for symbol in focus_roots
+        .iter()
+        .filter(|symbol| proposed.contains(*symbol))
+    {
+        admit(symbol);
+    }
+    for symbol in subscribed
+        .iter()
+        .filter(|symbol| proposed.contains(*symbol))
+    {
+        admit(symbol);
+    }
+    for symbol in proposed {
+        admit(symbol);
+    }
+    stable
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "tasty6-recorder")]
 #[command(about = "Read-only tastytrade market recorder; contains no order capability")]
+#[allow(clippy::struct_excessive_bools)]
 struct Arguments {
     #[arg(long, default_value = "SPY")]
     symbol: String,
     #[arg(long, default_value_t = 12)]
     max_contracts: usize,
+    /// Capture a frozen multi-expiry option roster for volatility research. Read-only.
+    #[arg(long, default_value_t = false)]
+    surface_research: bool,
+    #[arg(long, default_value_t = 4)]
+    surface_max_expirations: usize,
+    #[arg(long, default_value_t = 12)]
+    surface_contracts_per_expiration: usize,
+    #[arg(long, default_value_t = 1)]
+    surface_minimum_dte: i32,
+    #[arg(long, default_value_t = 60)]
+    surface_maximum_dte: i32,
     #[arg(long, default_value_t = 60)]
     duration_seconds: u64,
+    /// Retain exact provider payloads. Disable for RAM-first live operation after qualification.
+    #[arg(long, default_value_t = true, action = ArgAction::Set)]
+    persist_raw_captures: bool,
     #[arg(long, value_enum, default_value_t = EnvironmentArgument::Production)]
     environment: EnvironmentArgument,
     #[arg(long, default_value = "data/recordings")]
@@ -46,6 +215,18 @@ struct Arguments {
     mover_universe_file: Option<PathBuf>,
     #[arg(long, default_value_t = 100)]
     max_mover_symbols: usize,
+    /// Provider-side feed aggregation. A one-second live setting bounds network traffic while
+    /// preserving several observations per 15-second forecast decision.
+    #[arg(long, default_value_t = 0.1)]
+    feed_aggregation_seconds: f64,
+    /// Minimum interval retained for quote/trade ticks on discovery-only underlyings. Active
+    /// option roots remain full-rate; zero disables coalescing.
+    #[arg(long, default_value_t = 0)]
+    discovery_sample_ms: u64,
+    /// Hard ceiling for dynamically streamed option underlyings. Discovery underlyings remain
+    /// lightweight; only this many roots receive quotes, Greeks, summaries, and OI evidence.
+    #[arg(long, default_value_t = tasty6_market::MAXIMUM_OPTION_ROOTS)]
+    max_option_roots: usize,
     /// Optional daily tracking-roster JSON (or whitespace symbol list) whose underlyings also
     /// receive bounded option-chain subscriptions. The primary symbol is always included.
     #[arg(long)]
@@ -75,7 +256,7 @@ struct Arguments {
     #[arg(long, default_value = "data/operations/daily-bars.json")]
     daily_bars_file: PathBuf,
     /// Authenticate, write market-metrics + VIX, pull historical daily bars, then exit.
-    /// Does not open a DXLink quote stream or keep a session running.
+    /// Does not open a `DXLink` quote stream or keep a session running.
     #[arg(long, default_value_t = false)]
     seed_sensor_feeds: bool,
 }
@@ -119,11 +300,13 @@ struct CaptureStreamRequest<'a> {
     code_version: &'a str,
     duration: Duration,
     dynamic: bool,
+    maximum_option_roots: usize,
 }
 
 #[allow(clippy::too_many_lines)]
 async fn run(arguments: Arguments) -> Result<()> {
     let environment = TastyEnvironment::from(arguments.environment);
+    let surface_roster_policy = surface_policy(&arguments);
     if environment == TastyEnvironment::Certification {
         bail!("certification does not provide market data; use --environment production");
     }
@@ -134,6 +317,16 @@ async fn run(arguments: Arguments) -> Result<()> {
     let symbol = arguments.symbol.to_ascii_uppercase();
     let option_underlyings =
         load_option_underlyings(arguments.option_underlyings_file.as_ref(), &symbol)?;
+    if option_underlyings.len() > arguments.max_option_roots {
+        bail!(
+            "initial option roots ({}) exceed --max-option-roots ({})",
+            option_underlyings.len(),
+            arguments.max_option_roots
+        );
+    }
+    if arguments.surface_research && option_underlyings.len() != 1 {
+        bail!("--surface-research currently requires exactly one option underlying");
+    }
     let mut requested_movers = load_mover_universe(
         arguments.mover_universe_file.as_ref(),
         &symbol,
@@ -159,31 +352,58 @@ async fn run(arguments: Arguments) -> Result<()> {
     let config = recorder_config(
         &symbol,
         arguments.max_contracts,
+        arguments.feed_aggregation_seconds,
+        surface_roster_policy.as_ref(),
         arguments.require_overnight_permitted,
         &requested_movers,
         &option_underlyings,
         arguments.dynamic_mover_options,
+        arguments.max_option_roots,
+        arguments.discovery_sample_ms,
         arguments.chain_refresh_seconds,
         arguments.position_pins_file.as_ref(),
         arguments.research_pins_file.as_ref(),
+        arguments.persist_raw_captures,
     );
     let config_hash = hash_config(&config)?;
     let raw_path = session_directory.join("raw.t6j");
     let normalized_path = session_directory.join("normalized.t6j");
     let code_version = executable_code_version()?;
-    let mut recorder = MarketRecorder::open(
-        &raw_path,
-        &normalized_path,
-        session_id,
-        config_hash,
-        &code_version,
-    )?;
+    let mut recorder = if arguments.persist_raw_captures {
+        MarketRecorder::open(
+            &raw_path,
+            &normalized_path,
+            session_id,
+            config_hash,
+            &code_version,
+        )?
+    } else {
+        MarketRecorder::open_normalized_only(
+            &raw_path,
+            &normalized_path,
+            session_id,
+            config_hash,
+            &code_version,
+        )?
+    };
+    recorder.configure_underlying_sampling(
+        arguments.discovery_sample_ms,
+        option_underlyings.iter().map(String::as_str),
+    );
 
     println!("SESSION        {session_name}");
     println!("UNDERLYING     {symbol}");
     println!("MODE           READ_ONLY_PRODUCTION");
     println!("AUTH           KEYRING");
     println!("CODE_VERSION   {code_version}");
+    println!(
+        "RAW_RETENTION  {}",
+        if arguments.persist_raw_captures {
+            "DURABLE"
+        } else {
+            "RAM_ONLY_DISCARD"
+        }
+    );
 
     let credentials = load_tasty_credentials(environment).await?;
     let client = ReadOnlyTastyClient::new(environment)?;
@@ -196,6 +416,7 @@ async fn run(arguments: Arguments) -> Result<()> {
         &symbol,
         &option_underlyings,
         arguments.max_contracts,
+        surface_roster_policy,
         arguments.require_overnight_permitted,
     )
     .await?;
@@ -210,15 +431,8 @@ async fn run(arguments: Arguments) -> Result<()> {
     )
     .await?;
 
-    let mut poll_symbols = option_underlyings.clone();
-    for extra in ["SPY", "QQQ", "IWM"] {
-        if !poll_symbols
-            .iter()
-            .any(|item| item.eq_ignore_ascii_case(extra))
-        {
-            poll_symbols.push(extra.to_owned());
-        }
-    }
+    let poll_symbols = option_underlyings.clone();
+    println!("SENSOR_SCOPE   {}", poll_symbols.join(","));
     let sensor_poller = tokio::spawn(poll_sensor_cache(
         client.clone(),
         credentials.clone(),
@@ -233,7 +447,8 @@ async fn run(arguments: Arguments) -> Result<()> {
         &arguments.daily_bars_file,
         Duration::from_secs(20),
     )
-    .await {
+    .await
+    {
         Ok(count) => println!(
             "DAILY_BARS     {count} symbols -> {}",
             arguments.daily_bars_file.display()
@@ -245,6 +460,7 @@ async fn run(arguments: Arguments) -> Result<()> {
         &selected,
         &market_session,
         trading_info.overnight_trading_permitted,
+        arguments.feed_aggregation_seconds,
     );
     print_stream_configuration(
         &market_session,
@@ -255,6 +471,12 @@ async fn run(arguments: Arguments) -> Result<()> {
         &quote_token,
     );
     println!("OPTION_ROOTS   {}", option_underlyings.len());
+    println!("OPTION_ROOT_LIMIT   {}", arguments.max_option_roots);
+    println!(
+        "FEED_AGGREGATION_SECONDS   {}",
+        arguments.feed_aggregation_seconds
+    );
+    println!("DISCOVERY_SAMPLE_MS   {}", arguments.discovery_sample_ms);
 
     execute_capture_stream(
         CaptureStreamRequest {
@@ -274,6 +496,7 @@ async fn run(arguments: Arguments) -> Result<()> {
             code_version: &code_version,
             duration: Duration::from_secs(arguments.duration_seconds),
             dynamic: arguments.dynamic_mover_options,
+            maximum_option_roots: arguments.max_option_roots,
         },
         &mut recorder,
     )
@@ -310,6 +533,7 @@ async fn execute_capture_stream(
             request.research_pins_file,
             request.code_version,
             request.duration,
+            request.maximum_option_roots,
         ))
         .await
     } else {
@@ -343,6 +567,7 @@ async fn run_dynamic_mover_stream(
     research_pins_file: Option<&PathBuf>,
     code_version: &str,
     duration: Duration,
+    maximum_option_roots: usize,
 ) -> Result<()> {
     let manager = seeded_subscription_manager(initial_roots, selected_options)?;
     let (command_sender, command_receiver) = mpsc::channel(64);
@@ -374,6 +599,7 @@ async fn run_dynamic_mover_stream(
         event_reader,
         command_sender,
         duration,
+        maximum_option_roots,
     );
     tokio::try_join!(stream, control)?;
     Ok(())
@@ -418,6 +644,7 @@ async fn run_mover_option_controller(
     mut events: JournalReader,
     commands: mpsc::Sender<OptionRosterCommand>,
     duration: Duration,
+    maximum_option_roots: usize,
 ) -> Result<()> {
     let symbols = mover_universe
         .iter()
@@ -430,7 +657,9 @@ async fn run_mover_option_controller(
     let mut config = MoverConfig::vertical_slice(&primary);
     config.symbols.clone_from(&symbols);
     config.benchmark_symbol = symbols.iter().find(|symbol| *symbol == "SPY").cloned();
-    config.decision_interval_ms = 30_000;
+    // Root focus is local control-plane work over the already-bounded discovery stream. A five
+    // second cadence allows three observations before admission without increasing provider data.
+    config.decision_interval_ms = 5_000;
     let mut mover_engine = MoverEngine::new(config, code_version)?;
     let mut tracker = DailyMoverTracker::new(DailyTrackingConfig::default());
     let mut snapshots = SnapshotBuilder::for_symbols(symbols);
@@ -442,6 +671,7 @@ async fn run_mover_option_controller(
         .iter()
         .map(|symbol| (symbol.to_ascii_uppercase(), Utc::now()))
         .collect::<BTreeMap<_, _>>();
+    let mut focus_tracker = FocusRootTracker::default();
     let started = tokio::time::Instant::now();
     while started.elapsed() < duration {
         let Some(record) = events.read_next_available()? else {
@@ -461,24 +691,38 @@ async fn run_mover_option_controller(
             continue;
         };
         let position_pins = load_position_pins(position_pins_file)?;
-        let research_pins = load_position_pins(research_pins_file)?;
+        let priority_pins = load_option_priority_pins(research_pins_file)?;
+        let focus_roots = focus_tracker.observe(&priority_pins, &primary, maximum_option_roots);
+        let confirmed_attack_roots = priority_pins
+            .attack
+            .iter()
+            .filter(|symbol| focus_roots.contains(*symbol))
+            .cloned()
+            .collect::<BTreeSet<_>>();
         let tracking = tracker.update(
             &first.trading_session_date,
             first.decision_timestamp,
             &observations,
             &position_pins,
         );
-        let mut desired = bounded_desired_option_roster(
+        let proposed = bounded_desired_option_roster(
             &primary,
             &tracking.roster,
-            &research_pins,
-            tasty6_market::MAXIMUM_OPTION_ROOTS,
+            &focus_roots,
+            &priority_pins.research,
+            maximum_option_roots,
         );
-        add_spare_research_roots(
-            &mut desired,
-            &research_pins,
-            tasty6_market::MAXIMUM_OPTION_ROOTS,
+        let mut desired = stabilize_option_roster(
+            &proposed,
+            &subscribed,
+            &hydrated_at,
+            &position_pins,
+            &confirmed_attack_roots,
+            &focus_roots,
+            first.decision_timestamp,
+            maximum_option_roots,
         );
+        add_spare_research_roots(&mut desired, &priority_pins.research, maximum_option_roots);
         if desired.is_empty() {
             continue;
         }
@@ -501,12 +745,13 @@ async fn run_mover_option_controller(
 }
 
 /// Applies the qualified `DXLink` root ceiling without weakening position safety. Open-position
-/// pins win, the primary context root is retained when room remains, and discovery capacity is
-/// split between upside and downside movers. A larger discovery roster therefore degrades to
-/// forecast-only symbols instead of terminating the recorder.
+/// pins win, persistent decision-focus roots come next, and the primary context root is a fallback.
+/// Remaining discovery capacity is split between upside and downside movers before forecast-only
+/// research pins are considered.
 fn bounded_desired_option_roster(
     primary: &str,
     roster: &[TrackedMover],
+    focus_roots: &[String],
     accepted_roots: &BTreeSet<String>,
     maximum_roots: usize,
 ) -> BTreeSet<String> {
@@ -520,14 +765,14 @@ fn bounded_desired_option_roster(
         }
         selected.insert(mover.symbol.to_ascii_uppercase());
     }
-    if selected.len() < maximum_roots {
-        selected.insert(primary.to_ascii_uppercase());
-    }
-    for symbol in accepted_roots {
+    for symbol in focus_roots {
         if selected.len() == maximum_roots {
-            break;
+            return selected;
         }
         selected.insert(symbol.to_ascii_uppercase());
+    }
+    if selected.len() < maximum_roots {
+        selected.insert(primary.to_ascii_uppercase());
     }
     let upside = roster
         .iter()
@@ -549,6 +794,12 @@ fn bounded_desired_option_roster(
             selected.insert(mover.symbol.to_ascii_uppercase());
         }
         offset += 1;
+    }
+    for symbol in accepted_roots {
+        if selected.len() == maximum_roots {
+            break;
+        }
+        selected.insert(symbol.to_ascii_uppercase());
     }
     selected
 }
@@ -587,23 +838,22 @@ async fn synchronize_option_roster(
     additions.sort();
     removals.sort();
 
+    // Withdraw obsolete roots before admitting replacements. This keeps the live network roster
+    // at or below the configured cap throughout a rotation rather than only after reconciliation.
+    for symbol in removals {
+        commands
+            .send(OptionRosterCommand::Release {
+                underlying_symbol: symbol.clone(),
+            })
+            .await
+            .context("option-roster control plane disconnected")?;
+        subscribed.remove(&symbol);
+        hydrated_at.remove(&symbol);
+    }
+
     while let Some(symbol) = additions.first().cloned() {
-        if subscribed.len() == tasty6_market::MAXIMUM_OPTION_ROOTS {
-            // `bounded_desired_option_roster` makes this branch mathematically unlikely, but a
-            // control-plane/state mismatch must degrade by deferring an admission, never kill the
-            // market recorder. The next complete mover frame retries reconciliation.
-            let Some(remove) = removals.first().cloned() else {
-                break;
-            };
-            commands
-                .send(OptionRosterCommand::Release {
-                    underlying_symbol: remove.clone(),
-                })
-                .await
-                .context("option-roster control plane disconnected")?;
-            subscribed.remove(&remove);
-            hydrated_at.remove(&remove);
-            removals.remove(0);
+        if subscribed.len() >= tasty6_market::MAXIMUM_OPTION_ROOTS {
+            break;
         }
         send_hydration(
             client,
@@ -618,20 +868,6 @@ async fn synchronize_option_roster(
         subscribed.insert(symbol.clone());
         hydrated_at.insert(symbol, at);
         additions.remove(0);
-    }
-
-    for symbol in removals {
-        if subscribed.len() == 1 {
-            break;
-        }
-        commands
-            .send(OptionRosterCommand::Release {
-                underlying_symbol: symbol.clone(),
-            })
-            .await
-            .context("option-roster control plane disconnected")?;
-        subscribed.remove(&symbol);
-        hydrated_at.remove(&symbol);
     }
 
     let refresh_before = at - ChronoDuration::seconds(chain_refresh_seconds.cast_signed());
@@ -691,6 +927,7 @@ fn stream_subscription(
     selected_options: &[EquityOption],
     market_session: &EquitySessionInfo,
     overnight_permitted: bool,
+    aggregation_period_seconds: f64,
 ) -> DxlinkSubscription {
     let open = market_session.state.eq_ignore_ascii_case("open");
     let (activity_start, activity_end) = if open || overnight_permitted {
@@ -710,6 +947,7 @@ fn stream_subscription(
             .iter()
             .map(|contract| contract.streamer_symbol.clone())
             .collect(),
+        aggregation_period_seconds,
         activity_start: Some(activity_start),
         activity_end: Some(activity_end),
     }
@@ -747,12 +985,10 @@ fn print_stream_configuration(
         "FEED_WINDOW    {} .. {}",
         subscription
             .activity_start
-            .map(|at| at.to_rfc3339())
-            .unwrap_or_else(|| "UNBOUNDED".to_owned()),
+            .map_or_else(|| "UNBOUNDED".to_owned(), |at| at.to_rfc3339()),
         subscription
             .activity_end
-            .map(|at| at.to_rfc3339())
-            .unwrap_or_else(|| "UNBOUNDED".to_owned())
+            .map_or_else(|| "UNBOUNDED".to_owned(), |at| at.to_rfc3339())
     );
     println!(
         "OVERNIGHT      {}",
@@ -793,23 +1029,66 @@ fn validate_arguments(arguments: &Arguments) -> Result<()> {
     if !(1..=100).contains(&arguments.max_mover_symbols) {
         bail!("--max-mover-symbols must be between 1 and 100");
     }
+    if !arguments.feed_aggregation_seconds.is_finite()
+        || !(0.1..=5.0).contains(&arguments.feed_aggregation_seconds)
+    {
+        bail!("--feed-aggregation-seconds must be between 0.1 and 5.0");
+    }
+    if arguments.discovery_sample_ms != 0
+        && !(250..=30_000).contains(&arguments.discovery_sample_ms)
+    {
+        bail!("--discovery-sample-ms must be zero or between 250 and 30000");
+    }
+    if !(1..=tasty6_market::MAXIMUM_OPTION_ROOTS).contains(&arguments.max_option_roots) {
+        bail!("--max-option-roots exceeds the qualified bounded root capacity");
+    }
     if arguments.chain_refresh_seconds < 60 || arguments.chain_refresh_seconds > 3_600 {
         bail!("--chain-refresh-seconds must be between 60 and 3600");
     }
+    if arguments.surface_research {
+        let surface_contracts = arguments
+            .surface_max_expirations
+            .saturating_mul(arguments.surface_contracts_per_expiration);
+        if arguments.dynamic_mover_options {
+            bail!("--surface-research requires --dynamic-mover-options=false");
+        }
+        if arguments.surface_max_expirations == 0
+            || arguments.surface_contracts_per_expiration < 10
+            || arguments.surface_minimum_dte < 0
+            || arguments.surface_maximum_dte < arguments.surface_minimum_dte
+            || surface_contracts > tasty6_market::MAXIMUM_OPTION_STREAM_SYMBOLS
+        {
+            bail!("surface roster bounds are invalid or exceed qualified DXLink capacity");
+        }
+    }
     Ok(())
+}
+
+fn surface_policy(arguments: &Arguments) -> Option<SurfaceRosterPolicy> {
+    arguments.surface_research.then_some(SurfaceRosterPolicy {
+        minimum_days_to_expiration: arguments.surface_minimum_dte,
+        maximum_days_to_expiration: arguments.surface_maximum_dte,
+        maximum_expirations: arguments.surface_max_expirations,
+        maximum_contracts_per_expiration: arguments.surface_contracts_per_expiration,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn recorder_config(
     symbol: &str,
     max_contracts: usize,
+    feed_aggregation_seconds: f64,
+    surface_policy: Option<&SurfaceRosterPolicy>,
     require_overnight_permitted: bool,
     mover_symbols: &[String],
     option_underlyings: &[String],
     dynamic_mover_options: bool,
+    maximum_option_roots: usize,
+    discovery_sample_ms: u64,
     chain_refresh_seconds: u64,
     position_pins_file: Option<&PathBuf>,
     research_pins_file: Option<&PathBuf>,
+    persist_raw_captures: bool,
 ) -> SystemConfig {
     let mut config = SystemConfig::baseline(OperatingMode::Research);
     config
@@ -822,6 +1101,22 @@ fn recorder_config(
     config
         .settings
         .insert("max_contracts".to_owned(), json!(max_contracts));
+    config.settings.insert(
+        "feed_aggregation_seconds".to_owned(),
+        json!(feed_aggregation_seconds),
+    );
+    config
+        .settings
+        .insert("discovery_sample_ms".to_owned(), json!(discovery_sample_ms));
+    config.settings.insert(
+        "surface_roster_policy".to_owned(),
+        json!(surface_policy.map(|policy| json!({
+            "minimum_days_to_expiration": policy.minimum_days_to_expiration,
+            "maximum_days_to_expiration": policy.maximum_days_to_expiration,
+            "maximum_expirations": policy.maximum_expirations,
+            "maximum_contracts_per_expiration": policy.maximum_contracts_per_expiration,
+        }))),
+    );
     config.settings.insert(
         "require_overnight_permitted".to_owned(),
         json!(require_overnight_permitted),
@@ -837,6 +1132,10 @@ fn recorder_config(
         json!(dynamic_mover_options),
     );
     config.settings.insert(
+        "maximum_option_roots".to_owned(),
+        json!(maximum_option_roots),
+    );
+    config.settings.insert(
         "chain_refresh_seconds".to_owned(),
         json!(chain_refresh_seconds),
     );
@@ -847,6 +1146,10 @@ fn recorder_config(
     config.settings.insert(
         "research_pins_source".to_owned(),
         json!(research_pins_file.map(|path| path.display().to_string())),
+    );
+    config.settings.insert(
+        "persist_raw_captures".to_owned(),
+        json!(persist_raw_captures),
     );
     config
 }
@@ -901,6 +1204,54 @@ fn load_position_pins(path: Option<&PathBuf>) -> Result<BTreeSet<String>> {
         .into_iter()
         .map(|symbol| normalized_symbol(&symbol))
         .collect()
+}
+
+fn priority_symbol_array(value: &serde_json::Value, field: &str) -> Result<Vec<String>> {
+    value
+        .get(field)
+        .and_then(serde_json::Value::as_array)
+        .map_or_else(
+            || Ok(Vec::new()),
+            |symbols| {
+                symbols
+                    .iter()
+                    .map(|item| {
+                        item.as_str()
+                            .with_context(|| {
+                                format!("option-priority {field}[] entries must be strings")
+                            })
+                            .and_then(normalized_symbol)
+                    })
+                    .collect()
+            },
+        )
+}
+
+fn load_option_priority_pins(path: Option<&PathBuf>) -> Result<OptionPriorityPins> {
+    let Some(path) = path else {
+        return Ok(OptionPriorityPins::default());
+    };
+    let bytes = fs::read(path)
+        .with_context(|| format!("could not read option-priority file {}", path.display()))?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("option-priority file is invalid JSON: {}", path.display()))?;
+    let attack = priority_symbol_array(&value, "attackSymbols")?;
+    let hot = priority_symbol_array(&value, "hotSymbols")?;
+    let focus = attack.iter().chain(&hot).cloned().collect::<BTreeSet<_>>();
+    let research = if value.get("symbols").is_some() {
+        priority_symbol_array(&value, "symbols")?
+            .into_iter()
+            .filter(|symbol| !focus.contains(symbol))
+            .collect()
+    } else {
+        // Preserve compatibility with the former pin schema and position projections.
+        load_position_pins(Some(path))?
+    };
+    Ok(OptionPriorityPins {
+        attack,
+        hot,
+        research,
+    })
 }
 
 fn load_option_underlyings(path: Option<&PathBuf>, primary_symbol: &str) -> Result<Vec<String>> {
@@ -974,6 +1325,7 @@ fn merge_option_underlyings(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn acquire_configured_chains(
     client: &ReadOnlyTastyClient,
     access_token: &AccessToken,
@@ -981,6 +1333,7 @@ async fn acquire_configured_chains(
     primary_symbol: &str,
     option_underlyings: &[String],
     maximum_contracts: usize,
+    surface_policy: Option<SurfaceRosterPolicy>,
     require_overnight_permitted: bool,
 ) -> Result<(f64, Vec<EquityOption>, EquitySessionInfo, EquityTradingInfo)> {
     let (reference_price, mut selected, market_session, trading_info) = acquire_bounded_chain(
@@ -989,6 +1342,7 @@ async fn acquire_configured_chains(
         recorder,
         primary_symbol,
         maximum_contracts,
+        surface_policy.as_ref(),
     )
     .await?;
     enforce_overnight_requirement(require_overnight_permitted, &trading_info)?;
@@ -1002,6 +1356,7 @@ async fn acquire_configured_chains(
             recorder,
             option_underlying,
             maximum_contracts,
+            None,
         )
         .await?;
         enforce_overnight_requirement(require_overnight_permitted, &option_trading_info)?;
@@ -1162,6 +1517,7 @@ async fn acquire_bounded_chain(
     recorder: &mut MarketRecorder,
     symbol: &str,
     max_contracts: usize,
+    surface_policy: Option<&SurfaceRosterPolicy>,
 ) -> Result<(f64, Vec<EquityOption>, EquitySessionInfo, EquityTradingInfo)> {
     let market_state = capture_equity_session(client, access_token, recorder).await?;
 
@@ -1198,24 +1554,37 @@ async fn acquire_bounded_chain(
     )?;
     let full_chain = parse_chain(&chain_raw.capture.bytes)?;
     let minimum_dte = i32::from(!market_state.state.eq_ignore_ascii_case("open"));
-    let selected = tasty6_market::select_bounded_chain_with_minimum_dte(
-        &full_chain,
-        Some(reference_price),
-        max_contracts,
-        minimum_dte,
-    );
+    let selected = if let Some(policy) = surface_policy {
+        select_surface_roster(&full_chain, Some(reference_price), policy)
+    } else {
+        tasty6_market::select_bounded_chain_with_minimum_dte(
+            &full_chain,
+            Some(reference_price),
+            max_contracts,
+            minimum_dte,
+        )
+    };
     if selected.len() < 2 {
         bail!("bounded option selection returned fewer than two eligible contracts");
     }
     recorder.record_reference(
         &chain_raw,
-        "BOUNDED_OPTION_CHAIN_SELECTED",
+        if surface_policy.is_some() {
+            "VOL_SURFACE_ROSTER_SELECTED"
+        } else {
+            "BOUNDED_OPTION_CHAIN_SELECTED"
+        },
         json!({
             "underlying": symbol,
             "reference_price": reference_price,
             "full_chain_count": full_chain.len(),
             "selected_count": selected.len(),
             "contracts": selected,
+            "authority": if surface_policy.is_some() {
+                "RESEARCH_ONLY_NO_BROKER_WRITE_AUTHORITY"
+            } else {
+                "OPERATING_ROSTER"
+            },
         }),
     )?;
 
@@ -1243,8 +1612,21 @@ async fn capture_equity_session(
 
 fn print_result(recorder: &MarketRecorder) {
     let metrics = recorder.metrics();
+    println!("INGRESS_FRAMES {}", metrics.ingress_payloads);
+    println!("INGRESS_BYTES  {}", metrics.ingress_payload_bytes);
+    println!(
+        "INGRESS_FRAMES_BY_SOURCE {}",
+        serde_json::to_string(&metrics.ingress_payloads_by_source)
+            .unwrap_or_else(|_| "{}".to_owned())
+    );
+    println!(
+        "INGRESS_BYTES_BY_SOURCE {}",
+        serde_json::to_string(&metrics.ingress_payload_bytes_by_source)
+            .unwrap_or_else(|_| "{}".to_owned())
+    );
     println!("RAW_RECORDS    {}", metrics.raw_records);
     println!("NORMALIZED     {}", metrics.normalized_events);
+    println!("SAMPLED_DISCARD {}", metrics.sampled_events_discarded);
     println!("MALFORMED      {}", metrics.malformed_payloads);
     println!("REPEATED_RAW   {}", metrics.exact_payload_repetitions);
     println!("CROSSED        {}", metrics.crossed_quotes);
@@ -1269,7 +1651,10 @@ async fn poll_sensor_cache(
     loop {
         interval.tick().await;
         match refresh_sensor_cache(&client, &credentials, &symbols, &cache_path).await {
-            Ok(count) => println!("SENSOR_CACHE    {count} symbols -> {}", cache_path.display()),
+            Ok(count) => println!(
+                "SENSOR_CACHE    {count} symbols -> {}",
+                cache_path.display()
+            ),
             Err(error) => eprintln!("SENSOR_CACHE    {error}"),
         }
     }
@@ -1310,7 +1695,9 @@ async fn refresh_sensor_cache(
         "vixAsOf": now,
         "metrics": mapped,
     });
-    let parent = cache_path.parent().context("sensor cache path has no parent")?;
+    let parent = cache_path
+        .parent()
+        .context("sensor cache path has no parent")?;
     fs::create_dir_all(parent)?;
     let partial = cache_path.with_extension("partial");
     fs::write(&partial, serde_json::to_vec_pretty(&cache)?)?;
@@ -1372,9 +1759,8 @@ async fn seed_daily_bars(
     let from = Utc::now() - ChronoDuration::days(80);
     let fetched = fetch_daily_candles(quote_token, symbols, from, timeout).await?;
     let mut cache: serde_json::Value = if path.exists() {
-        serde_json::from_slice(&fs::read(path)?).unwrap_or_else(|_| {
-            json!({"version":"daily-bars-v1","symbols":{}})
-        })
+        serde_json::from_slice(&fs::read(path)?)
+            .unwrap_or_else(|_| json!({"version":"daily-bars-v1","symbols":{}}))
     } else {
         json!({"version":"daily-bars-v1","symbols":{}})
     };
@@ -1518,6 +1904,23 @@ mod tests {
     }
 
     #[test]
+    fn decision_focus_priority_preserves_attack_and_hot_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("option-priority.json");
+        fs::write(
+            &path,
+            r#"{"attackSymbols":["lmt"],"hotSymbols":["adbe","crm"],"symbols":["lmt","adbe","crm","uso"]}"#,
+        )
+        .unwrap();
+
+        let pins = load_option_priority_pins(Some(&path)).unwrap();
+
+        assert_eq!(pins.attack, vec!["LMT"]);
+        assert_eq!(pins.hot, vec!["ADBE", "CRM"]);
+        assert_eq!(pins.research, BTreeSet::from(["USO".to_owned()]));
+    }
+
+    #[test]
     fn option_roster_capacity_prioritizes_pins_primary_and_balanced_movers() {
         let mut roster = (1..=4)
             .map(|rank| {
@@ -1544,7 +1947,7 @@ mod tests {
             ));
         }
 
-        let desired = bounded_desired_option_roster("SPY", &roster, &BTreeSet::new(), 20);
+        let desired = bounded_desired_option_roster("SPY", &roster, &[], &BTreeSet::new(), 20);
 
         assert_eq!(desired.len(), 20);
         assert!(desired.contains("SPY"));
@@ -1561,7 +1964,7 @@ mod tests {
     }
 
     #[test]
-    fn accepted_forecast_roots_take_slots_before_movers() {
+    fn movers_take_slots_before_forecast_only_roots() {
         let mut roster = Vec::new();
         for rank in 1..=10 {
             roster.push(tracked(
@@ -1578,12 +1981,41 @@ mod tests {
             ));
         }
         let accepted = BTreeSet::from(["AMD".to_owned(), "USO".to_owned(), "XLE".to_owned()]);
-        let desired = bounded_desired_option_roster("SPY", &roster, &accepted, 8);
+        let desired = bounded_desired_option_roster("SPY", &roster, &[], &accepted, 8);
         assert!(desired.contains("SPY"));
-        assert!(desired.contains("AMD"));
-        assert!(desired.contains("USO"));
-        assert!(desired.contains("XLE"));
+        assert!(!desired.contains("AMD"));
+        assert!(!desired.contains("USO"));
+        assert!(!desired.contains("XLE"));
+        assert!(desired.contains("UP1"));
+        assert!(desired.contains("DOWN1"));
         assert_eq!(desired.len(), 8);
+    }
+
+    #[test]
+    fn forecast_roots_fill_capacity_when_no_movers_exist() {
+        let accepted = BTreeSet::from(["AMD".to_owned(), "USO".to_owned()]);
+        let desired = bounded_desired_option_roster("SPY", &[], &[], &accepted, 3);
+
+        assert_eq!(
+            desired,
+            BTreeSet::from(["AMD".to_owned(), "SPY".to_owned(), "USO".to_owned()])
+        );
+    }
+
+    #[test]
+    fn compact_live_roster_keeps_primary_and_both_mover_directions() {
+        let roster = vec![
+            tracked("NVDA", TrackingReason::TopUp, MoverDirection::Up, 1),
+            tracked("TSLA", TrackingReason::TopDown, MoverDirection::Down, 1),
+            tracked("AMD", TrackingReason::TopUp, MoverDirection::Up, 2),
+        ];
+
+        let desired = bounded_desired_option_roster("SPY", &roster, &[], &BTreeSet::new(), 3);
+
+        assert_eq!(
+            desired,
+            BTreeSet::from(["NVDA".to_owned(), "SPY".to_owned(), "TSLA".to_owned()])
+        );
     }
 
     #[test]
@@ -1599,5 +2031,187 @@ mod tests {
             2,
         );
         assert_eq!(spare, BTreeSet::from(["AMD".to_owned(), "SPY".to_owned()]));
+    }
+
+    #[test]
+    fn persistent_focus_roots_take_bounded_capacity_before_primary_and_movers() {
+        let roster = vec![
+            tracked("NVDA", TrackingReason::TopUp, MoverDirection::Up, 1),
+            tracked("TSLA", TrackingReason::TopDown, MoverDirection::Down, 1),
+        ];
+        let focus = vec!["ADBE".to_owned(), "LMT".to_owned(), "CRM".to_owned()];
+
+        let desired = bounded_desired_option_roster("SPY", &roster, &focus, &BTreeSet::new(), 3);
+
+        assert_eq!(
+            desired,
+            BTreeSet::from(["ADBE".to_owned(), "CRM".to_owned(), "LMT".to_owned()])
+        );
+    }
+
+    #[test]
+    fn focus_roots_require_repeated_observation_and_attack_preempts() {
+        let mut tracker = FocusRootTracker::default();
+        let hot = OptionPriorityPins {
+            hot: vec!["ADBE".to_owned(), "LMT".to_owned()],
+            ..OptionPriorityPins::default()
+        };
+        assert!(tracker.observe(&hot, "SPY", 3).is_empty());
+        assert!(tracker.observe(&hot, "SPY", 3).is_empty());
+        assert_eq!(tracker.observe(&hot, "SPY", 3), vec!["ADBE", "LMT"]);
+
+        let attack = OptionPriorityPins {
+            attack: vec!["CRM".to_owned()],
+            hot: vec!["ADBE".to_owned(), "LMT".to_owned(), "CRM".to_owned()],
+            ..OptionPriorityPins::default()
+        };
+        assert_eq!(tracker.observe(&attack, "SPY", 3), vec!["ADBE", "LMT"]);
+        assert_eq!(
+            tracker.observe(&attack, "SPY", 3),
+            vec!["CRM", "ADBE", "LMT"]
+        );
+    }
+
+    #[test]
+    fn focus_admission_requires_consecutive_observations() {
+        let mut tracker = FocusRootTracker::default();
+        let attack = OptionPriorityPins {
+            attack: vec!["CRM".to_owned()],
+            ..OptionPriorityPins::default()
+        };
+        let empty = OptionPriorityPins::default();
+
+        assert!(tracker.observe(&attack, "SPY", 3).is_empty());
+        assert!(tracker.observe(&empty, "SPY", 3).is_empty());
+        assert!(tracker.observe(&attack, "SPY", 3).is_empty());
+        assert_eq!(tracker.observe(&attack, "SPY", 3), vec!["CRM"]);
+    }
+
+    #[test]
+    fn option_roster_residency_prevents_five_second_subscription_churn() {
+        let at = Utc::now();
+        let subscribed = BTreeSet::from(["SPY".to_owned(), "CVX".to_owned(), "XLP".to_owned()]);
+        let proposed = BTreeSet::from(["SPY".to_owned(), "CAT".to_owned(), "HD".to_owned()]);
+        let hydrated_at = subscribed
+            .iter()
+            .map(|symbol| (symbol.clone(), at - ChronoDuration::seconds(5)))
+            .collect();
+
+        let stable = stabilize_option_roster(
+            &proposed,
+            &subscribed,
+            &hydrated_at,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &[],
+            at,
+            3,
+        );
+
+        assert_eq!(stable, subscribed);
+    }
+
+    #[test]
+    fn open_position_pin_can_preempt_root_residency() {
+        let at = Utc::now();
+        let subscribed = BTreeSet::from(["SPY".to_owned(), "CVX".to_owned(), "XLP".to_owned()]);
+        let proposed = BTreeSet::from(["SPY".to_owned(), "AMD".to_owned(), "CAT".to_owned()]);
+        let hydrated_at = subscribed
+            .iter()
+            .map(|symbol| (symbol.clone(), at - ChronoDuration::seconds(5)))
+            .collect();
+
+        let stable = stabilize_option_roster(
+            &proposed,
+            &subscribed,
+            &hydrated_at,
+            &BTreeSet::from(["AMD".to_owned()]),
+            &BTreeSet::new(),
+            &[],
+            at,
+            3,
+        );
+
+        assert!(stable.contains("AMD"));
+        assert_eq!(stable.len(), 3);
+    }
+
+    #[test]
+    fn confirmed_focus_waits_for_root_residency() {
+        let at = Utc::now();
+        let subscribed = BTreeSet::from(["SPY".to_owned(), "CVX".to_owned(), "XLP".to_owned()]);
+        let proposed = BTreeSet::from(["SPY".to_owned(), "CRM".to_owned(), "CAT".to_owned()]);
+        let hydrated_at = subscribed
+            .iter()
+            .map(|symbol| (symbol.clone(), at - ChronoDuration::seconds(5)))
+            .collect();
+
+        let stable = stabilize_option_roster(
+            &proposed,
+            &subscribed,
+            &hydrated_at,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &["CRM".to_owned()],
+            at,
+            3,
+        );
+
+        assert_eq!(stable, subscribed);
+    }
+
+    #[test]
+    fn confirmed_attack_preempts_young_ordinary_root() {
+        let at = Utc::now();
+        let subscribed = BTreeSet::from(["SPY".to_owned(), "CVX".to_owned(), "XLP".to_owned()]);
+        let proposed = BTreeSet::from(["SPY".to_owned(), "CRM".to_owned(), "CAT".to_owned()]);
+        let hydrated_at = subscribed
+            .iter()
+            .map(|symbol| (symbol.clone(), at - ChronoDuration::seconds(5)))
+            .collect();
+
+        let stable = stabilize_option_roster(
+            &proposed,
+            &subscribed,
+            &hydrated_at,
+            &BTreeSet::new(),
+            &BTreeSet::from(["CRM".to_owned()]),
+            &["CRM".to_owned()],
+            at,
+            3,
+        );
+
+        assert!(stable.contains("CRM"));
+        assert_eq!(stable.len(), 3);
+    }
+
+    #[test]
+    fn confirmed_focus_preempts_an_aged_ordinary_root() {
+        let at = Utc::now();
+        let subscribed = BTreeSet::from(["SPY".to_owned(), "CVX".to_owned(), "XLP".to_owned()]);
+        let proposed = BTreeSet::from(["SPY".to_owned(), "CRM".to_owned(), "CAT".to_owned()]);
+        let hydrated_at = subscribed
+            .iter()
+            .map(|symbol| {
+                (
+                    symbol.clone(),
+                    at - ChronoDuration::seconds(OPTION_ROOT_MINIMUM_RESIDENCY_SECONDS + 1),
+                )
+            })
+            .collect();
+
+        let stable = stabilize_option_roster(
+            &proposed,
+            &subscribed,
+            &hydrated_at,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &["CRM".to_owned()],
+            at,
+            3,
+        );
+
+        assert!(stable.contains("CRM"));
+        assert_eq!(stable.len(), 3);
     }
 }

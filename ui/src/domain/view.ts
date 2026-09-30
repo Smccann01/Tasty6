@@ -412,6 +412,28 @@ export interface StrategyOpportunityView {
   forecastCompatibility?: ForecastCompatibilityEvidenceView
   tradeQualification?: TradeQualificationView
   shadowHierarchicalScore?: ShadowHierarchicalScoreView
+  simLearning?: SimLearningOpportunityView
+}
+
+export type SimLearningDisposition =
+  | 'ALLOW'
+  | 'ALLOW_REDUCED_CONFIDENCE'
+  | 'REJECT_DIRECTION_UNCERTAIN'
+  | 'REJECT_TARGET_UNREACHABLE'
+  | 'REJECT_INVALIDATION_FIRST'
+  | 'REJECT_VOLATILITY_SCENARIO'
+  | 'REJECT_STRUCTURE_PROFILE'
+  | 'REJECT_AFTER_COST_EDGE'
+
+export interface SimLearningOpportunityView {
+  policyVersion: string
+  authority: 'SIM_ONLY_VETO_OR_REWEIGHT_NO_RISK_INCREASE'
+  baselineEligible: boolean
+  enhancedLaneEligible: boolean
+  disposition: SimLearningDisposition
+  reasonCodes: string[]
+  structureRecommendationId: string | null
+  structureEvidenceState: string | null
 }
 
 export interface ShadowHierarchicalScoreView {
@@ -473,7 +495,10 @@ export interface PositionView {
   maxLoss: number | null
   targetValue: number | null
   stopValue: number | null
+  /** Soft scratch-review time; policy may hold a material loser beyond it. */
   exitDeadline: string | null
+  /** Unconditional maximum-hold deadline. */
+  hardExitDeadline?: string | null
   freshnessMs: number | null
   status: string
   managerAction: ManagerAction
@@ -766,7 +791,74 @@ export interface CompatibilityCounterfactualPopulationView {
 
 export interface AdmissionExplorationPopulationView extends CompatibilityCounterfactualPopulationView {
   censored: number
-  promotionState: 'SHADOW_ONLY_COLLECTING_EVIDENCE' | 'REVIEW_ELIGIBLE' | 'RETIRED_LEGACY_ADMISSION_RESEARCH_ONLY'
+  trigger?: string
+  maximumOpenOrPending?: number
+  maximumCandidatesPerFrame?: number
+  maximumPairsPerFrame?: number
+  maximumCellsPerLayer?: number
+  checkpointHorizonsSeconds?: number[]
+  pairsSubmitted?: number
+  pairsFilled?: number
+  pendingPairFragments?: number
+  rawOutcomesPersisted?: number
+  onlineLearner?: {
+    schemaVersion: number
+    policyVersion: string
+    authority: string
+    rawOutcomesDiscarded: number
+    pairsCompleted?: number
+    pairCheckpointsCompleted?: number
+    checkpointOutcomesDiscarded?: number
+    primaryProfitable?: number
+    mirrorProfitable?: number
+    bothProfitable?: number
+    bothLost?: number
+    neitherProfitable?: number
+    primaryRelativeWins?: number
+    mirrorRelativeWins?: number
+    relativeTies?: number
+    cells: Record<string, {
+      completed: number
+      wins: number
+      losses: number
+      breakeven: number
+      realizedPnlMicros: number
+      realizedReturnOnRiskSum: number
+    }>
+    pairCells?: Record<string, {
+      completed: number
+      primaryProfitable: number
+      mirrorProfitable: number
+      bothProfitable: number
+      bothLost: number
+      neitherProfitable: number
+      primaryRelativeWins: number
+      mirrorRelativeWins: number
+      relativeTies: number
+      primaryRealizedPnlMicros: number
+      mirrorRealizedPnlMicros: number
+      pairNetPnlMicros: number
+      primaryRealizedReturnOnRiskSum?: number
+      mirrorRealizedReturnOnRiskSum?: number
+    }>
+    hierarchicalCells?: Record<string, {
+      completed: number
+      primaryProfitable: number
+      mirrorProfitable: number
+      bothProfitable: number
+      bothLost: number
+      neitherProfitable: number
+      primaryRelativeWins: number
+      mirrorRelativeWins: number
+      relativeTies: number
+      primaryRealizedPnlMicros: number
+      mirrorRealizedPnlMicros: number
+      pairNetPnlMicros: number
+      primaryRealizedReturnOnRiskSum: number
+      mirrorRealizedReturnOnRiskSum: number
+    }>
+  }
+  promotionState: 'SHADOW_ONLY_COLLECTING_EVIDENCE' | 'REVIEW_ELIGIBLE' | 'RETIRED_LEGACY_ADMISSION_RESEARCH_ONLY' | 'RAM_ONLY_RESEARCH_NO_EXECUTION_AUTHORITY'
 }
 
 export interface ControlPlanePolicyView {
@@ -808,6 +900,7 @@ export interface CounterfactualPolicyView {
 export interface FastEntryControlView {
   runtimeVersion: string
   activationState: 'SIM_LEARNING_ACTIVE' | 'QUALIFIED_SIM_ACTIVE'
+  auditMode?: 'RAM_JOURNAL' | 'DISCARD_AFTER_DECISION'
   focus: {
     watch: string[]
     hot: string[]
@@ -951,6 +1044,72 @@ export interface ControlPlaneSensorView {
   reasons: string[]
 }
 
+export type ControlSafetyMode = 'NOMINAL' | 'DEGRADED' | 'HALT' | 'RECOVERY'
+export type ControlMissionMode = 'STANDBY' | 'SEARCH' | 'TREND_ATTACK' | 'RANGE_HARVEST' | 'LONG_CONVEXITY' | 'MANAGE_ONLY'
+export type ControlAuthority = 'ADVISORY' | 'BOUNDED_SIM'
+export type ControlIntent = 'CAPITAL_PRESERVATION' | 'BALANCED' | 'OPPORTUNITY_CAPTURE' | 'RESEARCH'
+
+export interface ControlSetpointsView {
+  allowedStrategyFamilies: string[]
+  sizeMultiplier: number
+  minimumExpectedPnl: number
+  minimumReturnOnRisk: number
+  minimumFillProbability: number
+  entryStyle: 'DISABLED' | 'RESTING_LIMIT' | 'BOUNDED_MARKETABLE_LIMIT'
+  orderTtlSeconds: number
+  maximumReprices: number
+  attention: {
+    watchCapacity: number
+    hotCapacity: number
+    attackCapacity: number
+    watchMinimumScore: number
+    hotMinimumScore: number
+    attackMinimumScore: number
+  }
+  managementPolicy: string
+  hedgeMode: 'OFF' | 'SHADOW' | 'SIM'
+}
+
+export interface ControlProfileView {
+  profileId: string
+  profileHash: string
+  safetyMode: ControlSafetyMode
+  missionMode: ControlMissionMode
+  setpoints: ControlSetpointsView
+}
+
+export interface FlightControlView {
+  schemaVersion: number
+  policyVersion: string
+  authority: ControlAuthority
+  operatorIntent: ControlIntent
+  observedAt: string
+  safetyMode: ControlSafetyMode
+  missionMode: ControlMissionMode
+  commandedSafetyMode: ControlSafetyMode
+  commandedMissionMode: ControlMissionMode
+  activeProfile: ControlProfileView
+  commandedProfile: ControlProfileView
+  applied: boolean
+  transitionPending: boolean
+  confirmationFrames: number
+  reasonCodes: string[]
+  nextCondition: string
+  interlocks: Array<{ code: string; engaged: boolean; hard: boolean; detail: string }>
+  recentTransitions: Array<{
+    transitionedAt: string
+    fromSafety: ControlSafetyMode
+    toSafety: ControlSafetyMode
+    fromMission: ControlMissionMode
+    toMission: ControlMissionMode
+    fromProfileId: string
+    toProfileId: string
+    reasonCodes: string[]
+    emergency: boolean
+  }>
+  brokerWriteCapability: 'NONE'
+}
+
 export interface ControlPlaneView {
   schemaVersion: number
   runId: string
@@ -961,8 +1120,12 @@ export interface ControlPlaneView {
     recovery: boolean
     performanceMode: 'NORMAL' | 'DEGRADED' | 'OVERLOAD'
     newEntriesPaused: boolean
+    operatorPaused?: boolean
+    auditBackpressurePaused?: boolean
+    controlPaused?: boolean
     brokerWriteCapability: 'NONE' | 'CONFIRMED_ONLY'
   }
+  flightControl?: FlightControlView
   policy: ControlPlanePolicyView
   teacher?: ControlPlaneTeacherView
   funnel: DecisionFunnelView

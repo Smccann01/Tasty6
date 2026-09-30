@@ -426,7 +426,8 @@ mod tests {
             current
         };
         for tick in 0..3 {
-            let trigger = engine.observe(&quiet(start + chrono::Duration::milliseconds(tick * 250)));
+            let trigger =
+                engine.observe(&quiet(start + chrono::Duration::milliseconds(tick * 250)));
             assert_eq!(trigger.action, HotTriggerAction::Hold);
         }
         let trigger = engine.observe(&quiet(start + chrono::Duration::milliseconds(750)));
@@ -481,7 +482,8 @@ mod tests {
                 2.0,
             ));
         }
-        let first_weak = engine.observe(&sample(start + chrono::Duration::milliseconds(1_000), 0.0));
+        let first_weak =
+            engine.observe(&sample(start + chrono::Duration::milliseconds(1_000), 0.0));
         assert!(
             !first_weak
                 .reason_codes

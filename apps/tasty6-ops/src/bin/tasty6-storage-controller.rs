@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const DEFAULT_MAX_ROOT_BYTES: u64 = 12 * 1024 * 1024 * 1024;
+const DEFAULT_MAX_ROOT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const DEFAULT_MINIMUM_FREE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 const TRANSIENT_CURRENT_SESSION_PATHS: &[&str] = &[
     "raw.t6j",

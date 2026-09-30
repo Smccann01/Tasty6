@@ -145,7 +145,12 @@ pub struct UiPosition {
     pub max_loss: Option<f64>,
     pub target_value: Option<f64>,
     pub stop_value: Option<f64>,
+    /// Soft scratch-review time. A losing position may remain open past this timestamp under the
+    /// published policy while it waits for a stop, reversal, or the hard ceiling.
     pub exit_deadline: Option<DateTime<Utc>>,
+    /// Unconditional maximum hold. Position management must flatten at or after this timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hard_exit_deadline: Option<DateTime<Utc>>,
     pub freshness_ms: Option<u64>,
     pub status: String,
     pub manager_action: String,

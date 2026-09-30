@@ -169,6 +169,16 @@ function WaveOperatorView({ chart, horizon }: { chart: NonNullable<PredictiveTra
           <RailBlock label="Wave state"><strong>{stateLabel(wave?.state)}</strong><small>{wave?.quality ? `${wave.quality} quality` : 'Forecast-only context'}</small></RailBlock>
           <RailBlock label="Key levels"><Level label="Target" value={horizon.targetLevel} /><Level label="Adverse" value={horizon.adverseLevel} /><Level label="P50" value={forecast.at(-1)?.p50 ?? null} /></RailBlock>
           <RailBlock label="Barrier race"><Probability label="Target first" value={horizon.probabilityTargetFirst} tone="up" /><Probability label="Adverse first" value={horizon.probabilityAdverseFirst} tone="down" /><Probability label="Neither" value={horizon.probabilityNeither} /></RailBlock>
+          <RailBlock label="Top open interest">
+            {chart.oiZones.length === 0
+              ? <small>Awaiting option summaries</small>
+              : [...chart.oiZones].sort((left, right) => right.openInterest - left.openInterest).map((zone) => (
+                <div className="wave-rail-row" key={`${zone.side}-${zone.expiration}-${zone.lowerPrice}`}>
+                  <small>{zone.side} · {money((zone.lowerPrice + zone.upperPrice) / 2)}</small>
+                  <b>{zone.openInterest.toLocaleString()}</b>
+                </div>
+              ))}
+          </RailBlock>
         </aside>
       </div>
 

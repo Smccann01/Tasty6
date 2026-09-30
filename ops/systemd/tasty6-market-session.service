@@ -1,7 +1,7 @@
 [Unit]
 Description=Tasty 6 real-market forecast observation session (SIM context, no broker writes)
-Wants=network-online.target tasty6-ui.service tasty6-projection.service
-After=network-online.target tasty6-ui.service tasty6-projection.service
+Wants=network-online.target tasty6-ui.service tasty6-projection.service tasty6-volatility-shadow.service
+After=network-online.target tasty6-ui.service tasty6-projection.service tasty6-volatility-shadow.service
 Conflicts=tasty6-qualification-20260916.service
 StartLimitIntervalSec=5min
 StartLimitBurst=6
@@ -19,6 +19,11 @@ Restart=on-failure
 RestartSec=10s
 NoNewPrivileges=true
 PrivateTmp=true
+IPAccounting=true
+IOAccounting=true
+MemoryHigh=2G
+MemoryMax=3G
+MemorySwapMax=0
 StandardOutput=journal
 StandardError=journal
 

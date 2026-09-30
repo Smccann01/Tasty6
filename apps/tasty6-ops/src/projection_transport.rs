@@ -61,6 +61,16 @@ impl ProjectionSnapshot {
             && self.base.is_object()
             && self.views.values().all(Value::is_object)
     }
+
+    /// Returns whether this generation may atomically replace the active generation.
+    #[must_use]
+    pub fn is_newer_than(&self, active: &Self) -> bool {
+        if self.run_id == active.run_id {
+            self.generation > active.generation
+        } else {
+            self.generated_at > active.generated_at
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
@@ -215,7 +225,12 @@ async fn run_publisher(
     }
 }
 
-async fn write_snapshot_frame(stream: &mut UnixStream, encoded: &[u8]) -> io::Result<()> {
+/// Writes one length-delimited projection snapshot to a Unix stream.
+///
+/// # Errors
+///
+/// Returns an I/O error if the frame is oversized or the stream cannot be written.
+pub async fn write_snapshot_frame(stream: &mut UnixStream, encoded: &[u8]) -> io::Result<()> {
     let length = u32::try_from(encoded.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "snapshot frame is too large"))?;
     stream.write_all(&length.to_be_bytes()).await?;

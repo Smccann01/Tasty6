@@ -481,6 +481,7 @@ function controlPlaneBreakReason(value: unknown): string | null {
   if (!admissionExplorationPopulation(value.admissionExplorationPopulation)) return 'admissionExploration'
   if (!fastEntry(value.fastEntry)) return 'fastEntry'
   if (value.sensor !== undefined && !sensorHeader(value.sensor)) return 'sensor'
+  if (value.flightControl !== undefined && !flightControl(value.flightControl)) return 'flightControl'
   const ok = value.schemaVersion === 1
     && nonEmpty(value.runId)
     && validTimestamp(value.generatedAt)
@@ -512,6 +513,44 @@ function controlPlaneBreakReason(value: unknown): string | null {
     && (operator.authority === 'READ_ONLY' || operator.authority === 'AUDITED_SIM_OPERATIONS')
     && nonEmptyOrNull(operator.endpoint)
   return ok ? null : 'contract'
+}
+
+function flightControl(value: unknown): boolean {
+  if (!record(value) || !record(value.activeProfile) || !record(value.commandedProfile)
+    || !record(value.activeProfile.setpoints) || !record(value.commandedProfile.setpoints)) return false
+  const safety = new Set(['NOMINAL', 'DEGRADED', 'HALT', 'RECOVERY'])
+  const mission = new Set(['STANDBY', 'SEARCH', 'TREND_ATTACK', 'RANGE_HARVEST', 'LONG_CONVEXITY', 'MANAGE_ONLY'])
+  const authority = new Set(['ADVISORY', 'BOUNDED_SIM'])
+  const intent = new Set(['CAPITAL_PRESERVATION', 'BALANCED', 'OPPORTUNITY_CAPTURE', 'RESEARCH'])
+  const styles = new Set(['DISABLED', 'RESTING_LIMIT', 'BOUNDED_MARKETABLE_LIMIT'])
+  const setpoints = value.activeProfile.setpoints
+  return value.schemaVersion === 1
+    && nonEmpty(value.policyVersion)
+    && authority.has(String(value.authority))
+    && intent.has(String(value.operatorIntent))
+    && validTimestamp(value.observedAt)
+    && safety.has(String(value.safetyMode))
+    && safety.has(String(value.commandedSafetyMode))
+    && mission.has(String(value.missionMode))
+    && mission.has(String(value.commandedMissionMode))
+    && nonEmpty(value.activeProfile.profileId)
+    && nonEmpty(value.activeProfile.profileHash)
+    && styles.has(String(setpoints.entryStyle))
+    && finite(setpoints.sizeMultiplier)
+    && Number(setpoints.sizeMultiplier) >= 0 && Number(setpoints.sizeMultiplier) <= 1
+    && finite(setpoints.minimumExpectedPnl) && Number(setpoints.minimumExpectedPnl) >= 0
+    && finite(setpoints.minimumReturnOnRisk) && Number(setpoints.minimumReturnOnRisk) >= 0
+    && finite(setpoints.minimumFillProbability)
+    && Array.isArray(setpoints.allowedStrategyFamilies)
+    && setpoints.allowedStrategyFamilies.every(nonEmpty)
+    && typeof value.applied === 'boolean'
+    && typeof value.transitionPending === 'boolean'
+    && Number.isInteger(value.confirmationFrames) && Number(value.confirmationFrames) >= 0
+    && Array.isArray(value.reasonCodes) && value.reasonCodes.every(nonEmpty)
+    && nonEmpty(value.nextCondition)
+    && Array.isArray(value.interlocks)
+    && Array.isArray(value.recentTransitions)
+    && value.brokerWriteCapability === 'NONE'
 }
 
 function sensorHeader(value: unknown): boolean {
@@ -549,6 +588,7 @@ function fastEntry(value: unknown): boolean {
   if (!record(value)
     || !nonEmpty(value.runtimeVersion)
     || !['SIM_LEARNING_ACTIVE', 'QUALIFIED_SIM_ACTIVE'].includes(String(value.activationState))
+    || (value.auditMode !== undefined && !['RAM_JOURNAL', 'DISCARD_AFTER_DECISION'].includes(String(value.auditMode)))
     || !nonEmpty(value.authority)
     || !Array.isArray(value.oiLandscapeSymbols)
     || !value.oiLandscapeSymbols.every(nonEmpty)
@@ -729,7 +769,50 @@ function admissionExplorationPopulation(value: unknown): boolean {
   return compatibilityPopulation(value)
     && record(value)
     && Number.isInteger(value.censored) && Number(value.censored) >= 0
-    && ['SHADOW_ONLY_COLLECTING_EVIDENCE', 'REVIEW_ELIGIBLE', 'RETIRED_LEGACY_ADMISSION_RESEARCH_ONLY'].includes(String(value.promotionState))
+    && (value.trigger === undefined || nonEmpty(value.trigger))
+    && (value.maximumOpenOrPending === undefined || (Number.isInteger(value.maximumOpenOrPending) && Number(value.maximumOpenOrPending) > 0))
+    && (value.maximumCandidatesPerFrame === undefined || (Number.isInteger(value.maximumCandidatesPerFrame) && Number(value.maximumCandidatesPerFrame) > 0))
+    && (value.maximumPairsPerFrame === undefined || (Number.isInteger(value.maximumPairsPerFrame) && Number(value.maximumPairsPerFrame) > 0))
+    && (value.maximumCellsPerLayer === undefined || (Number.isInteger(value.maximumCellsPerLayer) && Number(value.maximumCellsPerLayer) > 0))
+    && (value.checkpointHorizonsSeconds === undefined || (Array.isArray(value.checkpointHorizonsSeconds)
+      && value.checkpointHorizonsSeconds.length > 0
+      && value.checkpointHorizonsSeconds.every((item) => Number.isInteger(item) && Number(item) > 0)))
+    && (value.pairsSubmitted === undefined || (Number.isInteger(value.pairsSubmitted) && Number(value.pairsSubmitted) >= 0))
+    && (value.pairsFilled === undefined || (Number.isInteger(value.pairsFilled) && Number(value.pairsFilled) >= 0))
+    && (value.pendingPairFragments === undefined || (Number.isInteger(value.pendingPairFragments) && Number(value.pendingPairFragments) >= 0))
+    && (value.rawOutcomesPersisted === undefined || (Number.isInteger(value.rawOutcomesPersisted) && Number(value.rawOutcomesPersisted) >= 0))
+    && (value.onlineLearner === undefined || onlineExplorationLearner(value.onlineLearner))
+    && ['SHADOW_ONLY_COLLECTING_EVIDENCE', 'REVIEW_ELIGIBLE', 'RETIRED_LEGACY_ADMISSION_RESEARCH_ONLY', 'RAM_ONLY_RESEARCH_NO_EXECUTION_AUTHORITY'].includes(String(value.promotionState))
+}
+
+function onlineExplorationLearner(value: unknown): boolean {
+  if (!record(value) || !record(value.cells)) return false
+  const counts = ['completed', 'wins', 'losses', 'breakeven']
+  const pairCounts = ['pairsCompleted', 'pairCheckpointsCompleted', 'checkpointOutcomesDiscarded', 'primaryProfitable', 'mirrorProfitable', 'bothProfitable', 'bothLost', 'neitherProfitable', 'primaryRelativeWins', 'mirrorRelativeWins', 'relativeTies']
+  const pairCellCounts = ['completed', 'primaryProfitable', 'mirrorProfitable', 'bothProfitable', 'bothLost', 'neitherProfitable', 'primaryRelativeWins', 'mirrorRelativeWins', 'relativeTies']
+  return Number.isInteger(value.schemaVersion) && Number(value.schemaVersion) > 0
+    && nonEmpty(value.policyVersion)
+    && nonEmpty(value.authority)
+    && Number.isInteger(value.rawOutcomesDiscarded) && Number(value.rawOutcomesDiscarded) >= 0
+    && pairCounts.every((key) => value[key] === undefined || (Number.isInteger(value[key]) && Number(value[key]) >= 0))
+    && Object.values(value.cells).every((cell) => record(cell)
+      && counts.every((key) => Number.isInteger(cell[key]) && Number(cell[key]) >= 0)
+      && finite(cell.realizedPnlMicros)
+      && finite(cell.realizedReturnOnRiskSum))
+    && (value.pairCells === undefined || (record(value.pairCells)
+      && Object.values(value.pairCells).every((cell) => record(cell)
+        && pairCellCounts.every((key) => Number.isInteger(cell[key]) && Number(cell[key]) >= 0)
+        && finite(cell.primaryRealizedPnlMicros)
+        && finite(cell.mirrorRealizedPnlMicros)
+        && finite(cell.pairNetPnlMicros))))
+    && (value.hierarchicalCells === undefined || (record(value.hierarchicalCells)
+      && Object.values(value.hierarchicalCells).every((cell) => record(cell)
+        && pairCellCounts.every((key) => Number.isInteger(cell[key]) && Number(cell[key]) >= 0)
+        && finite(cell.primaryRealizedPnlMicros)
+        && finite(cell.mirrorRealizedPnlMicros)
+        && finite(cell.pairNetPnlMicros)
+        && finite(cell.primaryRealizedReturnOnRiskSum)
+        && finite(cell.mirrorRealizedReturnOnRiskSum))))
 }
 
 function forecastAcceptance(value: unknown, predictionId: string | null): boolean {
@@ -1292,6 +1375,7 @@ function position(value: unknown): value is PositionView {
     && finiteOrNull(item.targetValue)
     && finiteOrNull(item.stopValue)
     && timestampOrNull(item.exitDeadline)
+    && (item.hardExitDeadline === undefined || timestampOrNull(item.hardExitDeadline))
     && nonnegativeOrNull(item.freshnessMs)
     && nonEmpty(item.status)
     && managerActions.has(item.managerAction)
@@ -1506,8 +1590,31 @@ function strategyOpportunity(value: unknown): value is StrategyOpportunityView {
     && (item.forecastCompatibility === undefined || forecastCompatibilityEvidence(item.forecastCompatibility, item.candidateId))
     && (item.tradeQualification === undefined || tradeQualification(item.tradeQualification, item))
     && (item.shadowHierarchicalScore === undefined || shadowHierarchicalScore(item.shadowHierarchicalScore))
+    && (item.simLearning === undefined || simLearningOpportunity(item.simLearning))
     && (!isSingle || (item.legs[0].action === 'BUY'
       && item.legs[0].side === (item.kind === 'LONG_CALL' ? 'CALL' : 'PUT')))
+}
+
+function simLearningOpportunity(value: unknown): boolean {
+  if (!record(value)) return false
+  return nonEmpty(value.policyVersion)
+    && value.authority === 'SIM_ONLY_VETO_OR_REWEIGHT_NO_RISK_INCREASE'
+    && typeof value.baselineEligible === 'boolean'
+    && typeof value.enhancedLaneEligible === 'boolean'
+    && new Set([
+      'ALLOW',
+      'ALLOW_REDUCED_CONFIDENCE',
+      'REJECT_DIRECTION_UNCERTAIN',
+      'REJECT_TARGET_UNREACHABLE',
+      'REJECT_INVALIDATION_FIRST',
+      'REJECT_VOLATILITY_SCENARIO',
+      'REJECT_STRUCTURE_PROFILE',
+      'REJECT_AFTER_COST_EDGE',
+    ]).has(String(value.disposition))
+    && Array.isArray(value.reasonCodes)
+    && value.reasonCodes.every(nonEmpty)
+    && (value.structureRecommendationId === null || nonEmpty(value.structureRecommendationId))
+    && (value.structureEvidenceState === null || nonEmpty(value.structureEvidenceState))
 }
 
 function shadowHierarchicalScore(value: unknown): boolean {

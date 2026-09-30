@@ -211,7 +211,9 @@ function PositionRow({
   const exitPolicy = [
     position.targetValue === null ? null : `T ${money(position.targetValue)}`,
     position.stopValue === null ? null : `S ${money(position.stopValue)}`,
-    position.exitDeadline === null ? null : new Date(position.exitDeadline).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    (position.hardExitDeadline ?? position.exitDeadline) === null
+      ? null
+      : `${position.hardExitDeadline ? 'X' : 'R'} ${new Date((position.hardExitDeadline ?? position.exitDeadline)!).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
   ].filter(Boolean).join(' · ')
 
   return (

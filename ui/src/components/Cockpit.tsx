@@ -49,13 +49,104 @@ interface LearnerEvidenceView {
   }
 }
 
+interface VolatilityEvidenceView {
+  authority: string
+  surface: {
+    underlying_symbol: string
+    observed_at: string
+    authority: string
+    expiries: Array<{
+      expiry: string
+      weighted_rmse_total_variance: number | null
+      fitted_point_count: number
+      authority: string
+      residuals?: Array<{
+        contract_id: string
+        strike: number
+        residual_total_variance: number
+      }>
+    }>
+  }
+  volatilityState: {
+    implied_annualized_variance: number
+    expected_realized_annualized_variance: number
+    raw_vrp: number
+    vrp_star: number
+    volatility_of_volatility: number
+    jump_score: number
+    hedge_penalty: number
+    reason_codes: string[]
+  }
+  variancePermission: {
+    allow_short_variance: boolean
+    allow_long_variance: boolean
+    regime: string
+    stress: boolean
+    reason_codes: string[]
+  }
+  strategyExpression: null | {
+    expression: string
+    forecast_bias: string
+    reason_codes: string[]
+  }
+  shadowHedge: null | {
+    futures_symbol: string
+    side: string
+    quantity: number
+    projected_portfolio_delta: number
+    hedge_band: number
+    authority: string
+  }
+  managementDecision?: null | {
+    position_id: string
+    action: string
+    reason_codes: string[]
+    authority: string
+  }
+  attribution: null | {
+    total_pnl_micros: number
+    gamma_variance_gap_micros: number
+    vega_surface_micros: number
+    vanna_charm_micros: number
+    hedge_pnl_micros: number
+    unexplained_micros: number
+    status: string
+  }
+  projectionStatus: {
+    ageSeconds: number
+    stale: boolean
+    authority: string
+  }
+  pipelineStatus?: VolatilityPipelineStatus
+}
+
+interface VolatilityPipelineStatus {
+  schemaVersion: number
+  status: 'WARMING' | 'PUBLISHED'
+  detail: string
+  session: string
+  checkedAt: string
+  attempts: number
+  published: number
+  authority: string
+  brokerWriteCapability: 'NONE'
+}
+
+interface VolatilityPipelineResponse {
+  schemaVersion: number
+  authority: string
+  pipelineStatus: VolatilityPipelineStatus
+}
+
 export function Cockpit({
   control,
   positions,
+  symbol,
   onClose,
 }: {
   control?: ControlPlaneView
   positions: PositionView[]
+  symbol?: string
   onClose: () => void
 }) {
   if (!control) {
@@ -72,6 +163,7 @@ export function Cockpit({
           <strong>Control-plane evidence unavailable</strong>
           <span>The active producer predates the consolidated policy contract.</span>
         </div>
+        <VolatilityConsole symbol={symbol} />
       </section>
     )
   }
@@ -85,6 +177,7 @@ export function Cockpit({
           <p>{control.policy.bundleVersion} · {control.policy.bundleHash.slice(0, 12)} · {control.runId}</p>
         </div>
         <SensorStrip sensor={control.sensor} />
+        <ModeAnnunciator control={control} />
         <div className={`operator-state state-${control.engine.state.toLowerCase()}`}>
           <i />
           <span>
@@ -98,7 +191,7 @@ export function Cockpit({
         <button type="button" onClick={onClose}>Back to market</button>
       </header>
       <div className="cockpit-panes">
-        <CockpitInstruments control={control} positions={positions} />
+        <CockpitInstruments control={control} positions={positions} symbol={symbol ?? control.sensor?.symbol} />
         <CockpitControls
           key={control.runId + ':' + (control.policy.overlay?.present ? control.policy.overlay.commandId ?? 'on' : 'off')}
           control={control}
@@ -169,12 +262,74 @@ function SensorStrip({ sensor }: { sensor?: ControlPlaneSensorView }) {
   )
 }
 
+function ModeAnnunciator({ control }: { control: ControlPlaneView }) {
+  const flight = control.flightControl
+  if (!flight) return <div className="control-annunciator unavailable">FLIGHT CONTROL UNAVAILABLE</div>
+  return (
+    <div className={`control-annunciator safety-${flight.safetyMode.toLowerCase()}`} aria-label="Fly-by-wire mode">
+      <span>{flight.safetyMode}</span>
+      <strong>{flight.missionMode.replaceAll('_', ' ')}</strong>
+      <small>{flight.activeProfile.profileId.replaceAll('_', ' ')} · {flight.authority.replaceAll('_', ' ')}</small>
+    </div>
+  )
+}
+
+function FlightControlPanel({ control }: { control: ControlPlaneView }) {
+  const flight = control.flightControl
+  if (!flight) return null
+  const setpoints = flight.activeProfile.setpoints
+  const engaged = flight.interlocks.filter((item) => item.engaged)
+  return (
+    <section className="flight-control-panel">
+      <header>
+        <div>
+          <h3>Fly-by-wire flight director</h3>
+          <strong>{flight.safetyMode} / {flight.missionMode.replaceAll('_', ' ')}</strong>
+        </div>
+        <span className={`trace-status status-${flight.transitionPending ? 'waiting' : flight.applied ? 'passed' : 'ready'}`}>
+          {flight.transitionPending ? `CONFIRMING ${flight.confirmationFrames}` : flight.applied ? 'APPLIED' : 'ADVISORY'}
+        </span>
+      </header>
+      <div className="flight-director-command">
+        <b>{flight.nextCondition.replaceAll('_', ' ')}</b>
+        <span>Commanded: {flight.commandedSafetyMode} / {flight.commandedMissionMode.replaceAll('_', ' ')}</span>
+      </div>
+      <dl>
+        <Row label="Profile / hash" value={`${flight.activeProfile.profileId} / ${flight.activeProfile.profileHash.slice(0, 10)}`} />
+        <Row label="Intent / authority" value={`${flight.operatorIntent.replaceAll('_', ' ')} / ${flight.authority.replaceAll('_', ' ')}`} />
+        <Row label="Strategy families" value={setpoints.allowedStrategyFamilies.length > 0 ? setpoints.allowedStrategyFamilies.map((item) => item.replaceAll('_', ' ')).join(', ') : 'MANAGE ONLY'} />
+        <Row label="Size / entry" value={`${percent(setpoints.sizeMultiplier)} / ${setpoints.entryStyle.replaceAll('_', ' ')}`} />
+        <Row label="EV / RoR / fill" value={`≥ $${setpoints.minimumExpectedPnl.toFixed(0)} / ${percent(setpoints.minimumReturnOnRisk)} / ${percent(setpoints.minimumFillProbability)}`} />
+        <Row label="Order control" value={`${setpoints.orderTtlSeconds}s TTL · ${setpoints.maximumReprices} reprices`} />
+        <Row label="Attention W/H/A" value={`${setpoints.attention.watchCapacity} / ${setpoints.attention.hotCapacity} / ${setpoints.attention.attackCapacity}`} />
+        <Row label="Management / hedge" value={`${setpoints.managementPolicy.replaceAll('_', ' ')} / ${setpoints.hedgeMode}`} />
+      </dl>
+      <div className="operator-reasons" aria-label="Flight-control reasons">
+        {flight.reasonCodes.map((reason) => <span key={reason}>{reason.replaceAll('_', ' ')}</span>)}
+        {engaged.map((item) => <span className={item.hard ? 'hard-interlock' : undefined} key={item.code}>{item.code.replaceAll('_', ' ')}</span>)}
+      </div>
+      {flight.recentTransitions.length > 0 ? (
+        <div className="control-transition-log">
+          {flight.recentTransitions.slice(0, 4).map((transition) => (
+            <span key={`${transition.transitionedAt}:${transition.toProfileId}`}>
+              {new Date(transition.transitionedAt).toLocaleTimeString()} · {transition.fromMission.replaceAll('_', ' ')} → {transition.toMission.replaceAll('_', ' ')}{transition.emergency ? ' · EMERGENCY' : ''}
+            </span>
+          ))}
+        </div>
+      ) : null}
+      <footer>{flight.policyVersion} · broker write capability {flight.brokerWriteCapability}</footer>
+    </section>
+  )
+}
+
 function CockpitInstruments({
   control,
   positions,
+  symbol,
 }: {
   control: ControlPlaneView
   positions: PositionView[]
+  symbol?: string
 }) {
   const policy = control.policy.simExecution
   const trade = control.policy.forecastTrade
@@ -187,6 +342,7 @@ function CockpitInstruments({
   const overlay = control.policy.overlay
   return (
     <div className="cockpit-instruments">
+      <FlightControlPanel control={control} />
       <section>
         <h3>Engine</h3>
         <dl>
@@ -221,6 +377,7 @@ function CockpitInstruments({
         </dl>
       </section>
       <LearnerConsole />
+      <VolatilityConsole symbol={symbol} />
       <section>
         <h3>SIM risk policy</h3>
         <dl>
@@ -306,7 +463,7 @@ function CockpitInstruments({
             <Row label="OI terrain" value={control.fastEntry.oiLandscapeSymbols.length > 0 ? `${control.fastEntry.oiLandscapeSymbols.length} symbols live` : 'awaiting option summaries'} />
             <Row label="Armed / staged / blocked" value={`${control.fastEntry.armed} / ${control.fastEntry.staged} / ${control.fastEntry.blocked}`} />
             <Row label="Warm builder" value={control.fastEntry.warmBuildInFlight ? 'REFRESHING' : control.fastEntry.warmBuildFailures > 0 ? `${control.fastEntry.warmBuildFailures} FAILURES` : 'READY'} />
-            <Row label="Trace audit" value={control.fastEntry.traceAuditOverflows > 0 ? `${control.fastEntry.traceAuditOverflows} OVERFLOWS` : control.fastEntry.pendingTraceAudits > 0 ? `${control.fastEntry.pendingTraceAudits} QUEUED` : 'DURABLE'} />
+            <Row label="Trace audit" value={control.fastEntry.auditMode === 'DISCARD_AFTER_DECISION' ? 'DISCARD AFTER DECISION' : control.fastEntry.traceAuditOverflows > 0 ? `${control.fastEntry.traceAuditOverflows} OVERFLOWS` : control.fastEntry.pendingTraceAudits > 0 ? `${control.fastEntry.pendingTraceAudits} QUEUED` : 'RAM JOURNAL'} />
             <Row label="Raw → qualified" value={control.fastEntry.medianRawCrossingToQualifiedMs == null ? 'awaiting evidence' : `${control.fastEntry.medianRawCrossingToQualifiedMs} ms median`} />
             <Row label="Ingest → decision" value={control.fastEntry.p95IngestToDecisionMs == null ? 'awaiting evidence' : `${control.fastEntry.p95IngestToDecisionMs} ms p95`} />
             <Row label="Hot evaluation" value={control.fastEntry.p99HotEvaluationMicros == null ? 'awaiting evidence' : `${control.fastEntry.p99HotEvaluationMicros.toLocaleString()} µs p99`} />
@@ -336,7 +493,7 @@ function CockpitInstruments({
               <div className="decision-trace-table-wrap">
                 <table className="decision-trace-table">
                   <thead>
-                    <tr><th>Symbol</th><th>Attention</th><th>Wave</th><th>Magazine</th><th>Fire</th><th>Submit</th><th>Why / next</th></tr>
+                    <tr><th>Symbol</th><th>Attention</th><th>Wave</th><th>Magazine</th><th>Fire</th><th>Submit</th><th>Fill</th><th>Why / next</th></tr>
                   </thead>
                   <tbody>
                     {traces.map((trace) => (
@@ -347,6 +504,7 @@ function CockpitInstruments({
                         <td><TraceStatus trace={trace} stage="ARMED" /></td>
                         <td><TraceStatus trace={trace} stage="FIRE_ELIGIBLE" /></td>
                         <td><TraceStatus trace={trace} stage="SUBMITTED" /></td>
+                        <td><TraceStatus trace={trace} stage="FILLED" /></td>
                         <td className="trace-next">
                           <b>{trace.primaryBlocker?.code.replaceAll('_', ' ') ?? trace.disposition.replaceAll('_', ' ')}</b>
                           <small>{trace.nextCondition.replaceAll('_', ' ')}</small>
@@ -437,6 +595,59 @@ function CockpitInstruments({
           </dl>
         </section>
       )}
+      {control.admissionExplorationPopulation && (
+        <section>
+          <h3>Motion learning lab · RAM only</h3>
+          <dl>
+            <Row label="Authority" value={control.admissionExplorationPopulation.authority.replaceAll('_', ' ')} />
+            <Row
+              label="Submitted / filled / learned"
+              value={`${control.admissionExplorationPopulation.submitted} / ${control.admissionExplorationPopulation.filled} / ${control.admissionExplorationPopulation.completed}`}
+            />
+            <Row
+              label="Open / pending / censored"
+              value={`${control.admissionExplorationPopulation.open} / ${control.admissionExplorationPopulation.pending} / ${control.admissionExplorationPopulation.censored}`}
+            />
+            <Row
+              label="Raw outcomes written / discarded"
+              value={`${control.admissionExplorationPopulation.rawOutcomesPersisted ?? '—'} / ${control.admissionExplorationPopulation.onlineLearner?.rawOutcomesDiscarded ?? '—'}`}
+            />
+            <Row
+              label="Mirror pairs launched / filled / final"
+              value={`${control.admissionExplorationPopulation.pairsSubmitted ?? '—'} / ${control.admissionExplorationPopulation.pairsFilled ?? '—'} / ${control.admissionExplorationPopulation.onlineLearner?.pairsCompleted ?? '—'}`}
+            />
+            <Row
+              label="Fast checkpoints learned"
+              value={String(control.admissionExplorationPopulation.onlineLearner?.pairCheckpointsCompleted ?? '—')}
+            />
+            <Row
+              label="Checkpoint horizons"
+              value={(control.admissionExplorationPopulation.checkpointHorizonsSeconds ?? []).map((seconds) => `${seconds}s`).join(' / ') || '—'}
+            />
+            <Row
+              label="Profitable primary / mirror"
+              value={`${control.admissionExplorationPopulation.onlineLearner?.primaryProfitable ?? '—'} / ${control.admissionExplorationPopulation.onlineLearner?.mirrorProfitable ?? '—'}`}
+            />
+            <Row
+              label="Both lost / neither profitable"
+              value={`${control.admissionExplorationPopulation.onlineLearner?.bothLost ?? '—'} / ${control.admissionExplorationPopulation.onlineLearner?.neitherProfitable ?? '—'}`}
+            />
+            <Row
+              label="Relative primary / mirror / ties"
+              value={`${control.admissionExplorationPopulation.onlineLearner?.primaryRelativeWins ?? '—'} / ${control.admissionExplorationPopulation.onlineLearner?.mirrorRelativeWins ?? '—'} / ${control.admissionExplorationPopulation.onlineLearner?.relativeTies ?? '—'}`}
+            />
+            <Row
+              label="Learned profiles"
+              value={String(Object.keys(control.admissionExplorationPopulation.onlineLearner?.cells ?? {}).length)}
+            />
+            <Row
+              label="Hierarchical evidence cells"
+              value={`${Object.keys(control.admissionExplorationPopulation.onlineLearner?.hierarchicalCells ?? {}).length} / ${control.admissionExplorationPopulation.maximumCellsPerLayer ?? '—'}`}
+            />
+          </dl>
+          <p>Exact reversed-leg pairs share one fixed horizon. Relative winners remain distinct from profitable trades; both-loser pairs teach no-trade. The lab cannot submit broker orders or relax portfolio gates.</p>
+        </section>
+      )}
       <section>
         <h3>Forecast-aware management · shadow</h3>
         {control.managementShadow.length === 0 ? <p>No open positions.</p> : (
@@ -458,6 +669,163 @@ function CockpitInstruments({
       </section>
     </div>
   )
+}
+
+function VolatilityConsole({ symbol }: { symbol?: string }) {
+  const [requested, setRequested] = useState(false)
+  const [evidence, setEvidence] = useState<VolatilityEvidenceView | null>(null)
+  const [pipeline, setPipeline] = useState<VolatilityPipelineStatus | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!requested) return undefined
+    const controller = new AbortController()
+    const query = symbol ? `?symbol=${encodeURIComponent(symbol)}` : ''
+    const load = async () => {
+      try {
+        const response = await fetch(`/projection-api/volatility${query}`, { signal: controller.signal, cache: 'no-store' })
+        const value = await response.json() as VolatilityEvidenceView | VolatilityPipelineResponse
+        if (!response.ok) {
+          if (validVolatilityPipelineResponse(value)) {
+            setPipeline(value.pipelineStatus)
+            setEvidence(null)
+            setError(null)
+            return
+          }
+          throw new Error(`HTTP ${response.status}`)
+        }
+        if (!validVolatilityEvidence(value as VolatilityEvidenceView)) throw new Error('Volatility evidence contract is invalid')
+        const evidenceValue = value as VolatilityEvidenceView
+        setEvidence(evidenceValue)
+        setPipeline(evidenceValue.pipelineStatus ?? null)
+        setError(null)
+      } catch (reason: unknown) {
+        if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : 'Volatility evidence unavailable')
+      }
+    }
+    void load()
+    const refresh = window.setInterval(() => { void load() }, 30_000)
+    return () => {
+      window.clearInterval(refresh)
+      controller.abort()
+    }
+  }, [requested, symbol])
+
+  if (!requested) {
+    return (
+      <section className="volatility-console">
+        <h3>Volatility intelligence · shadow</h3>
+        <p>Inspect SVI, VRP*, variance permission, shadow hedge, and attribution evidence.</p>
+        <button type="button" onClick={() => setRequested(true)}>Load volatility evidence</button>
+      </section>
+    )
+  }
+  if (error) {
+    return (
+      <section className="volatility-console unavailable">
+        <h3>Volatility intelligence · unavailable</h3>
+        <p>{error}</p>
+        <p>Directional market data remains available; missing volatility evidence cannot blank the cockpit.</p>
+      </section>
+    )
+  }
+  if (pipeline && pipeline.published === 0) {
+    return (
+      <section className="volatility-console unavailable">
+        <h3>Volatility intelligence · warming</h3>
+        <p>{pipeline.detail}</p>
+        <dl>
+          <Row label="Pipeline" value={`${pipeline.status} · attempt ${pipeline.attempts}`} />
+          <Row label="Checked" value={pipeline.checkedAt} />
+          <Row label="Authority" value="SHADOW ONLY · broker write capability NONE" />
+        </dl>
+        <p>Directional market data remains available while the fixed-contract history warms.</p>
+      </section>
+    )
+  }
+  if (!evidence) {
+    return <section className="volatility-console"><h3>Volatility intelligence · shadow</h3><p>Loading evidence…</p></section>
+  }
+  const state = evidence.volatilityState
+  const permission = evidence.variancePermission
+  const largestResiduals = evidence.surface.expiries
+    .flatMap((expiry) => (expiry.residuals ?? []).map((residual) => ({ ...residual, expiry: expiry.expiry })))
+    .sort((left, right) => Math.abs(right.residual_total_variance) - Math.abs(left.residual_total_variance))
+    .slice(0, 6)
+  const annualVol = (variance: number) => `${(Math.sqrt(Math.max(0, variance)) * 100).toFixed(2)}%`
+  const variancePoints = (variance: number) => `${(variance * 100).toFixed(3)}`
+  const micros = (value: number) => `$${(value / 1_000_000).toLocaleString(undefined, { maximumFractionDigits: 2 })}`
+  return (
+    <section className={`volatility-console${evidence.projectionStatus.stale ? ' unavailable' : ''}`}>
+      <h3>Volatility intelligence · shadow</h3>
+      <dl>
+        {pipeline ? <Row label="Pipeline" value={`${pipeline.status} · ${pipeline.published} published frame${pipeline.published === 1 ? '' : 's'}`} /> : null}
+        <Row label="Underlying / surface" value={`${evidence.surface.underlying_symbol} · ${evidence.surface.authority.replaceAll('_', ' ')}`} />
+        <Row label="Observed / age" value={`${evidence.surface.observed_at} · ${evidence.projectionStatus.ageSeconds}s${evidence.projectionStatus.stale ? ' · STALE' : ''}`} />
+        <Row label="Expiry slices" value={`${evidence.surface.expiries.length} · ${evidence.surface.expiries.reduce((sum, expiry) => sum + expiry.fitted_point_count, 0)} fitted points`} />
+        <Row label="Implied / expected RV" value={`${annualVol(state.implied_annualized_variance)} / ${annualVol(state.expected_realized_annualized_variance)}`} />
+        <Row label="Raw VRP / VRP*" value={`${variancePoints(state.raw_vrp)} / ${variancePoints(state.vrp_star)} variance pts`} />
+        <Row label="VoV / jump" value={`${(state.volatility_of_volatility * 100).toFixed(2)} / ${(state.jump_score * 100).toFixed(1)}%`} />
+        <Row label="Regime / stress" value={`${permission.regime.replaceAll('_', ' ')} / ${permission.stress ? 'YES' : 'NO'}`} />
+        <Row label="Short / long variance" value={`${permission.allow_short_variance ? 'ALLOW' : 'BLOCK'} / ${permission.allow_long_variance ? 'ALLOW' : 'BLOCK'}`} />
+        <Row label="Expression" value={evidence.strategyExpression ? `${evidence.strategyExpression.expression.replaceAll('_', ' ')} · ${evidence.strategyExpression.forecast_bias.replaceAll('_', ' ')}` : 'SURFACE ONLY'} />
+        <Row label="Shadow hedge" value={evidence.shadowHedge ? `${evidence.shadowHedge.side} ${evidence.shadowHedge.quantity} ${evidence.shadowHedge.futures_symbol} · Δ ${evidence.shadowHedge.projected_portfolio_delta.toFixed(1)} / band ${evidence.shadowHedge.hedge_band.toFixed(1)}` : 'NOT CALCULATED'} />
+        <Row label="Management" value={evidence.managementDecision ? `${evidence.managementDecision.action.replaceAll('_', ' ')} · ${evidence.managementDecision.position_id}` : 'NO POSITION CONTEXT'} />
+      </dl>
+      <div className="operator-reasons" aria-label="Volatility decision reasons">
+        {[...permission.reason_codes, ...state.reason_codes].length === 0
+          ? <span>No volatility blocks</span>
+          : [...new Set([...permission.reason_codes, ...state.reason_codes])].map((reason) => <span key={reason}>{reason.replaceAll('_', ' ')}</span>)}
+      </div>
+      {largestResiduals.length > 0 ? (
+        <table aria-label="Largest SVI residuals">
+          <thead><tr><th>Expiry</th><th>Strike</th><th>Contract</th><th>Residual variance</th></tr></thead>
+          <tbody>{largestResiduals.map((residual) => (
+            <tr key={`${residual.expiry}:${residual.contract_id}`}>
+              <td>{residual.expiry}</td>
+              <td>{residual.strike.toFixed(2)}</td>
+              <td>{residual.contract_id}</td>
+              <td>{(residual.residual_total_variance * 100).toFixed(4)}</td>
+            </tr>
+          ))}</tbody>
+        </table>
+      ) : null}
+      {evidence.attribution ? (
+        <table>
+          <thead><tr><th>Total</th><th>Variance</th><th>Vega</th><th>Vanna/charm</th><th>Hedge</th><th>Residual</th></tr></thead>
+          <tbody><tr>
+            <td>{micros(evidence.attribution.total_pnl_micros)}</td>
+            <td>{micros(evidence.attribution.gamma_variance_gap_micros)}</td>
+            <td>{micros(evidence.attribution.vega_surface_micros)}</td>
+            <td>{micros(evidence.attribution.vanna_charm_micros)}</td>
+            <td>{micros(evidence.attribution.hedge_pnl_micros)}</td>
+            <td>{micros(evidence.attribution.unexplained_micros)} · {evidence.attribution.status.replaceAll('_', ' ')}</td>
+          </tr></tbody>
+        </table>
+      ) : <p>Close-time volatility attribution is not available for this frame.</p>}
+      <p>{evidence.authority.replaceAll('_', ' ')} · broker write capability NONE</p>
+    </section>
+  )
+}
+
+function validVolatilityEvidence(value: VolatilityEvidenceView): boolean {
+  return value?.authority === 'REPLAY_SHADOW_SIM_ONLY_NO_BROKER_WRITE_AUTHORITY'
+    && typeof value.surface?.underlying_symbol === 'string'
+    && Array.isArray(value.surface?.expiries)
+    && Number.isFinite(value.volatilityState?.vrp_star)
+    && typeof value.variancePermission?.allow_short_variance === 'boolean'
+    && typeof value.variancePermission?.allow_long_variance === 'boolean'
+    && typeof value.projectionStatus?.stale === 'boolean'
+}
+
+function validVolatilityPipelineResponse(value: VolatilityEvidenceView | VolatilityPipelineResponse): value is VolatilityPipelineResponse {
+  const candidate = value as VolatilityPipelineResponse
+  return candidate?.authority === 'READ_ONLY_VOLATILITY_PIPELINE_NO_EXECUTION_AUTHORITY'
+    && candidate.pipelineStatus?.schemaVersion === 1
+    && ['WARMING', 'PUBLISHED'].includes(candidate.pipelineStatus.status)
+    && Number.isInteger(candidate.pipelineStatus.attempts)
+    && Number.isInteger(candidate.pipelineStatus.published)
+    && candidate.pipelineStatus.brokerWriteCapability === 'NONE'
 }
 
 function LearnerConsole() {
@@ -777,6 +1145,8 @@ function CockpitControls({
   const [selectedLesson, setSelectedLesson] = useState('')
   const [commandState, setCommandState] = useState('')
   const [sending, setSending] = useState(false)
+  const [controlIntent, setControlIntent] = useState(control.flightControl?.operatorIntent ?? 'BALANCED')
+  const [controlAuthority, setControlAuthority] = useState(control.flightControl?.authority ?? 'ADVISORY')
   const [draft, setDraft] = useState(() => overlayDraftFrom(control.policy.simExecution))
   const [trade, setTrade] = useState(() => tradeDraftFrom(control.policy.forecastTrade))
   const compiled = control.policy.compiledSimExecution
@@ -790,7 +1160,7 @@ function CockpitControls({
   )
   const commandEnabled = control.operator.authority === 'AUDITED_SIM_OPERATIONS' && control.operator.endpoint !== null
   const supports = (command: string) => commandEnabled && control.operator.supportedCommands.includes(command)
-  const send = async (command: string, options?: { targetId?: string; payload?: ReturnType<typeof overlayPayload> }) => {
+  const send = async (command: string, options?: { targetId?: string; payload?: unknown }) => {
     if (!control.operator.endpoint || reason.trim().length < 4 || sending) return
     if (command === 'FORCE_CLOSE_POSITION' && !window.confirm('Force-close this SIM position at the latest healthy authoritative liquidation mark?')) return
     setSending(true)
@@ -831,6 +1201,40 @@ function CockpitControls({
           disabled={!commandEnabled || sending}
         />
       </label>
+      <fieldset className="control-mode-controls">
+        <legend>Fly-by-wire mode control panel</legend>
+        <label>
+          Operator intent
+          <select value={controlIntent} onChange={(event) => setControlIntent(event.target.value as typeof controlIntent)} disabled={!commandEnabled || sending}>
+            <option value="CAPITAL_PRESERVATION">Capital preservation</option>
+            <option value="BALANCED">Balanced</option>
+            <option value="OPPORTUNITY_CAPTURE">Opportunity capture</option>
+            <option value="RESEARCH">Research</option>
+          </select>
+        </label>
+        <button
+          type="button"
+          onClick={() => void send('SET_CONTROL_INTENT', { payload: { intent: controlIntent } })}
+          disabled={!supports('SET_CONTROL_INTENT') || reason.trim().length < 4 || sending || controlIntent === control.flightControl?.operatorIntent}
+        >
+          Apply intent
+        </button>
+        <label>
+          Controller authority
+          <select value={controlAuthority} onChange={(event) => setControlAuthority(event.target.value as typeof controlAuthority)} disabled={!commandEnabled || sending}>
+            <option value="ADVISORY">Advisory</option>
+            <option value="BOUNDED_SIM">Bounded SIM</option>
+          </select>
+        </label>
+        <button
+          type="button"
+          onClick={() => void send('SET_CONTROL_AUTHORITY', { payload: { authority: controlAuthority } })}
+          disabled={!supports('SET_CONTROL_AUTHORITY') || reason.trim().length < 4 || sending || controlAuthority === control.flightControl?.authority}
+        >
+          Apply authority
+        </button>
+        <p>Only reviewed profiles can be selected. Hard interlocks and broker lock cannot be overridden.</p>
+      </fieldset>
       <div className="cockpit-sliders" aria-label="SIM execution overlay">
         {OVERLAY_SLIDERS.map((slider) => {
           const max = sliderCeiling(slider.key, slider.max, compiled)
@@ -926,10 +1330,10 @@ function CockpitControls({
       </button>
       <button
         type="button"
-        onClick={() => void send(control.engine.newEntriesPaused ? 'RESUME_NEW_ENTRIES' : 'PAUSE_NEW_ENTRIES')}
-        disabled={!supports(control.engine.newEntriesPaused ? 'RESUME_NEW_ENTRIES' : 'PAUSE_NEW_ENTRIES') || reason.trim().length < 4 || sending}
+        onClick={() => void send((control.engine.operatorPaused ?? control.engine.newEntriesPaused) ? 'RESUME_NEW_ENTRIES' : 'PAUSE_NEW_ENTRIES')}
+        disabled={!supports((control.engine.operatorPaused ?? control.engine.newEntriesPaused) ? 'RESUME_NEW_ENTRIES' : 'PAUSE_NEW_ENTRIES') || reason.trim().length < 4 || sending}
       >
-        {control.engine.newEntriesPaused ? 'Resume New SIM Entries' : 'Pause New SIM Entries'}
+        {(control.engine.operatorPaused ?? control.engine.newEntriesPaused) ? 'Resume New SIM Entries' : 'Pause New SIM Entries'}
       </button>
       <label>
         Pending order

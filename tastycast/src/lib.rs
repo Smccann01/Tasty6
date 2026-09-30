@@ -15,6 +15,7 @@ use tasty6_prediction::PriceSample;
 pub mod factor_residual;
 pub mod intelligence;
 pub mod run_detector;
+pub mod sim_learning;
 pub mod structure_advice;
 pub mod v4;
 pub mod v4_campaign;
@@ -33,6 +34,11 @@ pub use intelligence::{
 };
 pub use run_detector::{
     RUN_DETECTOR_POLICY_VERSION, RUN_HORIZON_SECONDS, RunDirection, RunState, detect_run,
+};
+pub use sim_learning::{
+    SIM_LEARNING_AUTHORITY, SIM_LEARNING_POLICY_VERSION, SimLearningArtifacts,
+    SimLearningComponentDecision, SimLearningComponentMode, SimLearningDecision,
+    SimLearningDisposition, SimLearningEvidenceState, evaluate_sim_learning,
 };
 
 /// SIM hold is 180–900s; quality is scored on this horizon rather than the mean of 60s–30m.
@@ -528,6 +534,9 @@ pub struct TastyCastForecast {
     pub market_state: Option<MarketStateSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uncertainty_state: Option<ForecastUncertaintyState>,
+    /// Counterfactual replay-learner permission lane. Baseline forecast fields remain authoritative.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sim_learning: Option<SimLearningDecision>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub competing_risks: Vec<CompetingRiskForecast>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1517,6 +1526,7 @@ pub fn forecast_at_with_skill(
         cross_market_context: None,
         market_state: None,
         uncertainty_state: None,
+        sim_learning: None,
         competing_risks: Vec::new(),
         joint_price_iv: Vec::new(),
         path_challengers: Vec::new(),
@@ -3716,6 +3726,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn prior_day_hazard_artifact_attaches_as_shadow_and_interpolates() {
         let input = samples(80, 0.01);
         let mut forecast = forecast_at(
@@ -3899,6 +3910,6 @@ mod tests {
         let challenger_terminal =
             near_down.challenger.as_ref().unwrap().probabilities[0].probability_terminal_cross;
         assert!(analytical_terminal > 0.0);
-        assert_eq!(challenger_terminal, 0.0);
+        assert!(challenger_terminal.abs() < f64::EPSILON);
     }
 }

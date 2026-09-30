@@ -85,9 +85,9 @@ struct Arguments {
     /// Optional shared completed-SIM-trade ledger.
     #[arg(long)]
     trade_ledger_file: Option<PathBuf>,
-    /// Immutable V3.1 campaign definition. Evidence reports are refused without a valid manifest.
+    /// Immutable V3.1 campaign definition. Omit it for sessions excluded from the frozen campaign.
     #[arg(long)]
-    strike_campaign_manifest: PathBuf,
+    strike_campaign_manifest: Option<PathBuf>,
     /// Optional V4 campaign manifest. Evaluation is research-only and cannot self-promote.
     #[arg(long)]
     v4_campaign_manifest: Option<PathBuf>,
@@ -247,7 +247,11 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
-    let strike_campaign = load_strike_campaign_manifest(&arguments.strike_campaign_manifest)?;
+    let strike_campaign = arguments
+        .strike_campaign_manifest
+        .as_deref()
+        .map(load_strike_campaign_manifest)
+        .transpose()?;
     let session_root = arguments.session_root.canonicalize().with_context(|| {
         format!(
             "session root {} is unavailable",
@@ -309,11 +313,13 @@ fn main() -> Result<()> {
     let fallback = NaiveDate::parse_from_str(&arguments.trading_date, "%Y-%m-%d")?;
     let (trade_learning_episode_count, trade_multi_learner_path) =
         publish_trade_multi_learner_artifact(&connection, &arguments.learning_root, fallback)?;
-    let strike_evidence = strike_model_evidence_report(&connection, &strike_campaign)?;
-    atomic_json(
-        &arguments.learning_root.join("strike-model-evidence.json"),
-        &strike_evidence,
-    )?;
+    if let Some(strike_campaign) = strike_campaign.as_ref() {
+        let strike_evidence = strike_model_evidence_report(&connection, strike_campaign)?;
+        atomic_json(
+            &arguments.learning_root.join("strike-model-evidence.json"),
+            &strike_evidence,
+        )?;
+    }
     publish_v4_skill_artifacts(&connection, &arguments.learning_root)?;
     publish_v4_campaign_state(
         &connection,
@@ -4917,6 +4923,18 @@ mod tests {
         let identity = load_strike_campaign_manifest(&path).unwrap();
         assert_eq!(identity.manifest.campaign_id, "TASTYCAST_V3_1_CAMPAIGN_001");
         assert_eq!(identity.sha256.len(), 64);
+    }
+
+    #[test]
+    fn unqualified_session_can_omit_the_frozen_campaign_manifest() {
+        let arguments = Arguments::try_parse_from([
+            "tasty6-learning-compiler",
+            "session-root",
+            "--trading-date",
+            "2026-09-29",
+        ])
+        .unwrap();
+        assert!(arguments.strike_campaign_manifest.is_none());
     }
 
     #[test]

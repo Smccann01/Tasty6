@@ -1,0 +1,89 @@
+{
+  "schemaVersion": 1,
+  "sessionKey": "fixture-spx-es-2026-09-29",
+  "sourceSnapshotKey": "fixture-snapshot-1",
+  "underlyingSymbol": "SPX",
+  "observedAt": "2026-09-29T15:00:00Z",
+  "dataTier": "RETAIL",
+  "expiries": [
+    {
+      "expiry": "2026-10-29",
+      "forward": 100.0,
+      "discountFactor": 0.998,
+      "timeYears": 0.0821917808,
+      "quotes": [
+        {"contract_id":"P90-30D","strike":90.0,"bid":0.055,"ask":0.085,"right":"PUT"},
+        {"contract_id":"P95-30D","strike":95.0,"bid":0.50,"ask":0.63,"right":"PUT"},
+        {"contract_id":"C100-30D","strike":100.0,"bid":2.20,"ask":2.38,"right":"CALL"},
+        {"contract_id":"C105-30D","strike":105.0,"bid":0.57,"ask":0.72,"right":"CALL"},
+        {"contract_id":"C110-30D","strike":110.0,"bid":0.09,"ask":0.15,"right":"CALL"},
+        {"contract_id":"C115-30D","strike":115.0,"bid":0.012,"ask":0.022,"right":"CALL"}
+      ]
+    },
+    {
+      "expiry": "2026-11-28",
+      "forward": 100.2,
+      "discountFactor": 0.995,
+      "timeYears": 0.1643835616,
+      "quotes": [
+        {"contract_id":"P90-60D","strike":90.0,"bid":0.28,"ask":0.42,"right":"PUT"},
+        {"contract_id":"P95-60D","strike":95.0,"bid":0.93,"ask":1.18,"right":"PUT"},
+        {"contract_id":"C100-60D","strike":100.0,"bid":3.40,"ask":3.70,"right":"CALL"},
+        {"contract_id":"C105-60D","strike":105.0,"bid":1.45,"ask":1.78,"right":"CALL"},
+        {"contract_id":"C110-60D","strike":110.0,"bid":0.54,"ask":0.73,"right":"CALL"},
+        {"contract_id":"C115-60D","strike":115.0,"bid":0.17,"ask":0.28,"right":"CALL"}
+      ]
+    }
+  ],
+  "logReturns": [0.0003,-0.0004,0.0005,-0.0002,0.0004,-0.0003,0.0002,-0.0004,0.0003,-0.0002],
+  "periodsPerYear": 98280.0,
+  "rvDecay": 0.94,
+  "horizonSeconds": 300,
+  "volatilityHistory": [0.18,0.182,0.179,0.184,0.181,0.183],
+  "jumpScore": 0.10,
+  "hedgeCostVariance": 0.0005,
+  "structure": {
+    "openInterestAsOf": "2026-09-28",
+    "spot": 100.0,
+    "dealerSign": "DEALER_LONG_OPTIONS",
+    "signConfidence": "LOW",
+    "priorTracker": {"confirmed":"UNKNOWN","pending":"LONG_G_STABLE","pending_count":2},
+    "rows": [
+      {
+        "expiration":"2026-10-29","strike":95.0,
+        "call_open_interest":3000,"put_open_interest":8000,
+        "call_gamma":0.015,"put_gamma":0.018,
+        "call_vanna":0.05,"put_vanna":-0.07,
+        "call_charm_per_day":-0.008,"put_charm_per_day":0.010,"multiplier":100
+      },
+      {
+        "expiration":"2026-10-29","strike":105.0,
+        "call_open_interest":9000,"put_open_interest":2500,
+        "call_gamma":0.017,"put_gamma":0.014,
+        "call_vanna":0.06,"put_vanna":-0.04,
+        "call_charm_per_day":-0.009,"put_charm_per_day":0.007,"multiplier":100
+      }
+    ]
+  },
+  "forecast": {
+    "predictionKey":"fixture-neutral-forecast",
+    "probabilityUp":0.51,
+    "expectedAbsoluteMoveFraction":0.004,
+    "accepted":true,
+    "directionalThreshold":0.60
+  },
+  "hedge": {
+    "futuresSymbol":"ESZ6","portfolioDelta":130.0,"charmDeltaPerDay":8.0,
+    "projectionSeconds":300,"gammaDollars":25000.0,"minimumDeltaBand":20.0,
+    "kappa":1.5,"futuresDeltaPerContract":50.0,"maximumContracts":2,
+    "policyVersion":"SHADOW_SPX_ES_HEDGE_V1"
+  },
+  "attribution": {
+    "tradeId":"fixture-trade-1","totalPnlMicros":-45000000,
+    "directionalDeltaMicros":10000000,"gammaVarianceGapMicros":31000000,
+    "vegaSurfaceMicros":-46000000,"vannaCharmMicros":-12000000,
+    "thetaCarryMicros":0,"hedgePnlMicros":-13000000,
+    "slippageAndFeesMicros":-15000000,"reconciliationToleranceMicros":1,
+    "modelVersion":"VOL_ATTRIBUTION_V1"
+  }
+}

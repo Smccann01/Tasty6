@@ -50,7 +50,7 @@ pub struct EquitySessionInfo {
     pub state: String,
     pub open_at: DateTime<Utc>,
     pub close_at: DateTime<Utc>,
-    /// DXLink stale-reconnect window. For a closed, overnight-eligible equity this spans
+    /// `DXLink` stale-reconnect window. For a closed, overnight-eligible equity this spans
     /// the previous extended close through the next session start, not the next regular open.
     pub feed_activity_start: DateTime<Utc>,
     pub feed_activity_end: DateTime<Utc>,
@@ -575,7 +575,8 @@ fn session_feed_activity_window(
     regular_open: DateTime<Utc>,
     regular_close: DateTime<Utc>,
 ) -> Result<(DateTime<Utc>, DateTime<Utc>), TastyApiError> {
-    if let (Some(previous), Some(next)) = (data.previous_session.as_ref(), data.next_session.as_ref())
+    if let (Some(previous), Some(next)) =
+        (data.previous_session.as_ref(), data.next_session.as_ref())
     {
         let start = previous.close_at_ext.unwrap_or(previous.close_at);
         let end = next.start_at.unwrap_or(next.open_at);
@@ -855,14 +856,8 @@ mod tests {
         let body = br#"{"data":{"instrument-collection":"Equity","next-session":{"close-at":"2026-09-28T20:00:00.000+00:00","close-at-ext":"2026-09-29T00:00:00.000+00:00","instrument-collection":"Equity","open-at":"2026-09-28T13:30:00.000+00:00","session-date":"2026-09-28","start-at":"2026-09-28T12:15:00.000+00:00"},"previous-session":{"close-at":"2026-09-25T20:00:00.000+00:00","close-at-ext":"2026-09-26T00:00:00.000+00:00","instrument-collection":"Equity","open-at":"2026-09-25T13:30:00.000+00:00","session-date":"2026-09-25","start-at":"2026-09-25T12:15:00.000+00:00"},"state":"Closed"},"context":"/market-time/equities/sessions/current"}"#;
         let session = parse_equity_session(body).unwrap();
         assert_eq!(session.state, "Closed");
-        assert_eq!(
-            session.open_at.to_rfc3339(),
-            "2026-09-28T13:30:00+00:00"
-        );
-        assert_eq!(
-            session.close_at.to_rfc3339(),
-            "2026-09-28T20:00:00+00:00"
-        );
+        assert_eq!(session.open_at.to_rfc3339(), "2026-09-28T13:30:00+00:00");
+        assert_eq!(session.close_at.to_rfc3339(), "2026-09-28T20:00:00+00:00");
         assert_eq!(
             session.feed_activity_start.to_rfc3339(),
             "2026-09-26T00:00:00+00:00"

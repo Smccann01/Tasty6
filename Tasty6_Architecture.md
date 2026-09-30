@@ -2,19 +2,20 @@
 
 **Document type:** as-built architecture, data-flow, safety, and readiness specification  
 **Repository:** [`Smccann01/Tasty6`](https://github.com/Smccann01/Tasty6)<br>
-**As-of date:** 2026-09-26<br>
-**Last architecture review:** 2026-09-26 America/Chicago<br>
-**System version:** 26-package Cargo workspace `0.1.0`, Rust 1.94 / edition 2024; React 19.3, TypeScript 5.9, Vite 8.3
+**As-of date:** 2026-09-30<br>
+**Last architecture review:** 2026-09-30 America/Chicago<br>
+**System version:** 31-package Cargo workspace `0.1.0`, Rust 1.94 / edition 2024; React 19.3, TypeScript 5.9, Vite 8.3
 
 This document describes the application that is actually present in this repository. It distinguishes **implemented**, **qualified**, **available but not enabled**, **not integrated**, and **not implemented** behavior. Those states are not interchangeable.
 
-Tasty 6 is a local-first, two-clock options research and simulation cockpit. It records
-market truth, replays it deterministically, identifies daily movers, serves causal TastyCast
-forecasts, continuously prebuilds the isolated Wave Trader's directional SIM magazine, detects
-causal breakouts on the market-event hot path, models bounded option structures, simulates
-execution and position management, and produces reproducible research evidence. Live
-trading is a narrow, physically separated privilege layered above that evidence. It is not the
-default operating mode.
+Tasty 6 is a local-first, two-clock options research and simulation cockpit. The ordinary operating
+path consumes bounded market truth in RAM, learns from matured outcomes as they arrive, and
+discards the transient observations instead of accumulating a market recording. Explicit capture
+and replay remain available for selected engineering and qualification campaigns. The system
+identifies movers, serves causal TastyCast forecasts, builds volatility and structural evidence,
+continuously prebuilds the Wave Trader's directional SIM magazine, simulates execution and position
+management, and publishes a read-only cockpit. Live trading is a narrow, physically separated
+privilege layered above that evidence. It is not the default operating mode.
 
 The primary code map is [`Cargo.toml`](Cargo.toml). Current operational evidence is summarized in [`docs/build-status.md`](docs/build-status.md), storage behavior in [`docs/storage-policy.md`](docs/storage-policy.md), and mover/position behavior in [`docs/daily-tracking-and-positions.md`](docs/daily-tracking-and-positions.md).
 
@@ -37,10 +38,54 @@ Tasty 6 is a **prediction and options research system**, not a promise of profit
 7. Evaluate single-option evidence and two-leg, defined-risk vertical spreads after modeled costs
    only for an accepted parent forecast, except explicitly labeled research-control populations.
 8. Simulate conservative execution and deterministic exits.
-9. Preserve rejected, abstained, expired, unfilled, and losing observations.
+9. Account for rejected, abstained, expired, unfilled, and losing observations before reducing them
+   into bounded sufficient state and discarding routine raw examples.
 10. Promote nothing unless frozen validation evidence satisfies a predetermined policy.
 11. Keep broker-write authority outside replay, research, simulation, shadow, Wave, OpenAI, and the
     browser.
+
+### 1.1 Master System Architecture: the five-layer stack
+
+The stack is a responsibility and authority model, not a claim that every target data source or
+model has been promoted. Each layer may reduce authority; no layer may manufacture evidence or
+increase the authority it receives.
+
+| Layer | As-built responsibility | Current boundary |
+|---|---|---|
+| **1. Ingest Engine** | Consumes tastytrade REST and DXLink market data, normalizes quotes/trades/Greeks/summaries, ranks movers, hydrates a bounded option roster, and publishes freshness/volume counters. | Normal sessions keep no raw payload journal. The normalized inter-process bus is capped at 1 GiB and exists only in tmpfs. Direct OPRA multicast, exchange ITCH, and PCAP feeds are future adapters, not current sources. Borrow, dividend, and corporate-action coverage remains limited to the broker/reference inputs actually present. |
+| **2. Surface Engine** | Performs Black-76 inversion, put/call-parity forward estimation, deterministic raw-SVI fitting, residual and butterfly/calendar diagnostics, causal expected realized variance, volatility-of-volatility, jump/hedge penalties, and `VRP*`. | `RESEARCH_MODEL_ONLY_NO_EXECUTION_AUTHORITY`. Continuous multi-expiry evidence is a separate RAM-first shadow service. Raw SVI is implemented; SSVI and a qualified production surface are not. |
+| **3. Signal & Portfolio Engine** | Runs TastyCast and Wave, combines `VRP*` with OI-conditioned gamma/vanna/charm structure, evaluates strategy-local permission, constructs defined-risk candidates, and enforces portfolio limits. It also owns paired primary/mirror motion exploration. | Directional SIM and variance research remain distinct. Learned estimates rank exploration but do not remove hard quote, freshness, construction, risk, or authority checks. No model is validated for live promotion. |
+| **4. Execution & Hedge Router** | Runs conservative atomic multi-leg SIM orders, position lifecycle, one-shot close-before-reverse protection, and dynamic delta-band research using vanna/charm-aware shadow hedge intents. | The normal path is simulated. Hedge intent and futures fill logic are shadow-only and have no order capability. The broker gateway remains a separate inactive process. |
+| **5. Risk, Attribution & Kill Module** | Reconciles factor/P&L attribution, supervises fly-by-wire safety and mission modes, enforces freshness/backpressure/session-loss interlocks, latches variance breakers, and keeps the final live ARM/gate boundary isolated. | `ADVISORY` or `BOUNDED_SIM` only in the integrated session. It cannot weaken compiled risk limits, clear a latched breaker, self-promote research, or acquire broker-write capability. |
+
+```text
+read-only market stream
+        │
+        ▼
+1 Ingest ──► bounded normalized bus in tmpfs
+        │
+        ▼
+2 Surface ──► IV/SVI residuals + expected RV/VoV + VRP*
+        │
+        ▼
+3 Signal & Portfolio ──► candidates + primary/mirror experiments
+        │
+        ▼
+4 SIM Execution & Shadow Hedge ──► fills + marks + fixed-horizon outcomes
+        │
+        ▼
+5 Risk/Attribution/Kill ──► permit, degrade, halt, reconcile
+        │
+        ├──► bounded in-memory live state ──► read-only UI
+        └──► compact learner/checkpoint + safety ledger at clean shutdown
+```
+
+The fast learning loop compares the exact candidate with a reversed-leg mirror on the same market
+vintage. Both one-lot arms use a shared 180-second exit, with paired observations at 15, 30, 60,
+and 180 seconds. Results update bounded global, structure, context, and symbol cells in RAM.
+Evidence-weighted exploration prefers untested or stronger cells while continuing to sample;
+individual outcomes are immediately discarded. Incomplete one-sided fills are censored rather than
+mislabelled. Only the bounded research-only aggregate policy is eligible to cross a clean restart.
 
 The intended relationship is:
 
@@ -111,11 +156,11 @@ code. The authoritative workstation check is:
 | Is Wave attached? | `waveTrader` with matching symbol/time lineage and SIM-research authority | Valid Wave evidence is visible; this alone cannot select or manage a trade. |
 | Can the broker be written? | isolated gateway state plus a current gate decision, fingerprint, and ARM lease | Only the exact bound order may proceed. The normal projection path always reports `NONE`. |
 
-[`ui/public/replay-view.json`](ui/public/replay-view.json) is a compatibility filename atomically
-updated by an authoritative producer. Between sessions it may retain the last projection for
-inspection, but embedded `STALE`, `DISCONNECTED`, and simulation-paused state wins over the
-filename or the health of the web server. Each selected symbol file must satisfy the complete
-runtime contract and the current `active-views.json` manifest before it is served.
+[`ui/public/replay-view.json`](ui/public/replay-view.json) is an explicit replay compatibility seed,
+not the normal live transport. During a scheduled session the projection server requires the
+in-memory owner and private socket stream. Any explicitly staged file must still satisfy the full
+runtime contract and embedded `STALE`, `DISCONNECTED`, or simulation-paused state always wins over
+its filename or the health of the web server.
 
 Repository binaries do not retroactively change a running process or an already-published
 projection. Operational claims must name the process run, source session, configuration hash, and
@@ -127,13 +172,17 @@ differ, the narrower authority always wins.
 | Area | Implementation state | Evidence/qualification state | Operating boundary |
 |---|---|---|---|
 | Event, identity, configuration, authority, permission, and lifecycle contracts | Implemented and tested | Workspace test coverage | Used throughout all artifacts |
+| RAM-first live state and retention | Implemented: tmpfs session root, raw suppression, in-memory SQLite projection owner, Unix-socket fan-out, online learning, compact shutdown persistence, exact transient deletion | 90-second canary retained no raw/forecast journals, peaked below 3 MiB transient state, and retained only a small fly-by-wire ledger | Required by the scheduled session; 1 GiB transient cap; persistent offline database budget is zero |
+| Fly-by-wire supervision | Implemented as `TASTY6_FLY_BY_WIRE_V1`: advisory/bounded-SIM authority, safety and mission state, reviewed profiles, confirmation/dwell rules, hard interlocks, and audited operator transitions | Deterministic control and UI contract tests | Cannot weaken compiled limits, clear a latched breaker, or acquire broker-write authority |
+| Paired motion learning | Implemented as `TASTY6_FAST_HIERARCHICAL_MIRROR_EXPLORATION_V2_RAM_ONLY`: exact reversed-leg pairs, shared 180-second exit, 15/30/60/180-second checkpoints, four-level bounded aggregation, and evidence-weighted exploration | Focused engine tests cover mirror construction, fixed horizon, paired loss accounting, and aggregate restoration | SIM research only; maximum 128 open/pending arms; raw outcomes retained: zero |
+| Volatility, structure, and variance stack | Black-76 inversion, parity forwards, raw SVI, residual/arbitrage diagnostics, RV/VoV/VRP*, OI-conditioned Greeks, strategy-local permission, shadow hedge, attribution, and breakers implemented | Deterministic tests and continuous shadow plumbing; no independent real-data campaign has passed | Research/shadow or bounded SIM review only; no direct broker execution authority |
 | Read-only tastytrade REST/DXLink acquisition and normalization | Implemented | One full SPY session marked PASS | Stopped between sessions; scheduled runner starts it at 08:15 |
 | Raw replay | Implemented | Repeatability marker PASS | Available by CLI, not running continuously |
 | Normalized replay | Implemented | Equivalent/repeatable marker PASS | Available by CLI, not running continuously |
-| Journal, manifests, archives, bounded readers, session storage report | Implemented and tested | Large-file bounded-memory measurements and migration report retained | End-of-session learning compilation and verified transient deletion are automatic |
-| Bounded cross-session learning store | Implemented: compressed forecast/outcome joins, explicit censored barrier-survival examples, completed-trade, compatibility-counterfactual, and admission-exploration examples, terminal/barrier/trade skill maps, shared conformal state, a discrete-time hazard challenger artifact, daily/V3.1.1 evidence reports, V4 model-forecast examples, a hierarchical skill/residual matrix, a segmented after-cost edge artifact, and seven trade-specific shadow learners | Schema 10 keeps every population hard-bounded. Trade archives preserve hot-trigger, entry-age, expected economics, liquidity, execution uncertainty, option MFE/MAE, capture, exit, and data-age evidence; historical omissions remain explicit coverage gaps. Learner V2 adds stable proposals and expanding-window, day-blocked walk-forward qualification | Loaded by the next scheduled sidecar only when its training cutoff predates the forecast. The learner artifact remains `SHADOW_ONLY_NO_EXECUTION_AUTHORITY`. A separate identity-bound activation requires positive out-of-sample evidence, named human review, and a later effective date; V1 may only add a SIM structure block and can never loosen risk or grant broker authority |
+| Journal, manifests, archives, bounded readers, session storage report | Implemented and tested | Large-file bounded-memory measurements and migration report retained | Normal operation uses a tmpfs normalized bus and deletes it after verification; durable manifests/archives are explicit replay tooling |
+| Bounded offline learning store | Implemented: compressed forecast/outcome joins, completed-trade and counterfactual examples, skill maps, V4 evidence, and seven trade-specific shadow learners | Schema 10 bounds every staged population and preserves missing-field coverage; historical examples were purged after compact state extraction | Disabled in normal operation (`learning_database_bytes: 0`). An operator may stage it for an offline campaign; its reports remain shadow-only and require later human-reviewed activation |
 | Mover ranking and daily 10-up/10-down roster | Implemented and replay-exercised | Raw/normalized mover equivalence PASS | Stopped between sessions; complete-session rotation qualification remains open |
-| Dynamic focused-option subscription state machine | Implemented and connected in-process to `DailyMoverTracker` | Unit/protocol tests, closed-market connectivity smoke, and current regular-hours admissions/hydration exercised | Enabled by default; end-of-session rotation/reconnect/replay qualification is still open |
+| Dynamic focused-option subscription state machine | Implemented and connected in-process to `DailyMoverTracker` | Unit/protocol tests, closed-market connectivity smoke, and current regular-hours admissions/hydration exercised | Available in the recorder but disabled in the scheduled SPY canary; end-of-session rotation/reconnect/replay qualification is still open |
 | Prediction dispositions and baseline forecasts | Implemented and replay-exercised | Stream completeness demonstrated on retained runs | Published predictions are explicitly unvalidated |
 | `TastyCast` causal ensemble sidecar | V1 ensemble, V2.0 bounded adaptive conformal intervals, V2.1 causal cross-market features, V3.0 analytical first-passage surfaces, a V3.1 empirical discrete-hazard challenger, V3.2–V3.7 shadow attachments, and V4.0 `ModelForecast`/`ServedForecast` research contracts are implemented and tested | The served ensemble is eight Active members including `GRADIENT_BOOSTED` (`TASTYCAST_CAUSAL_STUMP_BOOST_V1`) and `TEMPORAL` (`TASTYCAST_CAUSAL_HOLT_TEMPORAL_V1`). The analytical control publishes a 30s–30m barrier grid; prior-day challenger evidence is attached and interpolated to real strikes as `SHADOW_ONLY_UNCALIBRATED`. V4 dual-writes lineage-complete control forecasts beside that served artifact. | Challengers and V4 contracts have no pruning, ensemble-weight, SIM-selection, promotion, or broker authority. Foundation is a V4 research family, not a served ensemble member. |
 | V4 Forecast Center (A0–A5) | Implemented: session engine `attach_v4_forecast_center`, UI `ForecastCenter` / Models tab, adapter fail-closed on pruning or LIVE | Unit tests reject `pruningAuthorized=true` and require `RESEARCH_ONLY_NO_PROMOTION_AUTHORITY` | Attached only when matching artifacts exist. Otherwise the UI shows a missing-center state. It cannot prune, rank SIM, or authorize LIVE. |
@@ -154,7 +203,7 @@ differ, the narrower authority always wins.
 | ARM lease, broker reconciliation, atomic two-leg order checks | Implemented and safety-tested | Read-only production reconciliation previously exercised; no submission acceptance | Not exposed by the default read-only UI path. The ARM service and broker-write gateway must be started separately. |
 | React operating UI | Implemented, tested, and built: Wave Chart V2 as the primary live chart, one-click Option/Research chart modes, ticker search, Models and Wave tabs, structure-advice rail, strategy-family comparison, Spread Lab, open-trade maturity, research, and Operations | Runtime adapter fails closed; same-origin projections only; component and browser suites cover the four Wave horizons, observed-only volume, barrier/peak/attack rendering, legacy option dual-path, Wave authority, and Spread Lab | Available on loopback when its service is active. Wave defaults to 5m; 15m/30m are labeled context-only and never extend the 600-second hold ceiling. Search pins allowlisted tickers and may fall back to recorded `/views/<SYMBOL>.json`. Hidden dock tabs stay in the DOM; chart paths are downsampled; dock updates may defer behind the live chart. |
 | Read-only projection server and context enforcement | Implemented and tested | 250 ms stream/health smoke and UI browser suite pass | When active, rejects context requests not echoed by the projection; it cannot activate LIVE or manufacture latency. |
-| Continuous read-only/SIM session engine | Implemented as `tasty6-session-engine`; tails a growing normalized journal, rebuilds bounded snapshots, movers and predictions, evaluates fresh options/spreads, selects bounded SIM candidates, processes deterministic fills/positions, maintains pins, and atomically publishes focused views plus in-progress research | Component/replay evidence passes; complete regular-session closed-loop qualification remains pending | Publishes `ACTIVE_SIMULATION_EXECUTION` when the full SIM loop is attached; broker-write remains `NONE` |
+| Continuous read-only/SIM session engine | Implemented as `tasty6-session-engine`; tails a growing normalized tmpfs bus, rebuilds bounded snapshots, evaluates fresh options/spreads, runs selective portfolio SIM plus paired motion experiments, and publishes to in-memory live state | Component/replay evidence passes; complete regular-session closed-loop qualification remains pending | Publishes `ACTIVE_SIMULATION_EXECUTION` only when the full SIM loop is attached; broker-write remains `NONE` |
 | Performance telemetry and warm recovery | Bounded stage histograms, RSS/thread/counter gauges, exact-offset compact checkpoint restore, projection dedupe, and cached contract-scenario batch evaluation are implemented and tested | Retained 32,939-record cold/warm smoke restored byte offset 56,009,101 with zero historical records reread; complete-session and maximum-load qualification remain pending | Telemetry cannot grant market, model, SIM, or broker authority. |
 | Authoritative mode controller | Not implemented end to end | None | Context requests remain fail-closed; the session engine publishes PROD/SIM/read-only authority only |
 | Opportunistic GPU accelerator | Implemented as `platform::accelerator`: CPU is `AUTHORITY`; Vulkan/`wgpu` is an optional `RESEARCH_ACCELERATOR` after a 1.5× benchmark win. ROCm/CUDA are enum slots only. | Unit tests cover CPU-only probe, skip, faster-GPU enable, slower-GPU disable, and the no-authority contract. Default workspace builds do not enable `gpu`. | Default operation is `CPU_ONLY`; GPU failure cannot affect journals, SIM, risk, or the served forecast. |
@@ -207,9 +256,13 @@ are retained together. These evidence sets answer different questions and must n
    an entire regular session under the new bounded-learning lifecycle.
 5. Normal/Extended, SIM/LIVE, and PROD/CERT controls make requests only. They cannot create broker authority, and static replay cannot report real broker latency.
 6. The live write code is physically separate and inactive. The running browser has neither credentials nor an order-submission endpoint.
-7. The local option repricer is a bounded Greek/Taylor approximation, not a complete IV-surface or expiration-pricing engine.
-8. Wave can build point-in-time OI terrain as non-directional structural context. GEX, gamma flip,
-   max pain, vanna, charm, and a qualified full-surface probability-of-touch model remain absent.
+7. The directional option repricer remains a bounded Greek/Taylor approximation. A separate
+   research surface engine implements Black-76 inversion and raw-SVI slices, but it is not yet a
+   qualified execution input and SSVI is not implemented.
+8. The volatility/structure research path now derives point-in-time OI-conditioned gamma, vanna,
+   charm, and regime evidence. Dealer sign remains an estimate with explicit confidence; gamma
+   flip, max pain, direct dealer inventory, and a qualified full-surface probability-of-touch model
+   remain absent from the authoritative trading path.
 9. The continuous engine re-evaluates an open position only while an exact same-leg spread remains
    available in a fresh ScenarioSet. It does not extrapolate missing Greeks or silently substitute
    a nearby strike; the last authoritative probability remains timestamped and visible.
@@ -240,7 +293,7 @@ it does not replace the TastyCast control:
 production tastytrade REST + DXLink (read only)
               │
               ▼
-normalized growing journal
+normalized growing bus in tmpfs
         ┌──────────────┼────────────────────────┐
         ▼              ▼                        ▼
 TastyCast sidecar  continuous session engine  optional Wave path
@@ -268,11 +321,11 @@ forecasts/outcomes          │                 latest/<SYMBOL>.json
           CONNECTED / ACTIVE_SIMULATION_EXECUTION
               │
               ▼
-bounded latest-state Unix socket + transient RAM-backed JSON failover
+bounded live-state ingest/subscribe Unix sockets
 (SIM context, broker write NONE)
               │
               ▼
-read-only projection server (in-memory Arc snapshot cache; file fallback)
+read-only projection server (in-memory Arc snapshot cache; no live file fallback)
               │
               ▼
 same-origin SSE through Vite
@@ -281,16 +334,16 @@ same-origin SSE through Vite
 React rendering and cosmetic interpolation
 ```
 
-The session engine closes the normalized-journal-to-forecast/UI portion in code:
+The session engine closes the normalized-bus-to-forecast/UI portion in code:
 
 ```text
-growing normalized journal
+growing normalized tmpfs bus
   → bounded SnapshotBuilder
   → MoverEngine + DailyMoverTracker
   → explicit baseline prediction dispositions + independent TastyCast attachment
   → optional V4 Forecast Center and Wave evidence attachment after strict validation
-  → atomic focused-symbol JSON
-  → existing SSE transport
+  → atomic in-memory snapshot publication
+  → live-state fan-out and SSE transport
 ```
 
 The independent [`tastycast`](tastycast/src/lib.rs) library and
@@ -298,7 +351,7 @@ The independent [`tastycast`](tastycast/src/lib.rs) library and
 read-only forecast path:
 
 ```text
-normalized market journal
+normalized market bus in tmpfs
   → allowlisted primary + current top/bottom mover focus file
   → one-second bounded price samples (maximum 2,100 per retained symbol)
   → always-retained SPY / QQQ / IWM / DIA / SMH / SOXX context samples
@@ -308,9 +361,9 @@ normalized market journal
     + logistic direction + return regression
   → frozen TASTYCAST_REGIME_WEIGHTS_V1 mixture
   → 1m / 5m / 15m / 30m P10/P25/P50/P75/P90 distributions
-  → immutable TASTYCAST_FORECAST event
+  → immutable in-memory TASTYCAST_FORECAST event
   → delayed TASTYCAST_FORECAST_OUTCOME terminal + path labels
-  → atomic latest/<SYMBOL>.json
+  → atomic latest state in the transient sidecar directory
   → session-engine projection attachment
   → strict TypeScript runtime validation
   → TastyCast horizon/regime/consensus panel + five-minute chart cone
@@ -403,99 +456,98 @@ These are explicit boundaries. Tasty 6 does not manufacture strikes, Greeks, pos
 
 ## 3. Physical system shape
 
-Tasty 6 is currently a **modular Rust workspace plus a React UI**, not a mesh of network microservices and not one always-running trading daemon.
+Tasty 6 is currently a **modular Rust workspace plus a React UI**, not a mesh of network
+microservices and not one always-running trading daemon. The ordinary session is deliberately
+RAM-first:
 
-Most stage boundaries are durable artifacts:
+- normalized event transport, logs, working journals, checkpoints, and research outcomes live in
+  a capped tmpfs session;
+- `tasty6-live-state` owns one in-memory SQLite database and fans out current projections over
+  mode-0600 Unix sockets;
+- the session engine and qualification sidecar publish snapshots without live projection files;
+- only changed compact learner state, compact summaries, and nonempty safety-critical journals may
+  reach persistent storage at clean shutdown; and
+- the transient session tree is deleted after verification and compaction.
 
-- `.t6j` immutable journals for event streams;
-- manifest JSON plus SHA-256 for qualified segments;
-- frozen JSON for inputs, reports, and browser projections;
-- JSONL for high-volume candidate/research rows;
-- SQLite as a rebuildable prediction evidence projection; and
-- Zstandard archives for verified cold storage.
+Durable `.t6j` journals, manifests, JSON/JSONL, SQLite evidence databases, and Zstandard archives
+remain supported for explicit capture, replay, golden fixtures, and offline qualification. Their
+availability does not make them part of normal live retention.
 
 During a scheduled market session, the long-running processes are the read-only recorder, the
-non-networked TastyCast sidecar, the trade-qualification sidecar, the continuous session engine,
-the Vite UI on `127.0.0.1:4173`, and the read-only projection stream on `127.0.0.1:4175`. Wave is an
-optional replay/sidecar path rather than a default broker-facing daemon. The optional ARM lease API
-uses `127.0.0.1:4174` only when deliberately and separately started.
+non-networked TastyCast sidecar, the single-owner live-state process, the trade-qualification
+sidecar, the continuous session engine, the Vite UI on `127.0.0.1:4173`, and the read-only
+projection stream on `127.0.0.1:4175`. The multi-expiry volatility service is separate and
+shadow-only. Wave is an optional replay/sidecar path rather than a broker-facing daemon. The
+optional ARM lease API uses `127.0.0.1:4174` only when deliberately and separately started.
 
 Transport and producer processes may start and stop independently. Their expected topology is:
 
 ```text
-ui/public/replay-view.json + ui/public/views/*.json
-               │                         │
-               │                         ▼
-               │              read-only projection server
-               │                    127.0.0.1:4175
-               │                  4 Hz change detection
-               │                         │ SSE
-               ▼                         ▼
-                  Vite same-origin UI/proxy
-                       127.0.0.1:4173
-                              │
-                              ▼
-                      React read-only UI
+session engine + TastyCast + qualification
+                   │
+                   ▼
+       tasty6-live-state (SQLite :memory:)
+          ingest socket     subscribe socket
+                   │
+                   ▼
+      read-only projection server :4175
+                   │ REST/SSE
+                   ▼
+        Vite same-origin UI/proxy :4173
+                   │
+                   ▼
+             React read-only UI
 
-scheduled recorder + TastyCast + qualification + SIM session engine
-optional Wave latest state                      broker writes: NONE
+tmpfs compatibility files exist only for bounded startup/recovery paths
+optional volatility/Wave evidence remains shadow/research
 ARM API and live gateway: separate, disabled by default
+broker writes: NONE
 ```
 
-The broader diagram below shows implemented stage connectivity through durable artifacts and orchestration scripts; it does not claim those stages are all resident or active at once.
+The broader diagram below shows both the normal transient route and the explicit capture/replay
+fork. It does not claim every research stage is resident or active at once.
 
 ```text
-                    tastytrade REST + DXLink
-                              │
-                              ▼
-                    tasty6-recorder (read only)
-                       │                 │
-                       ▼                 ▼
-                    raw.t6j       normalized.t6j
-                       │                 │
-                       ├──── raw replay ─┤
-                       └─ normalized replay
-                                  │
-                     canonical.t6j + compact snapshots.t6j
-                                  │
-                                  ▼
-                     mover rankings + daily roster
-                                  │
-                                  ▼
-              TastyCast control + optional Wave challenger
-                          │                   │
-                          ▼                   ▼
-                delayed labels/outcomes  option model authority
-                                              │
-                                              ▼
-                                   defined-risk candidates
-                                              │
-                                              ▼
-                                     simulated exchange
-                                              │
-                                              ▼
-                                      position manager
-                                              │
-                                              ▼
-                              research populations and metrics
-                                              │
-                             ┌────────────────┴──────────────┐
-                             ▼                               ▼
-                    immutable setup registry            UI projection
-                             │                               │
-                             ▼                               ▼
-                      shadow live gate                React browser
-                             │
-                  no order unless separately enabled
-                             ▼
-                    isolated live gateway
+                      tastytrade REST + DXLink
+                                │
+                                ▼
+                      normalize/discard raw frame
+                                │
+                    normalized.t6j in capped tmpfs
+                                │
+              ┌─────────────────┴─────────────────┐
+              ▼                                   ▼
+ mover/TastyCast/Wave/surface              explicit operator capture
+              │                            raw + normalized journals
+              ▼                                   │
+ option candidates + fly-by-wire                  ▼
+              │                          deterministic replay/golden
+              ▼
+ conservative simulated exchange
+              │
+              ▼
+ position manager + attribution/kill
+              │
+       ┌──────┴─────────────────────┐
+       ▼                            ▼
+in-memory UI state       online learner updates aggregate,
+       │                 discards individual outcome
+       ▼                            │
+ React browser                       ▼
+                        compact policy + safety ledger
+
+isolated live gateway remains separate and disabled
 ```
 
 The pipeline is event-driven at its domain boundary, but it is orchestrated mainly by CLIs and scripts rather than a distributed event bus. JSON reports are frozen outputs, not mutable shared memory.
 
 ### Market data versus simulated execution
 
-Tasty 6 does not simulate the incoming underlying or option market when a recorder/replay artifact is labeled real-market data. Quotes, trades, summaries, Greeks, reference records, and session metadata originate from tastytrade/DXLink and are captured immutably. Replay changes the clock and delivery source, not the recorded values.
+Tasty 6 does not simulate the incoming underlying or option market when evidence is labeled
+real-market data. Quotes, trades, summaries, Greeks, and reference records originate from
+tastytrade/DXLink. In a normal session they are transient observations; in an explicit capture
+campaign they are stored immutably. Replay changes the clock and delivery source, not the recorded
+values.
 
 Orders and positions are a separate authority:
 
@@ -522,7 +574,8 @@ The retained results discussed in this document use actual recorded market input
 
 | Package | Responsibility |
 |---|---|
-| [`core`](core) | Event envelopes, typed IDs including `ScenarioSetId`, evidence-authority levels, clocks, canonical config hashes, operating permissions, decision lifecycles, candidate evidence, streaming digests, and ARM leases. |
+| [`core`](core) | Event envelopes, typed IDs including `ScenarioSetId` and volatility identities, evidence-authority levels, clocks, canonical config hashes, operating permissions, decision lifecycles, candidate evidence, streaming digests, and ARM leases. |
+| [`control`](control) | Deterministic broker-independent fly-by-wire supervisor, reviewed profiles, safety/mission modes, interlocks, and bounded SIM setpoints. |
 | [`journal`](journal) | Framed append-only journal, checksum validation, manifests, archives, retention dry-runs, evidence ledger, and recursive checksum-backed session storage reports. |
 | [`market`](market) | Keyring credentials, tastytrade read-only REST, bounded chain selection, DXLink parsing/streaming, raw/normalized recording, bounded dynamic option-root subscriptions, broker reconciliation, and the separately used broker-write client. |
 | [`replay`](replay) | Raw/normalized replay, replay clock and speeds, fault injection, compact snapshot rebuild, deterministic hashes, and browser projection. |
@@ -530,6 +583,9 @@ The retained results discussed in this document use actual recorded market input
 | [`prediction`](prediction) | Causal fixed baselines, explicit dispositions, delayed outcome fields, and scoring metrics. |
 | [`tastycast`](tastycast) | Read-only causal ensemble, state-space estimate, regime classification, frozen weights, four-horizon distributions, deterministic paths, adaptive conformal intervals, barrier surfaces, immutable V4 model/served forecast contracts, skill matrices, and campaign evidence. |
 | [`wave`](wave) | Wave identities and contracts, action scanning, OI terrain, causal flow windows, focus allocation, wave detection, specialist controls, barrier races, attack selection, management, labels, learning, accelerator equivalence, qualification, and read-only research-agent schemas. |
+| [`volatility`](volatility) | Black-76 pricing/inversion, parity forwards, raw-SVI surfaces, arbitrage diagnostics, expected realized variance, VoV, and `VRP*`. |
+| [`structure`](structure) | Point-in-time OI-conditioned gamma, vanna, charm, sign-confidence, and volatility-regime research state. |
+| [`variance`](variance) | Strategy-local variance permissions and expressions, latched breakers, and frozen-population qualification. |
 | [`options`](options) | Option authority, immutable frozen ScenarioSets, Greek-based repricing, four vertical-spread families, path evaluation, calibration, filters, Pareto/ranking, and contract/spread UI projections. |
 | [`simulation`](simulation) | Simulated-order state machine, quote ingestion, conservative fills, costs, partial fills, expiry/cancel behavior, and reconstruction. |
 | [`positions`](positions) | SIM/LIVE-separated managed positions and deterministic exit-policy evaluation. |
@@ -564,15 +620,18 @@ The retained results discussed in this document use actual recorded market input
 | `tasty6-qualify` | Performance and recovery qualification. |
 | `tasty6-live-gateway` | Reconciliation, read-only position projection, non-routing safety verification, ARM API, and explicitly enabled submission. |
 | `tasty6-twin-analyze` | Governed live-versus-simulation comparison. |
-| `tasty6-projection-server` | Loopback-only read-only REST/SSE projection service; coalesces changed files at 2–4 Hz and rejects context requests not echoed by the authoritative projection. |
+| `tasty6-projection-server` | Loopback-only read-only REST/SSE projection service; subscribes to the in-memory snapshot fan-out, coalesces changes, and rejects contexts not echoed by the authoritative projection. |
+| `tasty6-live-state` | Owns the bounded in-memory SQLite current-state database and private Unix-socket snapshot fan-out; no broker or durable market-data authority. |
 | `tasty6-session-engine` | Follows a growing normalized journal, derives bounded mover/baseline state, publishes the TastyCast focus roster, attaches fresh ensemble, V4, and optional Wave evidence, executes bounded atomic simulated orders, manages SIM positions, persists derived run journals, and atomically publishes PROD/SIM/read-only focused views. It has no broker dependency or broker-order capability. |
+| `tasty6-volatility`, `tasty6-volatility-journal`, `tasty6-variance-sim`, `tasty6-volatility-qualify` | Build and qualify replay/shadow volatility evidence, bind permitted defined-risk SIM expressions, and emit shadow hedge/attribution evidence. They have no broker-write capability. |
 
 The main orchestration lives in [`scripts`](scripts). `run-qualified-complete-pipeline.sh` requires a
 passing Build-3 marker and refuses to publish any projection whose broker-write capability is not
-`NONE`. `run-read-only-market-session.sh` starts one bounded production recorder, the read-only
-forecast sidecar, the shadow trade-qualification sidecar, and the SIM-context session engine; it
-shares atomic position-pin and forecast-focus files and never starts ARM, Wave activation, or the
-live gateway. Wave evidence is attached only when a separately produced state directory is supplied.
+`NONE`. `run-read-only-market-session.sh` starts one bounded production-data recorder, the
+in-memory live-state owner, the read-only forecast sidecar, the shadow trade-qualification sidecar,
+and the SIM-context session engine. It requires tmpfs, suppresses raw and forecast evidence
+journals, caps transient session bytes, and never starts ARM, Wave activation, or the live gateway.
+Wave evidence is attached only when a separately produced state directory is supplied.
 `sim-morning-readiness.sh` separately reports infrastructure readiness and prediction-driven
 simulation readiness. `tasty6-market-session.timer` starts the production-data/read-only-broker/SIM
 path at 08:15 America/Chicago on weekdays. `start-tasty6-ui.sh` requires locked dependencies and an
@@ -582,7 +641,9 @@ authoritative projection. Service definitions are under [`ops/systemd`](ops/syst
 
 ## 5. Architectural invariants
 
-1. **Raw market truth is immutable.** Provider payloads are captured before parsing; canonical events are separate.
+1. **Observed market truth is never rewritten.** Normal sessions normalize in memory and discard
+   raw payloads. When an operator explicitly enables capture, provider payloads and canonical
+   events are immutable and separately identified.
 2. **Derived objects have lineage.** Session, causation/correlation, origin, decision time, config hash, and code version are mandatory at the event boundary.
 3. **Raw and normalized replay converge.** Raw replay tests the normalizer; normalized replay accelerates research; qualified downstream hashes must agree.
 4. **Prediction precedes option expression.** Options consume a frozen underlying forecast and cannot rewrite it.
@@ -596,6 +657,11 @@ authoritative projection. Service definitions are under [`ops/systemd`](ops/syst
     candidate, or bypass `consider()`, risk, position, or broker gates.
 12. **AI has no authority.** OpenAI tactical and research-agent outputs are immutable shadow evidence
     or experiment proposals, never policy, promotion, risk, execution, or broker commands.
+13. **RAM is the default working medium.** Routine ticks, forecasts, outcomes, logs, projections,
+    and research rows stay transient. Crossing into durable storage requires a named compact-state,
+    operational-summary, safety-ledger, or explicitly promoted golden-fixture policy.
+14. **Learning is not permission.** Online outcomes may change bounded exploration scores, but
+    cannot bypass construction, freshness, liquidity, risk, fly-by-wire, or broker boundaries.
 
 See [`core/src/permissions.rs`](core/src/permissions.rs) and [`platform/src/lib.rs`](platform/src/lib.rs).
 
@@ -658,11 +724,20 @@ Candidate, execution, and live populations may be narrower; they do not redefine
 
 The default discovery list is the 81-symbol universe in [`config/mover-universe.txt`](config/mover-universe.txt), bounded by `--max-mover-symbols` (default 100). Option work is separately bounded to 20 roots × 12 contracts = 240 option streamer symbols. The primary symbol supplies the safe initial option subscription; a frozen detailed roster can be supplied through `--option-underlyings-file`.
 
-Dynamic mover option rotation is enabled by default and can be explicitly disabled only for frozen-roster qualification/diagnostics. Canonical DXLink events enter the in-process mover engine only after durable normalization. Three persistent 30-second session-ranking frames admit a mover. The control plane then obtains the underlying quote and detailed chain through read-only REST, passes the still-unparsed public responses back to the single recorder owner, journals both raw responses, selects the bounded chain, records the reference evidence, and finally emits a non-reset DXLink add/remove delta. Releases occur under the same manager. Contract selection refreshes every 900 seconds by default, and REST access tokens refresh before expiry. The stream reconnects using its latest complete subscription.
+Dynamic mover option rotation is available in the recorder but is disabled in the current scheduled
+SPY canary to keep network and option hydration bounded. Canonical DXLink events enter the
+in-process mover engine only after framed normalization. In dynamic mode, three persistent
+30-second session-ranking frames admit a mover; the control plane obtains the underlying quote and
+detailed chain through read-only REST, selects the bounded chain, records canonical reference
+evidence, and emits a non-reset DXLink add/remove delta. Contract selection refreshes every 900
+seconds by default, and REST access tokens refresh before expiry.
 
-This implementation preserves a single journal owner and raw-before-parse ordering. The 4,096-event observer queue applies backpressure rather than dropping mover inputs. No part of this control plane contains account or order capability.
+The 4,096-event observer queue applies backpressure rather than dropping mover inputs. Normal
+RAM-first operation counts and normalizes each provider frame, then discards its raw bytes. An
+explicit capture campaign instead preserves single-owner raw-before-parse ordering. No part of this
+control plane contains account or order capability.
 
-Underlyings receive Quote/Trade/Summary. Selected options receive Quote/Trade/Greeks/Summary. Raw provider frames are journaled before normalization.
+Underlyings receive Quote/Trade/Summary. Selected options receive Quote/Trade/Greeks/Summary.
 
 ### 7.3 Integrity and qualified session
 
@@ -702,55 +777,43 @@ The inner event envelope must match the outer record ID/schema/type. Bodies are 
 
 [`config/storage-policy.json`](config/storage-policy.json) defines:
 
-| Tier | Contents | Policy |
-|---|---|---|
-| A | Ordinary session journals and derived runs | Current plus one previous session; live-session root capped at 12 GiB |
-| B | Bounded causal learning store | 250,000 forecast examples, 5,000 per horizon/regime, 100,000 completed trades, database capped at 2 GiB |
-| C | Shared online calibration | Newest 512 matured observations per forecast horizon |
-| D | Daily reports and current projections | 366 learning dates; ordinary projections two days |
+| Store | Normal-session policy |
+|---|---|
+| Transient session | `$XDG_RUNTIME_DIR/tasty6/sessions` on tmpfs; hard cap 1 GiB; swap prohibited for the service cgroup |
+| Raw provider payload | Normalize in memory, count ingress, then discard; no raw journal |
+| Normalized bus and working state | Framed/checksummed in tmpfs, verified at shutdown, then deleted |
+| Forecast and motion outcomes | Learn online in bounded RAM and discard each matured example |
+| UI state | Single-owner in-memory SQLite plus private Unix-socket fan-out; no normal live projection files |
+| Compact learner state | Persist only changed calibration files and the bounded research-only mirror policy |
+| Safety/operations | Persist small summaries and nonempty simulation, position, operator-command, and fly-by-wire journals; 10 MiB target per class/session |
+| Offline database | Disabled in the live policy; created only for an explicitly staged research campaign |
+| Golden replay | Operator-selected only; at most five compressed, checksum- and restore-verified fixtures |
 
-At most five explicitly selected golden sessions may bypass ordinary retention, and only after
-manifest, SHA-256, archive round-trip, and replay-restore checks. Predictions joined to matured
-outcomes, compact path metrics, completed SIM trade episodes, seven learner reports, aggregate
-skill maps, and current calibration state—not routine ticks—are the durable learning record.
+`scripts/run-read-only-market-session.sh` refuses to start unless the runtime root is tmpfs with at
+least 1 GiB available. It starts every working process inside that transient tree, watches the total
+tree size, fails SIM closed at the cap, verifies the normalized bus, copies only the allowlisted
+compact state and safety evidence, writes a small session summary, and deletes the exact session
+tree. Raw provider frames, forecast/outcome journals, research rows, logs, and ordinary UI
+projections never enter persistent session storage.
 
-Partitions are provider/session date/session ID/source. Segments target 30 minutes or 1 GiB.
-Compact learning payloads and explicit golden archives use Zstandard level 3. Checkpoints target 60
-seconds. Standalone storage-controller calls default to dry-run; the scheduled session runner passes
-`--apply` only after that exact session has produced a verified learning marker.
+The online learner resolves forecast horizons and mirror checkpoints while the session is active.
+The mirror learner observes exact reversed-leg pairs at 15, 30, 60, and 180 seconds, updates no
+more than 512 cells in each bounded layer, increments discard counters, and retains no raw outcome.
+Its clean-shutdown artifact is `data/learning/online-mirror-policy.json`, carries
+`RESEARCH_ONLY_NO_EXECUTION_AUTHORITY`, and may rank exploration in a later session. It cannot
+promote a setup or relax a safety gate.
 
-[`journal/src/storage_report.rs`](journal/src/storage_report.rs) and `tasty6-journal session-report`
-recursively classify every regular session artifact, do not follow symbolic links, stream a SHA-256
-for each file, and report bytes by category. After that report is complete,
-[`tasty6-learning-compiler`](apps/tasty6-ops/src/bin/tasty6-learning-compiler.rs) joins immutable
-TastyCast forecasts to delayed outcomes, imports completed SIM trades and rejected-trade
-counterfactuals, compresses causal payloads, rebuilds horizon/regime skill maps, publishes
-`trade-multi-learner-shadow.json`, and atomically publishes a bundle marker containing that
-artifact's SHA-256. Only then may
-[`tasty6-storage-controller`](apps/tasty6-ops/src/bin/tasty6-storage-controller.rs) remove an older
-ordinary session. Exact-child validation, symlink refusal, current/recent/golden protection, and
-verified marker matching are mandatory.
+At most five explicitly selected golden sessions may bypass ordinary disposal, and only after
+manifest, SHA-256, archive round-trip, and replay-restore checks. The explicit
+`scripts/learn-and-compact-backlog.sh --apply` path exists for legacy disk-backed sessions: it
+verifies both market journals, compiles bounded learning, and invokes guarded deletion only after a
+valid marker exists. It is not called by the RAM-first runner.
 
-The sidecar loads `data/learning/calibration/adaptive-conformal-state.json`, so conformal learning
-now continues across session deletion. The database uses deterministic bounded sampling for broad
-research and a separate newest-512-per-horizon calibration window. It cannot grow one full session
-per day. The runner refuses to start below 20 GiB free and applies retention after every clean
-session. `scripts/promote-golden-session.sh` is the explicit, operator-only compressed replay path;
-normal forecasting and training do not consume replay archives.
-
-For a same-date restart after compilation, chronology wins over availability: the runner omits
-current-date shadow/V4 artifacts and starts the sidecar with an isolated empty calibration state
-when the learning database already contains today's forecasts. Those artifacts become eligible on
-the next trading date. Valid same-day research files therefore cannot leak into served decisions or
-keep the read-only feed offline.
-
-The 2026-09-18 migration retained 74,552 compact forecast examples and nineteen completed SIM
-trades, rebuilt four 512-observation calibration buckets, and removed 8,912,357,372 bytes across
-nineteen verified or no-forecast smoke sessions. The two newest full sessions remain. The deletion
-is irreversible from the workspace and is recorded in
-`data/learning/migration-retention-report.json`.
-
-This automatic report step applies to pipeline runs made with the current script. Older retained checkpoints are not retroactively rewritten; the compact `full-stream-checkpoint-20260916` directory therefore has no stored session report even though the report command succeeds when run against it.
+The 2026-09-30 post-learning purge removed legacy recordings, replay copies, smoke evidence, UI
+history, and the historical example database after bounded calibration/policy state was preserved.
+Persistent `data/` fell from about 11 GiB to about 9.6 MiB. This deletion is irreversible from the
+workspace; the retained summaries and migration reports describe what crossed the retention
+boundary.
 
 ### 8.3 Raw and normalized replay
 
@@ -773,7 +836,11 @@ The former leak—serializing the entire accumulated market map after every even
 - latest option state rather than a full copy after every tick; and
 - a five-second-coalesced position maturity trail capped at 120 observations per position instead
   of every mark/tick; older position-manager journals contain only their formerly persisted latest
-  state.
+  state;
+- no more than 128 motion-lab arms open or pending and 50,000 deduplication identities;
+- no more than 512 online learning cells in each aggregate hierarchy; and
+- completed or aborted motion positions removed from both the position manager and outer runtime
+  maps so experiment volume cannot create a retained-position leak.
 
 Retained measurements show a 483,193,208-byte journal finalized/verified at roughly 17,700 KiB peak RSS and 74,763 research rows projected at roughly 29,056 KiB. These are host-specific observations, not universal guarantees.
 
@@ -828,7 +895,7 @@ remains fail-closed until quotes and Greeks are fresh.
 
 `MoverEngine → DailyMoverTracker → raw-first REST hydration → OptionSubscriptionManager → DXLink
 delta` remains in-process but no longer sits on the socket's event-delivery path. The mover
-controller independently tails the durable normalized journal. REST quote/chain hydration may
+controller independently tails the normalized bus (tmpfs in normal operation). REST quote/chain hydration may
 therefore delay a warm roster update without blocking socket reads, keepalives, or canonical
 journaling. The 2026-09-24 regular-session freeze that motivated this boundary is retained as
 incident evidence. The rebuilt release subsequently stayed healthy beyond the old freeze point and
@@ -852,7 +919,12 @@ evidence exists, the browser's selected underlying cone is instead the regime-aw
 is labeled `AVAILABLE_UNVALIDATED_ENSEMBLE`; it falls back to baseline/unavailable semantics rather
 than inventing ensemble evidence.
 
-[`tasty6-session-engine`](apps/tasty6-ops/src/bin/tasty6-session-engine.rs) now applies those same baseline models continuously to a growing normalized journal. It records every model × horizon disposition in `predictions.t6j`, publishes only the configured active model/horizon to the operating chart, and evaluates each symbol at most once per configured prediction tick. Each restart gets a separate derived run directory rather than appending duplicate evidence to an earlier run.
+[`tasty6-session-engine`](apps/tasty6-ops/src/bin/tasty6-session-engine.rs) now applies those same
+baseline models continuously to a growing normalized bus. It records every model × horizon
+disposition in a working `predictions.t6j`, publishes only the configured active model/horizon to
+the operating chart, and evaluates each symbol at most once per configured prediction tick. In
+normal operation that journal and each restart-specific derived run live in tmpfs and are discarded
+after online learning; explicit offline campaigns may retain them.
 
 TastyCast V4 is adopted as a frozen research program
 ([`docs/programs/TastyCast_V4_Master_Program.md`](docs/programs/TastyCast_V4_Master_Program.md),
@@ -1544,7 +1616,12 @@ reference-only. No synthetic contract is inserted and evidence is never joined m
 
 ### 11.6 Future structural analytics
 
-OI profiles, GEX, net-GEX regime, call/put walls, gamma flip, max pain, probability of touch from a full IV surface, vanna, and charm are **not implemented** in the authoritative path. They must be point-in-time, versioned, and replayable before being displayed as predictive evidence.
+The research path now implements raw-SVI surface evidence plus OI-conditioned gamma, vanna, charm,
+and regime estimates with explicit lineage and confidence. It remains separate from the
+authoritative directional option repricer and has no order authority. SSVI, direct dealer
+inventory, gamma flip, max pain, and a qualified full-surface probability-of-touch model remain
+future work. No structural estimate may be displayed as authoritative execution evidence until its
+point-in-time population and qualification are complete.
 
 ---
 
@@ -1793,15 +1870,14 @@ bucket is explicitly labeled `CONDITIONAL_ON_SIM_SELECTION`. The adapter require
 numeric fields, and `NO_PROMOTION_AUTHORITY`; malformed evidence fails the complete projection
 contract rather than being partially displayed.
 
-Session retention uses the timestamp embedded in the validated `read-only-<UTC>-<SYMBOL>` name,
-not mutable filesystem mtime. After journal verification and a successful learning compilation,
-the controller may remove the exact allowlisted transient sources and runtime caches (raw and
-normalized journals, derived run journals/checkpoint, forecast/outcome journals, latest caches,
-and copied symbol views). It preserves reports, logs, checksums, compact learning, research trade
-ledger, and promoted golden sessions. Unverified sessions and the active session fail closed and
-cannot be removed. This makes replay data a bounded acquisition substrate rather than an
-ever-growing product database; the retained learning database and immutable policy/model artifacts
-are the durable interpretation.
+Normal session retention is runtime-root based, not date-based. After the transient normalized bus
+verifies, online learning has compacted, and allowlisted safety evidence has copied successfully,
+the runner deletes the exact tmpfs session tree. It preserves changed compact learner state, small
+status/performance summaries, and nonempty safety journals; it does not preserve raw/normalized
+market history, forecast/outcome journals, logs, caches, copied views, or raw motion outcomes.
+Legacy disk-backed sessions remain subject to exact-child, symlink-refusing, marker-verified
+maintenance through the explicit backlog tool. Promoted golden sessions remain separately
+protected.
 
 The operating shell uses a two-theme palette. The first visit follows the operating-system
 preference; Light or Dark can then be selected from the header, is stored locally, and survives
@@ -1994,16 +2070,16 @@ journal read/tail catch-up
 ```
 
 The report also exposes journal records consumed, processing-slice budget exhaustion, projection
-files written/unchanged skipped/bytes written, focused symbols, open positions, blocked-position
+snapshots submitted/delivered/replaced, focused symbols, open positions, blocked-position
 count/duration/reasons, checkpoint size/count, and source age. It explicitly says allocation
 counting is not enabled; P1 did not put a global allocator hook on the market hot path. Synchronous
 stages have no separate queue-wait measurement. Those limitations are part of the data product,
 not hidden assumptions.
 
 [`tasty6-projection-server`](apps/tasty6-ops/src/bin/tasty6-projection-server.rs) separately exposes
-read-only bounded transport telemetry at `/projection-api/performance`. It measures file read,
-parse/context validation, hashing, REST delivery, and changed SSE preparation, and counts unchanged
-coalesced inspections. UI transport timing never becomes market or model authority.
+read-only bounded transport telemetry at `/projection-api/performance`. It measures snapshot
+validation, cache replacement, REST delivery, and changed SSE preparation, and counts reconnects
+and coalesced generations. UI transport timing never becomes market or model authority.
 
 ### 18.2 Warm recovery
 
@@ -2049,21 +2125,15 @@ decoded and valued once across the shared scenario grid; every vertical is then 
 cached rows. Batch and one-at-a-time evaluation have an explicit equivalence test. This removes
 repeated leg repricing without changing probability, cost, lineage, or ranking semantics.
 
-The session-engine projection writer compact-serializes and hashes authoritative content and skips
-an atomic file publication when the bytes have not changed. Changed projections still use
-`.partial` plus rename. Global movers, the open portfolio, and research are written once in the
-base view instead of being duplicated in every symbol file. The projection server merges those
-fields and retains its independent hash coalescer, so an unchanged state avoids both upstream
-filesystem churn and downstream SSE delivery. Closed trades live in the bounded research archive
-rather than every live position projection; open mark history is capped at 72 five-second buckets.
-
-P2 adds a cross-process RAM-first presentation path without changing evidence authority. The
-session engine replaces pending generations in a capacity-one Tokio watch channel and a background
-sender publishes one length-prefixed, size-bounded `ProjectionSnapshot` over a mode-0600 Unix
-socket. The projection server validates the frame and swaps one `Arc<ProjectionSnapshot>` into its
-cache. REST and SSE read that cache; the compact files in `/run/user/<uid>/tasty6/projections`
-remain a startup/reconnect bridge. The engine never waits for the browser or projection server,
-and malformed, oversized, older, or missing generations cannot outrank journals/checkpoints.
+The session engine replaces pending generations in a capacity-one Tokio watch channel and a
+background sender publishes one length-prefixed, size-bounded `ProjectionSnapshot` over a
+mode-0600 Unix socket. `tasty6-live-state` validates and stores current symbol/global state in one
+SQLite `:memory:` database, then fans atomic snapshots to subscribers. The projection server swaps
+one `Arc<ProjectionSnapshot>` into its cache; REST and SSE read that cache. Normal live operation
+sets `--persist-projection-files=false`, so projection churn creates no SSD writes. Explicit replay
+and compatibility workflows may still request atomic files. The engine never waits for the browser
+or projection server, and malformed, oversized, older, or missing generations cannot outrank the
+authoritative source/checkpoint.
 The publisher establishes the Unix connection before serializing the latest snapshot, so an absent
 consumer cannot cause repeated encoding of undeliverable generations. Metrics separately expose
 submitted count, last delivered generation identity, delivery count, successful connections,
@@ -2124,7 +2194,16 @@ provider raw record
 
 A browser projection never outranks the journal or broker.
 
-Typical artifacts are:
+Normal-session persistent artifacts are intentionally small:
+
+```text
+data/learning/calibration/                    changed bounded checkpoints
+data/learning/online-mirror-policy.json       bounded aggregate; no raw outcomes
+data/operations/<session>/                    compact status/performance summary
+data/safety-ledger/<session>/                 nonempty SIM/position/operator/control journals
+```
+
+Explicit capture/replay campaigns may additionally create:
 
 ```text
 data/recordings/<session>/ raw.t6j, normalized.t6j, reports/manifests
@@ -2135,7 +2214,9 @@ data/pipeline/<session>/ predictions, labels, options, simulation,
                          position-management, research, ui, engine report
 ```
 
-Outputs normally refuse overwrite or publish through `.partial` plus atomic rename. A qualification marker—not the existence of a directory—is the acceptance gate.
+Those campaign artifacts are not produced by the normal RAM-first session. Outputs refuse
+overwrite or publish through `.partial` plus atomic rename. A qualification marker—not the
+existence of a directory—is the acceptance gate.
 
 ---
 
@@ -2163,8 +2244,8 @@ published broker-write capability: NONE
 A replay hash proves determinism for that code/config/input, not profitability. A soak proves behavior for that workload, not fill realism. A live safety test proves controls execute, not authorization to risk capital.
 
 The current repository verification baseline passes the full Rust workspace all-targets test suite,
-workspace formatting, strict Clippy, UI typecheck/lint, the production UI build, and all 99 Vitest
-tests. The Wave subset includes 29 domain tests and three OpenAI-host tests. These tests cover
+workspace formatting, strict Clippy, UI typecheck/lint, the production UI build, and all 122 Vitest
+tests. These tests cover
 contracts, rendering, authority validation, and safety failure modes; they do not replace a
 chronological market-session or M18 Wave qualification.
 

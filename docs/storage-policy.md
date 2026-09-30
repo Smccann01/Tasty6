@@ -6,51 +6,79 @@ interpretation instead of accumulating a permanent tick archive.
 
 | Store | Purpose | Bound |
 |---|---|---|
-| Current session | Recorder, engine, TastyCast, UI, and audit evidence | Current plus one previous session; live-session root ≤ 12 GiB |
-| Learning database | Joined forecast/outcome and completed-SIM-trade examples | ≤ 250,000 forecasts, ≤ 5,000 per horizon/regime, ≤ 100,000 trades, ≤ 2 GiB |
-| Conformal state | Recent matured residual/coverage observations | 512 observations per horizon |
-| Daily reports | Human-readable forecast and trade summaries | 366 dates |
+| Live session | Transient recorder, engine, TastyCast, and UI working state in tmpfs | ≤ 1 GiB RAM per session; zero ordinary SSD evidence |
+| Online calibration | Bounded conformal, direction, model-skill, and residual sufficient state | Compact checkpoint at clean shutdown; unchanged files are not rewritten |
+| Safety ledger | Fly-by-wire, kill, order, fill, and position transitions | ≤ 10 MiB per session target |
+| Session summary | Status, performance counters, and learner checksums | ≤ 10 MiB per session target |
+| Legacy learning database | Optional offline research artifact, absent from normal operation | 0 bytes in the live policy |
 | Golden replay | Deliberately selected regression fixtures | At most five, compressed and restore-verified |
-| UI projections | Current operating read models | Latest state; ordinary projection retention two days |
+| UI projections | Current operating read models | Single-owner in-memory `SQLite`; socket fan-out; no live JSON files |
 
 ## End-of-session lifecycle
 
-`scripts/run-read-only-market-session.sh` now executes this order:
+`scripts/run-read-only-market-session.sh` executes this RAM-first order:
 
 ```text
-finish capture and engines
+consume the bounded live stream into tmpfs
         ↓
-verify raw + normalized journals
+resolve each matured forecast/trade outcome online
         ↓
-publish checksum-backed storage report
+update bounded learner state in RAM and discard the lesson
         ↓
-compile forecasts + matured outcomes + closed SIM trades
+stop engines and verify the transient normalized bus
         ↓
-rebuild skill maps and shared conformal state
+persist changed compact learner state and the safety ledger
         ↓
-write LEARNING_BUNDLE_VERIFIED marker
-        ↓
-compact the verified current session's exact transient allowlist
-        ↓
-retain current + previous session; remove older verified transient sessions
+publish a small session summary, then delete the tmpfs session
 ```
 
-Deletion cannot precede compilation. `tasty6-storage-controller` accepts only exact direct
-`read-only-*` children, refuses symlinks and path escapes, protects the named current session and
-newest retention window, and never removes a golden session. Normal operation deletes an older
-session only when its marker names that exact session and says `LEARNING_BUNDLE_VERIFIED`.
-The current session is compacted only when the daily runner explicitly supplies
-`--compact-current-after-learning`. The controller refuses unverified or golden sessions and
-removes only its source-coded allowlist; it does not recursively infer disposable evidence.
+Raw provider payloads are not written in normal live operation. A payload exists only long enough
+to normalize its events. Forecasts and delayed outcomes are paired in bounded memory; when an
+outcome matures, the sidecar updates conformal calibration, direction calibration, model skill,
+and factor-residual state immediately, then drops the pending lesson. The historical SQLite
+compiler is not invoked by the normal market-session runner.
 
-The one-time `--dispose-uncompiled-before` migration switch is intentionally absent from the daily
-runner. It can dispose of old smoke sessions only when they are strictly older than the explicit
-UTC cutoff and contain no TastyCast forecast journal. Its applied plan is retained in
-`data/learning/migration-retention-report.json`.
+The normalized journal remains a transitional inter-process bus, but it lives under
+`$XDG_RUNTIME_DIR/tasty6/sessions`, which must be tmpfs. Engine research journals, logs, status,
+and checkpoints are also tmpfs-only. The browser projection and independent qualification path use
+the single-owner `tasty6-live-state` in-memory database and private Unix-socket fan-out; they do not
+poll or rewrite projection JSON. The projection server fails closed if that RAM owner is absent.
+A one-GiB per-session watchdog fails SIM closed rather than
+spilling to persistent storage. The systemd units prohibit swap for the session cgroups and expose
+network and I/O accounting when supported by the host. Recorder integrity output independently
+reports accepted application payload frames and bytes, excluding TLS/transport overhead, so stream
+volume remains observable when user-service kernel byte counters are unavailable.
 
-## Durable learning record
+Only four safety journals are eligible for durable copying: simulation execution, position
+updates, operator commands, and fly-by-wire control. Header-only journals are skipped. Compact
+status/performance summaries and learner hashes are written under `data/operations`; all remaining
+session files are deleted from tmpfs at shutdown.
 
-`tasty6-learning-compiler` joins immutable forecast vintages to delayed outcomes and stores compact
+Legacy disk-backed sessions supplied explicitly by an operator can still be recovered manually by
+`scripts/learn-and-compact-backlog.sh --apply`.
+It verifies both market journals, creates the checksum-backed storage report, compiles the bounded
+learning bundle without attributing the session to the frozen V3.1 campaign, and only then invokes
+the guarded storage controller. The RAM-first runner does not invoke this legacy recovery path.
+A failed verification or compilation leaves that older session intact and
+fails the maintenance step rather than deleting its source evidence.
+
+Volatility shadow capture uses the same RAM-first rule. It subscribes only to the configured
+underlying and its bounded surface roster, never writes raw frames, keeps normalized working data
+and per-frame reports in tmpfs, publishes only the latest compact operating report, and discards
+the transient session at shutdown. Its provider feed is aggregated at five seconds, matching its
+five-second return interval instead of requesting 0.1-second updates that the model does not use.
+
+The legacy backlog tool supplies an explicit post-learning UTC cutoff to
+`--dispose-uncompiled-before`.
+This removes only older aborted smoke-session shells with no TastyCast forecast journal; the
+current session, golden sessions, and every forecast-bearing session remain protected. One-time
+migration plans are retained under `data/learning/migration-retention-report-*.json`.
+
+## Optional offline learning record
+
+The normal live policy retains no example database. For an explicitly staged offline research
+campaign, `tasty6-learning-compiler` can join
+immutable forecast vintages to delayed outcomes and stores compact
 Zstandard-compressed causal payloads in `data/learning/learning.sqlite`. It keeps direction,
 terminal-return and distribution scores, coverage, MFE, MAE, realized path volatility, regime,
 quality, agreement, and lineage. Completed SIM trades are stored separately with structure,
@@ -78,30 +106,30 @@ That endpoint and morning preflight require `trade-multi-learner-shadow.marker.j
 artifact SHA-256, learner version, authority, cutoff, and episode count. Rebuilding the derived
 learner report therefore does not silently invalidate or rewrite an older verified session bundle.
 
-An intraday restart after learning compilation does not consume evidence from that same trading
-date. The runner attaches shadow models and V4 skill evidence only when their cutoff is before the
-current date. If the bounded calibration database contains current-date forecasts, the restarted
-sidecar uses an isolated empty calibration state for that session. Same-day artifacts remain on disk
-for the next trading date; they are neither deleted nor allowed to block market-data startup.
-The compiler's `--rebuild-trade-learners-only` maintenance mode regenerates this derived artifact
-from the bounded database after taxonomy/compiler upgrades; it does not need or reopen deleted raw
-market journals.
+An intraday RAM-first restart loads the last compact online-calibration checkpoint, including
+same-day matured outcomes. This is deliberate continuity for the online learner; immutable policy
+and model activation files remain prior-day-only and cannot self-promote.
+The compiler's `--rebuild-trade-learners-only` maintenance mode can regenerate this derived
+artifact when an operator has explicitly staged an offline database after taxonomy/compiler
+upgrades; it does not need or reopen deleted raw market journals.
 
 The compiler uses deterministic bounded sampling for the research population and a separate recent
 window for calibration. It atomically rebuilds
 `data/learning/calibration/adaptive-conformal-state.json`; the sidecar loads this shared state in
 future sessions. This is learning continuity, not validation or promotion authority.
 
-The database is fail-closed above 2 GiB. Row bounds mean it converges to a fixed maximum instead of
-growing with every trading day. Daily JSON reports are similarly capped at 366.
+An offline database is fail-closed above its explicit research budget. The live policy sets that
+budget to zero, so ordinary sessions cannot recreate it. Daily compact JSON reports are capped at
+366.
 
 ## Replay policy
 
 Replay does not feed the live forecaster and is not required for normal daily learning. It is an
 engineering facility for deterministic regression, fault injection, and reproducing selected
 cases. Ordinary raw and normalized journals and other allowlisted runtime caches are deleted after
-verified learning compilation. Status, reports, logs, checksums, the verified-learning marker, and
-the compact learning database remain.
+verified learning compilation. An explicitly staged offline campaign may retain its compact
+database while it is under review; the normal live policy retains only bounded learner state and
+small operational/safety summaries.
 
 Only an operator may promote a session with `scripts/promote-golden-session.sh`. Promotion requires
 an existing verified learning bundle, builds manifests for raw and normalized journals, writes
@@ -119,5 +147,7 @@ The 2026-09-18 migration compiled 74,552 retained forecast examples, more than 6
 outcomes, and nineteen completed SIM trades from the available sessions, created four active
 512-observation conformal buckets, and removed 8,912,357,372 bytes of verified or no-forecast
 transient session data. It
-retained the two newest full sessions. That deletion is not recoverable from the workspace; its
-compact learning evidence and audit report remain.
+retained the two newest full sessions. The 2026-09-30 post-learning purge then removed all remaining
+legacy session/replay copies and the historical example database after preserving bounded learner
+state. Those deletions are not recoverable from the workspace; compact calibration, policy/skill
+artifacts, and audit summaries remain.

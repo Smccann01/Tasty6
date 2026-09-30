@@ -125,6 +125,8 @@ pub struct OptionQuote {
     pub symbol: String,
     pub underlying_symbol: String,
     pub expiration: String,
+    #[serde(default)]
+    pub days_to_expiration: i32,
     pub right: OptionRight,
     pub strike_micros: i64,
     pub bid_micros: i64,

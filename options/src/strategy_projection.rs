@@ -20,6 +20,21 @@ pub struct ShadowHierarchicalScore {
     pub policy_version: &'static str,
 }
 
+/// Candidate-specific view of the replay-learner lane. This remains counterfactual: the baseline
+/// selector is authoritative and the enhanced lane cannot add risk or originate an order.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimLearningOpportunityDecision {
+    pub policy_version: String,
+    pub authority: String,
+    pub baseline_eligible: bool,
+    pub enhanced_lane_eligible: bool,
+    pub disposition: String,
+    pub reason_codes: Vec<String>,
+    pub structure_recommendation_id: Option<String>,
+    pub structure_evidence_state: Option<String>,
+}
+
 /// Read-only strategy evidence for the operating UI. Path events and P&L are copied from the
 /// frozen contract/spread evaluations; this layer only performs versioned cross-strategy ranking.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -61,6 +76,9 @@ pub struct StrategyOpportunityUiView {
     /// Observational hierarchy only. It cannot alter candidate eligibility or SIM selection.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shadow_hierarchical_score: Option<ShadowHierarchicalScore>,
+    /// Compact baseline-versus-enhanced SIM comparison. Never consumed as order authority.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sim_learning: Option<SimLearningOpportunityDecision>,
 }
 
 /// Produces one comparable opportunity population from single-leg and defined-risk evidence that
@@ -267,6 +285,7 @@ fn single_contract_opportunity(
         trade_qualification_input: None,
         trade_qualification: None,
         shadow_hierarchical_score: None,
+        sim_learning: None,
     }
 }
 
@@ -334,6 +353,7 @@ fn spread_opportunity(
         trade_qualification_input: None,
         trade_qualification: None,
         shadow_hierarchical_score: None,
+        sim_learning: None,
     }
 }
 

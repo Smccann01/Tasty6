@@ -1,6 +1,9 @@
 //! Deterministic, source-separated position management and exit decisions.
 
+mod attribution;
+mod hedge;
 mod intel;
+mod volatility_management;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -10,10 +13,13 @@ use tasty6_core::{CandidateId, EventId, MoverObservationId, PredictionId, Snapsh
 use tasty6_options::{LegSide, STRATEGY_PLAYBOOK, SpreadCandidate, SpreadLeg};
 use tasty6_simulation::ReconstructedExecution;
 
+pub use attribution::*;
+pub use hedge::*;
 pub use intel::{
     IntelAction, IntelWave, POSITION_INTEL_VERSION, PositionIntelDecision, PositionIntelSnapshot,
     decide as decide_position_intel, map_intel_to_manager,
 };
+pub use volatility_management::*;
 
 const MAX_EXACT_F64_INTEGER: u64 = 9_007_199_254_740_992;
 
@@ -135,6 +141,7 @@ pub enum LegPhase {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct PositionMark {
     pub position_id: String,
     pub snapshot_id: SnapshotId,
@@ -365,6 +372,13 @@ impl PositionManager {
             PositionRecord { position, policy },
         );
         Ok(())
+    }
+
+    /// Forgets a position after its owner has durably consumed or deliberately discarded the
+    /// terminal evidence. The caller owns retention policy; this method only prevents the manager
+    /// from retaining an unbounded duplicate of archived SIM state.
+    pub fn forget(&mut self, position_id: &str) -> bool {
+        self.records.remove(position_id).is_some()
     }
 
     /// Evaluates an authoritative liquidation mark and advances only the managed position state.
@@ -611,7 +625,9 @@ fn evaluate(
                 mark_age_ms,
                 reason,
             );
-            decided.reason_codes.extend(intel.reason_codes.iter().cloned());
+            decided
+                .reason_codes
+                .extend(intel.reason_codes.iter().cloned());
             decided.intel = Some(intel);
             return Ok(decided);
         }
@@ -709,14 +725,16 @@ fn intel_snapshot(
                 .find(|leg| leg.side == LegSide::Long)
                 .map(|leg| leg.strike_micros)
         })?,
-        short_strike_micros: mark.short_strike_micros.or_else(|| {
-            position
-                .legs
-                .iter()
-                .find(|leg| leg.side == LegSide::Short)
-                .map(|leg| leg.strike_micros)
-        })
-        .unwrap_or(0),
+        short_strike_micros: mark
+            .short_strike_micros
+            .or_else(|| {
+                position
+                    .legs
+                    .iter()
+                    .find(|leg| leg.side == LegSide::Short)
+                    .map(|leg| leg.strike_micros)
+            })
+            .unwrap_or(0),
         wave: mark.intel_wave.clone(),
         split_capacity_available: mark.split_capacity_available
             && position.legs.len() == 2
@@ -1130,6 +1148,18 @@ mod tests {
         assert!(manager.open_symbols().is_empty());
     }
 
+    #[test]
+    fn forgotten_terminal_position_releases_manager_storage() {
+        let mut manager = PositionManager::default();
+        let position = position(PositionSource::Simulation);
+        let id = position.position_id.clone();
+        manager.open(position, policy()).unwrap();
+        manager.apply_mark(mark(&id, 330_000_000)).unwrap();
+        assert!(manager.forget(&id));
+        assert!(manager.records.is_empty());
+        assert!(!manager.forget(&id));
+    }
+
     fn split_mark(
         position_id: &str,
         long_value: i64,
@@ -1171,7 +1201,12 @@ mod tests {
         marked
     }
 
-    fn runner_ready(position_id: &str, long_value: i64, short_cost: i64, capacity: bool) -> PositionMark {
+    fn runner_ready(
+        position_id: &str,
+        long_value: i64,
+        short_cost: i64,
+        capacity: bool,
+    ) -> PositionMark {
         let mut marked = split_mark(position_id, long_value, short_cost, true, capacity);
         marked.underlying_price_micros = 189_500_000;
         marked

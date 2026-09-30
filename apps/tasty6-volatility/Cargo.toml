@@ -1,0 +1,39 @@
+[package]
+name = "tasty6-volatility-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "tasty6-volatility"
+path = "src/main.rs"
+
+[[bin]]
+name = "tasty6-volatility-qualify"
+path = "src/bin/qualify.rs"
+
+[[bin]]
+name = "tasty6-variance-sim"
+path = "src/bin/variance_sim.rs"
+
+[[bin]]
+name = "tasty6-volatility-journal"
+path = "src/bin/journal_input.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+journal = { package = "tasty6-journal", path = "../../journal" }
+tasty6-core = { path = "../../core" }
+tasty6-options = { path = "../../options" }
+tasty6-positions = { path = "../../positions" }
+tasty6-structure = { path = "../../structure" }
+tasty6-variance = { path = "../../variance" }
+tasty6-volatility = { path = "../../volatility" }
+
+[lints]
+workspace = true

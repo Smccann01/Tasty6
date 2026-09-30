@@ -833,6 +833,7 @@ mod contract_tests {
             symbol: symbol.to_owned(),
             underlying_symbol: "AMD".to_owned(),
             expiration: "2026-09-18".to_owned(),
+            days_to_expiration: 2,
             right,
             strike_micros: 100_000_000,
             bid_micros: 900_000,

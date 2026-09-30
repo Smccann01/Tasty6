@@ -340,9 +340,10 @@ fn selector_cell(
     two_expiries: bool,
 ) -> (Option<&'static str>, Option<&'static str>) {
     match (direction, vol) {
-        (SensorDirection::StrongUp, SensorVolLevel::High | SensorVolLevel::Elevated) => {
-            (Some("BULL_PUT_CREDIT_INTRADAY"), Some("BULL_CALL_DEBIT_INTRADAY"))
-        }
+        (SensorDirection::StrongUp, SensorVolLevel::High | SensorVolLevel::Elevated) => (
+            Some("BULL_PUT_CREDIT_INTRADAY"),
+            Some("BULL_CALL_DEBIT_INTRADAY"),
+        ),
         (SensorDirection::StrongUp, SensorVolLevel::Low) => {
             (Some("BULL_CALL_DEBIT_INTRADAY"), None)
         }
@@ -350,9 +351,10 @@ fn selector_cell(
             (Some("BULL_PUT_CREDIT_INTRADAY"), None)
         }
         (SensorDirection::Up, SensorVolLevel::Low) => (Some("BULL_CALL_DEBIT_INTRADAY"), None),
-        (SensorDirection::Neutral, SensorVolLevel::High) => {
-            (Some("IRON_CONDOR_INTRADAY"), Some("IRON_BUTTERFLY_INTRADAY"))
-        }
+        (SensorDirection::Neutral, SensorVolLevel::High) => (
+            Some("IRON_CONDOR_INTRADAY"),
+            Some("IRON_BUTTERFLY_INTRADAY"),
+        ),
         (SensorDirection::Neutral, SensorVolLevel::Elevated) => {
             (Some("IRON_CONDOR_INTRADAY"), None)
         }
@@ -360,7 +362,10 @@ fn selector_cell(
             if two_expiries {
                 (Some("CALENDAR_DEBIT"), None)
             } else {
-                (Some("CALL_BUTTERFLY_INTRADAY"), Some("PUT_BUTTERFLY_INTRADAY"))
+                (
+                    Some("CALL_BUTTERFLY_INTRADAY"),
+                    Some("PUT_BUTTERFLY_INTRADAY"),
+                )
             }
         }
         (
@@ -414,11 +419,7 @@ fn direction_score(inputs: &SensorInputs) -> (f64, Vec<String>) {
         weight += 0.20;
         reasons.push("INDEX_CONTEXT".to_owned());
     }
-    let score = if weight > 0.0 {
-        weighted / weight
-    } else {
-        0.0
-    };
+    let score = if weight > 0.0 { weighted / weight } else { 0.0 };
     (score, reasons)
 }
 

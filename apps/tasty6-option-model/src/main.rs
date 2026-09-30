@@ -817,6 +817,7 @@ fn build_candidate_input(
             symbol: symbol.clone(),
             underlying_symbol: contract.underlying_symbol.clone(),
             expiration: contract.expiration.clone(),
+            days_to_expiration: snapshot.days_to_expiration,
             right: contract.right,
             strike_micros: dollars_to_micros(contract.strike)?,
             bid_micros: dollars_to_micros(snapshot.bid)?,

@@ -8,6 +8,7 @@ members = [
     "apps/tasty6-recorder",
     "apps/tasty6-validate",
     "core",
+    "control",
     "journal",
     "market",
     "movers",
@@ -26,6 +27,10 @@ members = [
     "apps/tasty6-forecast-sidecar",
     "wave",
     "apps/tasty6-wave",
+    "volatility",
+    "structure",
+    "variance",
+    "apps/tasty6-volatility",
 ]
 resolver = "3"
 

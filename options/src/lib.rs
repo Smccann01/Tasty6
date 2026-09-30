@@ -8,10 +8,10 @@ mod compatibility;
 mod evaluator;
 mod generator;
 mod playbook;
-mod sensor;
-mod sensor_feeds;
 mod ranking;
 mod repricing;
+mod sensor;
+mod sensor_feeds;
 mod strategy_projection;
 mod trade_qualification;
 mod types;
@@ -21,26 +21,27 @@ pub use compatibility::*;
 pub use evaluator::{EvaluationError, evaluate_spread, evaluate_spreads};
 pub use generator::{GeneratorError, generate_spreads};
 pub use playbook::{
-    STRATEGY_PLAYBOOK, MarketMatchSnapshot, MatchArchetype, MatchIvRegime, MatchRun, MatchTrigger,
-    PlaybookGroundRule, PlaybookHorizon, PlaybookRiskClass, PlaybookTrigger, StrategyPlaybook,
+    MarketMatchSnapshot, MatchArchetype, MatchIvRegime, MatchRun, MatchTrigger, PlaybookGroundRule,
+    PlaybookHorizon, PlaybookRiskClass, PlaybookTrigger, STRATEGY_PLAYBOOK, StrategyPlaybook,
     StrategyTemplate, TemplateEntrySpec, TemplateExitSpec, TemplateMatch,
 };
+pub use ranking::{RankingError, rank_spreads};
+pub use repricing::{
+    GreekScenario, ModelAuthority, OptionAnalyticsSnapshot, OptionModelEvidence, OptionModelPolicy,
+    OptionProjection, model_option_scenario,
+};
 pub use sensor::{
-    SENSOR_CACHE_TTL_SECS, SENSOR_VERSION, SELECTOR_VERSION, EvidenceTag, SelectorChoice,
+    EvidenceTag, SELECTOR_VERSION, SENSOR_CACHE_TTL_SECS, SENSOR_VERSION, SelectorChoice,
     SensorDirection, SensorEvent, SensorEvidence, SensorHysteresis, SensorInputs, SensorReading,
     SensorVolLevel, SensorVolTrend, observe_sensor, select_strategy,
 };
 pub use sensor_feeds::{
     DailyBar, DailyBarCache, DailyTrendSnapshot, EconomicCalendar, EconomicEvent, SensorCache,
     SensorReplayContext, SensorReplayFrame, SensorReplayPick, SensorReplayReport, SymbolMetrics,
-    compute_daily_trend, earnings_inside_window, index_agreement_score, iv_5d_change_to_acceleration_z,
-    load_daily_bar_cache, load_economic_calendar, load_sensor_cache, merge_daily_bars,
-    replay_sensor_frames, sensor_frame_from_tastycast_forecast, upsert_daily_bar,
-};
-pub use ranking::{RankingError, rank_spreads};
-pub use repricing::{
-    GreekScenario, ModelAuthority, OptionAnalyticsSnapshot, OptionModelEvidence, OptionModelPolicy,
-    OptionProjection, model_option_scenario,
+    compute_daily_trend, earnings_inside_window, index_agreement_score,
+    iv_5d_change_to_acceleration_z, load_daily_bar_cache, load_economic_calendar,
+    load_sensor_cache, merge_daily_bars, replay_sensor_frames,
+    sensor_frame_from_tastycast_forecast, upsert_daily_bar,
 };
 pub use strategy_projection::*;
 pub use trade_qualification::*;
@@ -117,6 +118,7 @@ mod tests {
             symbol: symbol.to_owned(),
             underlying_symbol: "AMD".to_owned(),
             expiration: "2026-10-16".to_owned(),
+            days_to_expiration: 3,
             right,
             strike_micros: strike * MICROS_PER_DOLLAR,
             bid_micros: bid,

@@ -1,7 +1,7 @@
 //! File-backed sensor feeds: market-metrics cache, daily bars, index agreement, and calendar.
 
 use crate::sensor::{
-    EvidenceTag, SENSOR_CACHE_TTL_SECS, SENSOR_VERSION, SELECTOR_VERSION, SensorHysteresis,
+    EvidenceTag, SELECTOR_VERSION, SENSOR_CACHE_TTL_SECS, SENSOR_VERSION, SensorHysteresis,
     SensorInputs, observe_sensor, select_strategy,
 };
 use chrono::{DateTime, NaiveDate, Utc};
@@ -285,7 +285,9 @@ pub fn sensor_frame_from_tastycast_forecast(
         .get("regime")
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned);
-    let live_price = payload.get("sourcePrice").and_then(serde_json::Value::as_f64);
+    let live_price = payload
+        .get("sourcePrice")
+        .and_then(serde_json::Value::as_f64);
     let today = at.date_naive();
     let metrics = extras.cache.metrics.get(&symbol);
     let mut evidence = extras.assumed_evidence();
@@ -297,7 +299,8 @@ pub fn sensor_frame_from_tastycast_forecast(
         evidence.tradability = EvidenceTag::Real;
     }
     evidence.macro_event = extras.calendar.evidence(today);
-    let daily = live_price.and_then(|price| compute_daily_trend(&extras.bars, &symbol, today, price));
+    let daily =
+        live_price.and_then(|price| compute_daily_trend(&extras.bars, &symbol, today, price));
     evidence.daily_trend = if daily.is_some() {
         EvidenceTag::Real
     } else {
@@ -318,11 +321,13 @@ pub fn sensor_frame_from_tastycast_forecast(
     } else {
         EvidenceTag::Missing
     };
-    let iv_rank = metrics.and_then(|item| item.iv_rank).or(match regime.as_deref() {
-        Some("HIGH_VOLATILITY") => Some(60.0),
-        Some("LOW_VOLATILITY") => Some(20.0),
-        _ => Some(40.0),
-    });
+    let iv_rank = metrics
+        .and_then(|item| item.iv_rank)
+        .or(match regime.as_deref() {
+            Some("HIGH_VOLATILITY") => Some(60.0),
+            Some("LOW_VOLATILITY") => Some(20.0),
+            _ => Some(40.0),
+        });
     if metrics.and_then(|item| item.iv_rank).is_none() {
         evidence.iv_rank = EvidenceTag::Proxy;
     }
@@ -433,9 +438,9 @@ pub fn compute_daily_trend(
     let atr_for_score = atr10.filter(|value| *value > 0.0).unwrap_or(sma20 * 0.01);
     let vs20 = ((live_price - sma20) / atr_for_score.max(1e-6) * 40.0).clamp(-80.0, 80.0);
     let vs50 = sma50.map_or(0.0, |sma| if live_price >= sma { 20.0 } else { -20.0 });
-    let momentum = atr10.filter(|value| *value > 0.0).map(|atr| {
-        ((live_price - prev_close) / atr).clamp(-2.5, 2.5)
-    });
+    let momentum = atr10
+        .filter(|value| *value > 0.0)
+        .map(|atr| ((live_price - prev_close) / atr).clamp(-2.5, 2.5));
     Some(DailyTrendSnapshot {
         sma20,
         sma50,

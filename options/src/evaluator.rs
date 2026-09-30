@@ -245,13 +245,12 @@ fn evaluate_matrix_path(
         .map(|value| -value * analytical_micros(candidate.max_loss_micros));
     let mut leg_indexes = Vec::with_capacity(candidate.legs.len());
     for leg in &candidate.legs {
-        let index = *matrix
-            .contract_index
-            .get(&leg.symbol)
-            .ok_or_else(|| EvaluationError::MissingLegFill {
+        let index = *matrix.contract_index.get(&leg.symbol).ok_or_else(|| {
+            EvaluationError::MissingLegFill {
                 scenario_id: path.scenario_id.clone(),
                 symbol: leg.symbol.clone(),
-            })?;
+            }
+        })?;
         leg_indexes.push((leg, index));
     }
     let final_index = path.step_end.saturating_sub(1);

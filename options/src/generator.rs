@@ -1,8 +1,8 @@
+use crate::STRATEGY_PLAYBOOK;
 use crate::types::{
     CandidateGenerationResult, CandidateRejection, LegSide, OptionQuote, OptionRight, PriceEffect,
     SpreadCandidate, SpreadGenerationConfig, SpreadKind, SpreadLeg,
 };
-use crate::STRATEGY_PLAYBOOK;
 use std::collections::{BTreeMap, BTreeSet};
 use tasty6_core::{CandidateId, PredictionId, SnapshotId};
 
@@ -210,18 +210,14 @@ fn calculate_terms(
         reasons.push("ENTRY_PRICE_NOT_INSIDE_WIDTH".to_owned());
     }
     if template_entry_gates(config) && price_effect == PriceEffect::Credit {
-        if credit_over_width_for(kind)
-            .is_some_and(|minimum| width > 0 && (entry_price as f64 / width as f64) < minimum)
-        {
-            reasons.push("CREDIT_FRACTION_BELOW_TEMPLATE".to_owned());
-        }
         let short = if long_is_lower { higher } else { lower };
-        if short_delta_band(kind)
-            .zip(short.delta.map(f64::abs))
-            .is_some_and(|((lo, hi), delta)| delta < lo || delta > hi)
-        {
-            reasons.push("SHORT_DELTA_OUTSIDE_TEMPLATE".to_owned());
-        }
+        reasons.extend(credit_template_rejection_reasons(
+            kind,
+            u32::try_from(lower.days_to_expiration.max(0)).unwrap_or_default(),
+            entry_price,
+            width,
+            short.delta.map(f64::abs),
+        ));
     }
     if !reasons.is_empty() {
         return Ok(Err(reasons));
@@ -399,11 +395,7 @@ fn build_calendar(
     }
     let key = format!(
         "{prediction_id}/{snapshot_id}/{kind:?}/{}/{}/{}/{}/{}",
-        far.symbol,
-        near.symbol,
-        debit,
-        config.generator_version,
-        config.cost_policy_version
+        far.symbol, near.symbol, debit, config.generator_version, config.cost_policy_version
     );
     Ok(Ok(SpreadCandidate {
         candidate_id: CandidateId::derived(&key),
@@ -515,10 +507,10 @@ fn generate_range_structures(
     candidates: &mut Vec<SpreadCandidate>,
     rejections: &mut Vec<CandidateRejection>,
 ) -> Result<(), GeneratorError> {
-    let wants_iron = enabled.contains(&SpreadKind::IronCondor)
-        || enabled.contains(&SpreadKind::IronButterfly);
-    let wants_fly = enabled.contains(&SpreadKind::CallButterfly)
-        || enabled.contains(&SpreadKind::PutButterfly);
+    let wants_iron =
+        enabled.contains(&SpreadKind::IronCondor) || enabled.contains(&SpreadKind::IronButterfly);
+    let wants_fly =
+        enabled.contains(&SpreadKind::CallButterfly) || enabled.contains(&SpreadKind::PutButterfly);
     if !wants_iron && !wants_fly {
         return Ok(());
     }
@@ -533,9 +525,7 @@ fn generate_range_structures(
             .push(quote);
     }
     for ((underlying, expiration), group) in &groups {
-        let spot = config
-            .underlying_price_micros
-            .or_else(|| infer_spot(group));
+        let spot = config.underlying_price_micros.or_else(|| infer_spot(group));
         let Some(spot) = spot else {
             continue;
         };
@@ -630,7 +620,8 @@ fn push_built(
 
 fn infer_spot(quotes: &[&OptionQuote]) -> Option<i64> {
     let mut best: Option<(u64, i64)> = None;
-    let mut by_strike: BTreeMap<i64, (Option<&OptionQuote>, Option<&OptionQuote>)> = BTreeMap::new();
+    let mut by_strike: BTreeMap<i64, (Option<&OptionQuote>, Option<&OptionQuote>)> =
+        BTreeMap::new();
     for quote in quotes {
         let entry = by_strike.entry(quote.strike_micros).or_default();
         match quote.right {
@@ -652,10 +643,7 @@ fn infer_spot(quotes: &[&OptionQuote]) -> Option<i64> {
     best.map(|(_, strike)| strike)
 }
 
-fn quotes_for<'a>(
-    group: &'a [&'a OptionQuote],
-    right: OptionRight,
-) -> Vec<&'a OptionQuote> {
+fn quotes_for<'a>(group: &'a [&'a OptionQuote], right: OptionRight) -> Vec<&'a OptionQuote> {
     let mut selected = group
         .iter()
         .copied()
@@ -665,10 +653,7 @@ fn quotes_for<'a>(
     selected
 }
 
-fn pick_below<'a>(
-    quotes: &'a [&'a OptionQuote],
-    ceiling: i64,
-) -> Option<&'a OptionQuote> {
+fn pick_below<'a>(quotes: &'a [&'a OptionQuote], ceiling: i64) -> Option<&'a OptionQuote> {
     quotes
         .iter()
         .copied()
@@ -676,44 +661,99 @@ fn pick_below<'a>(
         .find(|quote| quote.strike_micros < ceiling)
 }
 
-fn pick_above<'a>(
-    quotes: &'a [&'a OptionQuote],
-    floor: i64,
-) -> Option<&'a OptionQuote> {
+fn pick_above<'a>(quotes: &'a [&'a OptionQuote], floor: i64) -> Option<&'a OptionQuote> {
     quotes
         .iter()
         .copied()
         .find(|quote| quote.strike_micros > floor)
 }
 
-fn pick_nearest<'a>(
-    quotes: &'a [&'a OptionQuote],
-    spot: i64,
-) -> Option<&'a OptionQuote> {
-    quotes.iter().copied().min_by_key(|quote| {
-        (quote.strike_micros - spot).unsigned_abs()
-    })
+fn pick_nearest<'a>(quotes: &'a [&'a OptionQuote], spot: i64) -> Option<&'a OptionQuote> {
+    quotes
+        .iter()
+        .copied()
+        .min_by_key(|quote| (quote.strike_micros - spot).unsigned_abs())
 }
 
 fn template_entry_gates(config: &SpreadGenerationConfig) -> bool {
-    config.generator_version.contains("live_")
-        || config.generator_version.contains("structure")
+    config.generator_version.contains("live_") || config.generator_version.contains("structure")
 }
 
-fn short_delta_band(kind: SpreadKind) -> Option<(f64, f64)> {
-    let spec = STRATEGY_PLAYBOOK.template_for_kind(kind)?.entry_spec.as_ref()?;
-    let band = spec.short_delta.as_ref()?;
-    let min = *band.first()?;
-    let max = band.get(1).copied().unwrap_or(min);
-    Some((min.min(max), min.max(max)))
+fn short_delta_band_for_dte(kind: SpreadKind, days_to_expiration: u32) -> Option<(f64, f64)> {
+    let template = STRATEGY_PLAYBOOK
+        .templates_for_kind_and_dte(kind, days_to_expiration)
+        .into_iter()
+        .filter(|template| {
+            template
+                .entry_spec
+                .as_ref()
+                .and_then(|spec| spec.short_delta.as_ref())
+                .is_some()
+        })
+        .min_by_key(|template| {
+            let dte_width = template
+                .entry_spec
+                .as_ref()
+                .and_then(|spec| spec.dte.as_ref())
+                .map_or(u32::MAX, |window| {
+                    let minimum = window.first().copied().unwrap_or_default();
+                    let maximum = window.get(1).copied().unwrap_or(minimum);
+                    maximum.saturating_sub(minimum)
+                });
+            (dte_width, template.engine_kinds.len())
+        })?;
+    let band = template.entry_spec.as_ref()?.short_delta.as_ref()?;
+    let minimum = *band.first()?;
+    let maximum = band.get(1).copied().unwrap_or(minimum);
+    Some((minimum.min(maximum), minimum.max(maximum)))
 }
 
-fn credit_over_width_for(kind: SpreadKind) -> Option<f64> {
-    STRATEGY_PLAYBOOK
-        .template_for_kind(kind)?
-        .entry_spec
-        .as_ref()?
-        .credit_over_width
+#[allow(clippy::cast_precision_loss)]
+fn credit_template_rejection_reasons(
+    kind: SpreadKind,
+    days_to_expiration: u32,
+    entry_price: i64,
+    width: i64,
+    short_delta: Option<f64>,
+) -> Vec<String> {
+    let templates = STRATEGY_PLAYBOOK.templates_for_kind_and_dte(kind, days_to_expiration);
+    if templates.is_empty() {
+        return Vec::new();
+    }
+    let credit_fraction = (width > 0).then(|| entry_price as f64 / width as f64);
+    let checks = templates
+        .iter()
+        .map(|template| {
+            let spec = template.entry_spec.as_ref();
+            let delta_passes = spec
+                .and_then(|entry| entry.short_delta.as_ref())
+                .zip(short_delta)
+                .is_none_or(|(band, delta)| {
+                    let minimum = band.first().copied().unwrap_or_default();
+                    let maximum = band.get(1).copied().unwrap_or(minimum);
+                    (minimum.min(maximum)..=minimum.max(maximum)).contains(&delta)
+                });
+            let credit_passes = spec
+                .and_then(|entry| entry.credit_over_width)
+                .zip(credit_fraction)
+                .is_none_or(|(minimum, fraction)| fraction >= minimum);
+            (delta_passes, credit_passes)
+        })
+        .collect::<Vec<_>>();
+    if checks.iter().any(|(delta, credit)| *delta && *credit) {
+        return Vec::new();
+    }
+    let mut reasons = Vec::new();
+    if !checks.iter().any(|(delta, _)| *delta) {
+        reasons.push("SHORT_DELTA_OUTSIDE_TEMPLATE".to_owned());
+    }
+    if !checks.iter().any(|(_, credit)| *credit) {
+        reasons.push("CREDIT_FRACTION_BELOW_TEMPLATE".to_owned());
+    }
+    if reasons.is_empty() {
+        reasons.push("CREDIT_TEMPLATE_COMBINATION_MISMATCH".to_owned());
+    }
+    reasons
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -755,17 +795,20 @@ fn build_iron_condor(
 ) -> Result<Result<SpreadCandidate, Vec<String>>, GeneratorError> {
     let puts = quotes_for(group, OptionRight::Put);
     let calls = quotes_for(group, OptionRight::Call);
-    let band = short_delta_band(SpreadKind::IronCondor);
-    let Some(short_put) = pick_short_delta(&puts, spot, true, band)
-        .or_else(|| pick_below(&puts, spot))
+    let days_to_expiration = group.first().map_or(0, |quote| {
+        u32::try_from(quote.days_to_expiration.max(0)).unwrap_or_default()
+    });
+    let band = short_delta_band_for_dte(SpreadKind::IronCondor, days_to_expiration);
+    let Some(short_put) =
+        pick_short_delta(&puts, spot, true, band).or_else(|| pick_below(&puts, spot))
     else {
         return Ok(Err(vec!["IRON_CONDOR_SHORT_PUT_MISSING".to_owned()]));
     };
     let Some(long_put) = pick_below(&puts, short_put.strike_micros) else {
         return Ok(Err(vec!["IRON_CONDOR_LONG_PUT_MISSING".to_owned()]));
     };
-    let Some(short_call) = pick_short_delta(&calls, spot, false, band)
-        .or_else(|| pick_above(&calls, spot))
+    let Some(short_call) =
+        pick_short_delta(&calls, spot, false, band).or_else(|| pick_above(&calls, spot))
     else {
         return Ok(Err(vec!["IRON_CONDOR_SHORT_CALL_MISSING".to_owned()]));
     };
@@ -842,8 +885,12 @@ fn finish_iron(
     long_call: &OptionQuote,
     config: &SpreadGenerationConfig,
 ) -> Result<Result<SpreadCandidate, Vec<String>>, GeneratorError> {
-    let put_width = short_put.strike_micros.saturating_sub(long_put.strike_micros);
-    let call_width = long_call.strike_micros.saturating_sub(short_call.strike_micros);
+    let put_width = short_put
+        .strike_micros
+        .saturating_sub(long_put.strike_micros);
+    let call_width = long_call
+        .strike_micros
+        .saturating_sub(short_call.strike_micros);
     let width = put_width.max(call_width);
     let mut reasons = Vec::new();
     for quote in [long_put, short_put, short_call, long_call] {
@@ -881,11 +928,14 @@ fn finish_iron(
     if credit >= width {
         reasons.push("ENTRY_PRICE_NOT_INSIDE_WIDTH".to_owned());
     }
-    if template_entry_gates(config)
-        && credit_over_width_for(kind)
-            .is_some_and(|minimum| width > 0 && (credit as f64 / width as f64) < minimum)
-    {
-        reasons.push("CREDIT_FRACTION_BELOW_TEMPLATE".to_owned());
+    if template_entry_gates(config) {
+        reasons.extend(credit_template_rejection_reasons(
+            kind,
+            u32::try_from(long_put.days_to_expiration.max(0)).unwrap_or_default(),
+            credit,
+            width,
+            None,
+        ));
     }
     if !reasons.is_empty() {
         return Ok(Err(reasons));
@@ -978,9 +1028,11 @@ fn build_long_butterfly(
         return Ok(Err(vec!["BUTTERFLY_LOWER_WING_MISSING".to_owned()]));
     };
     let low_width = short.strike_micros.saturating_sub(long_low.strike_micros);
-    let Some(long_high) = quotes.iter().copied().find(|quote| {
-        quote.strike_micros == short.strike_micros.saturating_add(low_width)
-    }) else {
+    let Some(long_high) = quotes
+        .iter()
+        .copied()
+        .find(|quote| quote.strike_micros == short.strike_micros.saturating_add(low_width))
+    else {
         return Ok(Err(vec!["BUTTERFLY_UNEQUAL_WINGS".to_owned()]));
     };
     let mut reasons = Vec::new();
@@ -1101,6 +1153,7 @@ fn validate_quote(quote: &OptionQuote) -> Result<(), GeneratorError> {
     if quote.symbol.trim().is_empty()
         || quote.underlying_symbol.trim().is_empty()
         || quote.expiration.trim().is_empty()
+        || quote.days_to_expiration < 0
         || quote.strike_micros <= 0
         || quote.bid_micros < 0
         || quote.ask_micros < quote.bid_micros
@@ -1121,4 +1174,45 @@ pub enum GeneratorError {
     InvalidQuote(String),
     #[error("fixed-point spread arithmetic overflowed")]
     ArithmeticOverflow,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_dte_credit_template_is_evaluated_as_a_complete_alternative() {
+        assert!(
+            credit_template_rejection_reasons(
+                SpreadKind::BullPutCredit,
+                0,
+                150_000,
+                1_000_000,
+                Some(0.10),
+            )
+            .is_empty()
+        );
+        assert!(
+            credit_template_rejection_reasons(
+                SpreadKind::BullPutCredit,
+                3,
+                150_000,
+                1_000_000,
+                Some(0.10),
+            )
+            .contains(&"SHORT_DELTA_OUTSIDE_TEMPLATE".to_owned())
+        );
+    }
+
+    #[test]
+    fn template_constraints_cannot_be_mixed_across_rows() {
+        let reasons = credit_template_rejection_reasons(
+            SpreadKind::BullPutCredit,
+            0,
+            150_000,
+            1_000_000,
+            Some(0.30),
+        );
+        assert_eq!(reasons, vec!["CREDIT_TEMPLATE_COMBINATION_MISMATCH"]);
+    }
 }

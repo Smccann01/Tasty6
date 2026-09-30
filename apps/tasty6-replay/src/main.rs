@@ -461,14 +461,14 @@ fn position_ui_projection(accumulator: PositionProjectionAccumulator) -> tasty6_
         .as_ref()
         .and_then(|policy| policy.stop_loss_return_on_risk)
         .map(|threshold| threshold * maximum_loss);
-    let exit_deadline = update.policy.as_ref().and_then(|policy| {
-        match (policy.time_exit_at, policy.expiration_exit_at) {
-            (Some(time), Some(expiration)) => Some(time.min(expiration)),
-            (Some(time), None) => Some(time),
-            (None, Some(expiration)) => Some(expiration),
-            (None, None) => None,
-        }
-    });
+    let exit_deadline = update
+        .policy
+        .as_ref()
+        .and_then(|policy| policy.time_exit_at);
+    let hard_exit_deadline = update
+        .policy
+        .as_ref()
+        .and_then(|policy| policy.expiration_exit_at);
     tasty6_replay::UiPosition {
         position_id: update.position.position_id,
         source: match update.position.source {
@@ -487,6 +487,7 @@ fn position_ui_projection(accumulator: PositionProjectionAccumulator) -> tasty6_
         target_value,
         stop_value,
         exit_deadline,
+        hard_exit_deadline,
         freshness_ms: Some(update.decision.mark_age_ms),
         status: position_status_label(update.position.status).to_owned(),
         manager_action: manager_action_label(update.decision.action).to_owned(),

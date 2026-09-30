@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc, Weekday};
-use clap::Parser;
+use clap::{ArgAction, Parser};
 use journal::{JournalReader, JournalRecord, JournalWriter};
 use serde::Serialize;
 use serde_json::Value;
@@ -25,12 +25,12 @@ use tasty6_tastycast::{
     CROSS_MARKET_CONTEXT_VERSION, CausalFeature, CompetingRiskModelArtifact, CrossMarketContext,
     CrossMarketFeature, FACTOR_RESIDUAL_VERSION, FactorSnapshot, FeatureConditionedHazardArtifact,
     ForecastScore, HorizonForecast, JointPriceIvModelArtifact, MODEL_SKILL_VERSION,
-    MarketStateSnapshot, ShadowPathChallenger, TastyCastConfig, TastyCastError, TastyCastForecast,
-    after_hours_chop_skip, assess_uncertainty, attach_barrier_hazard_challenger,
-    attach_barrier_router, attach_barrier_surface, attach_competing_risk_challenger,
-    attach_cross_market_context, attach_feature_conditioned_hazard,
-    attach_joint_price_iv_challenger, attach_market_state, attach_shadow_path_challenger,
-    forecast_at_with_skill, score_horizon,
+    MarketStateSnapshot, ShadowPathChallenger, SimLearningArtifacts, TastyCastConfig,
+    TastyCastError, TastyCastForecast, after_hours_chop_skip, assess_uncertainty,
+    attach_barrier_hazard_challenger, attach_barrier_router, attach_barrier_surface,
+    attach_competing_risk_challenger, attach_cross_market_context,
+    attach_feature_conditioned_hazard, attach_joint_price_iv_challenger, attach_market_state,
+    attach_shadow_path_challenger, evaluate_sim_learning, forecast_at_with_skill, score_horizon,
 };
 
 const MAX_SAMPLES_PER_SYMBOL: usize = 2_100;
@@ -55,6 +55,9 @@ struct Arguments {
     /// Bounded durable state, forecast journal, and latest projections.
     #[arg(long)]
     state_dir: PathBuf,
+    /// Retain forecast/outcome journals. Disable for online RAM-first learning.
+    #[arg(long, default_value_t = true, action = ArgAction::Set)]
+    persist_evidence: bool,
     /// Optional shared, versioned cross-session calibration state directory.
     #[arg(long)]
     learning_state_dir: Option<PathBuf>,
@@ -156,15 +159,18 @@ struct Sidecar {
     iv_samples: BTreeMap<String, VecDeque<OptionIvSample>>,
     last_ticks: BTreeMap<String, i64>,
     latest: BTreeMap<String, TastyCastForecast>,
-    journal: JournalWriter,
-    outcome_journal: JournalWriter,
-    model_forecast_journal: JournalWriter,
+    journal: Option<JournalWriter>,
+    outcome_journal: Option<JournalWriter>,
+    model_forecast_journal: Option<JournalWriter>,
     calibration_state_dir: PathBuf,
     pending: BTreeMap<String, VecDeque<PendingHorizon>>,
     conformal: AdaptiveConformalCalibrator,
     direction: AdaptiveDirectionCalibrator,
     skill: AdaptiveModelSkill,
     residual: AdaptiveFactorResidual,
+    /// Prior-session snapshot used by the SIM permission lane. Intraday outcomes update
+    /// `residual`, but cannot feed back into decisions made in the same session.
+    sim_residual: AdaptiveFactorResidual,
     barrier_hazard_model: Option<BarrierHazardModelArtifact>,
     conditional_hazard_model: Option<FeatureConditionedHazardArtifact>,
     competing_risk_model: Option<CompetingRiskModelArtifact>,
@@ -495,6 +501,7 @@ impl Sidecar {
         let direction = load_direction_calibrator(&calibration_state_dir)?;
         let skill = load_model_skill(&calibration_state_dir)?;
         let residual = load_factor_residual(&calibration_state_dir)?;
+        let sim_residual = residual.clone();
         let barrier_hazard_model =
             load_barrier_hazard_model(arguments.barrier_hazard_model.as_deref())?;
         let conditional_hazard_model =
@@ -534,19 +541,31 @@ impl Sidecar {
             iv_samples: BTreeMap::new(),
             last_ticks: BTreeMap::new(),
             latest: BTreeMap::new(),
-            journal: JournalWriter::open_append_only(arguments.state_dir.join("forecasts.t6j"))?,
-            outcome_journal: JournalWriter::open_append_only(
-                arguments.state_dir.join("forecast-outcomes.t6j"),
-            )?,
-            model_forecast_journal: JournalWriter::open_append_only(
-                arguments.state_dir.join("model-forecasts.t6j"),
-            )?,
+            journal: arguments
+                .persist_evidence
+                .then(|| JournalWriter::open_append_only(arguments.state_dir.join("forecasts.t6j")))
+                .transpose()?,
+            outcome_journal: arguments
+                .persist_evidence
+                .then(|| {
+                    JournalWriter::open_append_only(
+                        arguments.state_dir.join("forecast-outcomes.t6j"),
+                    )
+                })
+                .transpose()?,
+            model_forecast_journal: arguments
+                .persist_evidence
+                .then(|| {
+                    JournalWriter::open_append_only(arguments.state_dir.join("model-forecasts.t6j"))
+                })
+                .transpose()?,
             calibration_state_dir,
             pending: BTreeMap::new(),
             conformal,
             direction,
             skill,
             residual,
+            sim_residual,
             barrier_hazard_model,
             conditional_hazard_model,
             competing_risk_model,
@@ -725,7 +744,8 @@ impl Sidecar {
                     && let Err(error) = attach_joint_price_iv_challenger(&mut forecast, model)
                     && !matches!(
                         error,
-                        TastyCastError::InvalidJointPriceIvModel | TastyCastError::InvalidMarketState
+                        TastyCastError::InvalidJointPriceIvModel
+                            | TastyCastError::InvalidMarketState
                     )
                 {
                     return Err(error.into());
@@ -740,6 +760,25 @@ impl Sidecar {
                 if let Some(state) = forecast.market_state.as_ref() {
                     forecast.uncertainty_state = Some(assess_uncertainty(&forecast, state));
                 }
+                forecast.sim_learning = Some(evaluate_sim_learning(
+                    &forecast,
+                    SimLearningArtifacts {
+                        factor_residual: &self.sim_residual,
+                        skill_matrix: self.skill_matrix.as_ref(),
+                        barrier_evidence_days: self
+                            .barrier_hazard_model
+                            .as_ref()
+                            .map(|model| model.evidence_days),
+                        competing_risk_evidence_days: self
+                            .competing_risk_model
+                            .as_ref()
+                            .map(|model| model.evidence_days),
+                        joint_price_iv_evidence_days: self
+                            .joint_price_iv_model
+                            .as_ref()
+                            .map(|model| model.evidence_days),
+                    },
+                ));
                 self.publish_forecast(forecast, event.event_id, state_dir)?;
             }
             Err(TastyCastError::InsufficientSamples | TastyCastError::StaleSamples) => {}
@@ -922,8 +961,9 @@ impl Sidecar {
             code_version: self.code_version.clone(),
             payload: compact_forecast_evidence(&forecast)?,
         };
-        self.journal
-            .append(&JournalRecord::from_event(&envelope)?)?;
+        if let Some(journal) = &mut self.journal {
+            journal.append(&JournalRecord::from_event(&envelope)?)?;
+        }
         self.publish_model_forecasts(&forecast, cause, session_id)?;
         atomic_json(
             &state_dir
@@ -1058,9 +1098,11 @@ impl Sidecar {
                 code_version: self.code_version.clone(),
                 payload: serde_json::to_value(outcome)?,
             };
-            self.outcome_journal
-                .append(&JournalRecord::from_event(&envelope)?)?;
+            if let Some(journal) = &mut self.outcome_journal {
+                journal.append(&JournalRecord::from_event(&envelope)?)?;
+            }
             self.conformal.observe(&item.horizon, realized_return)?;
+            self.direction.observe(&item.horizon, realized_return)?;
             self.skill.observe(&item.horizon, realized_return)?;
             self.residual
                 .observe(&item.factor_snapshot, realized_return - item.raw_expected);
@@ -1073,6 +1115,12 @@ impl Sidecar {
                     .calibration_state_dir
                     .join("adaptive-conformal-state.json"),
                 &self.conformal,
+            )?;
+            atomic_json(
+                &self
+                    .calibration_state_dir
+                    .join("adaptive-direction-state.json"),
+                &self.direction,
             )?;
             atomic_json(
                 &self.calibration_state_dir.join("adaptive-model-skill.json"),
@@ -1111,8 +1159,9 @@ impl Sidecar {
             code_version: self.code_version.clone(),
             payload: serde_json::to_value(&set)?,
         };
-        self.model_forecast_journal
-            .append(&JournalRecord::from_event(&envelope)?)?;
+        if let Some(journal) = &mut self.model_forecast_journal {
+            journal.append(&JournalRecord::from_event(&envelope)?)?;
+        }
         self.model_forecasts_published = self
             .model_forecasts_published
             .saturating_add(u64::try_from(set.forecasts.len()).unwrap_or(0));
@@ -1261,6 +1310,14 @@ async fn main() -> Result<()> {
         arguments.normalized_journal.display()
     );
     println!("STATE            {}", arguments.state_dir.display());
+    println!(
+        "EVIDENCE_MODE    {}",
+        if arguments.persist_evidence {
+            "DURABLE_JOURNALS"
+        } else {
+            "ONLINE_RAM_ONLY"
+        }
+    );
     println!("BROKER_WRITE     NONE");
     loop {
         sidecar.refresh_focus(arguments.focus_file.as_deref())?;

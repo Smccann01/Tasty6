@@ -6,7 +6,9 @@ const money = (value: number) => `${value < 0 ? '−' : value > 0 ? '+' : ''}$${
 export function PositionMaturity({ view, position }: { view: PredictiveTradeView; position: PositionView }) {
   const asOf = timestamp(position.decisionAt) ?? timestamp(view.decisionTimestamp)
   const openedAt = timestamp(position.openedAt)
-  const deadline = timestamp(position.exitDeadline)
+  const scratchReview = timestamp(position.exitDeadline)
+  const hardDeadline = timestamp(position.hardExitDeadline)
+  const deadline = hardDeadline ?? scratchReview
   const elapsed = openedAt !== null && asOf !== null ? Math.max(0, asOf - openedAt) : null
   const remaining = deadline !== null && asOf !== null ? deadline - asOf : null
   const duration = openedAt !== null && deadline !== null ? deadline - openedAt : null
@@ -35,11 +37,17 @@ export function PositionMaturity({ view, position }: { view: PredictiveTradeView
         <MaturityMetric label="Open P&L" value={position.unrealizedPnl == null ? '—' : money(position.unrealizedPnl)} detail={position.returnOnRisk == null ? 'return unavailable' : `${percent(position.returnOnRisk)} of max risk`} className={pnlClass} />
         <MaturityMetric label="Target before stop" value={position.probabilityTargetBeforeStop == null ? '—' : percent(position.probabilityTargetBeforeStop)} detail={position.probabilityStopBeforeTarget == null ? 'stop probability unavailable' : `${percent(position.probabilityStopBeforeTarget)} stop first`} />
         <MaturityMetric label="Directional edge" value={directionalEdge == null ? '—' : percent(directionalEdge)} detail={position.probabilityAuthorityLevel?.replaceAll('_', ' ') ?? 'awaiting scenario evidence'} className={directionalEdge != null && directionalEdge > 0 ? 'positive' : directionalEdge != null ? 'negative' : ''} />
-        <MaturityMetric label="Time remaining" value={remaining == null ? '—' : remaining <= 0 ? 'DUE' : formatDuration(remaining)} detail={position.exitDeadline == null ? 'no time stop published' : `time stop ${formatClock(position.exitDeadline)}`} />
+        <MaturityMetric
+          label={hardDeadline == null ? 'Scratch review' : 'Hard-exit remaining'}
+          value={remaining == null ? '—' : remaining <= 0 ? 'DUE' : formatDuration(remaining)}
+          detail={hardDeadline == null
+            ? (scratchReview == null ? 'no review time published' : `scratch review ${formatClock(position.exitDeadline!)} · hard ceiling unavailable from this producer`)
+            : `hard exit ${formatClock(new Date(hardDeadline).toISOString())}${scratchReview == null ? '' : ` · scratch review ${scratchReview <= (asOf ?? scratchReview) ? 'due' : formatClock(position.exitDeadline!)}`}`}
+        />
       </div>
 
       <div className="maturity-timeline">
-        <div className="maturity-progress" aria-label="Position time-stop progress">
+        <div className="maturity-progress" aria-label={hardDeadline == null ? 'Position scratch-review progress' : 'Position hard-exit progress'}>
           <span style={{ width: `${(timeProgress ?? 0) * 100}%` }} />
         </div>
         <div className="probability-history">

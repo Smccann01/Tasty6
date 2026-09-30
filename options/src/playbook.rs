@@ -206,6 +206,36 @@ impl StrategyPlaybook {
         matches.into_iter().next()
     }
 
+    /// Returns every built SIM template whose DTE window applies to this candidate. Entry gates
+    /// must be evaluated as complete templates; mixing the delta rule from one row with the credit
+    /// rule from another creates combinations that no playbook row actually permits.
+    #[must_use]
+    pub fn templates_for_kind_and_dte(
+        &self,
+        kind: SpreadKind,
+        days_to_expiration: u32,
+    ) -> Vec<&StrategyTemplate> {
+        let label = kind.as_label();
+        self.templates
+            .iter()
+            .filter(|template| {
+                template.sim_eligible
+                    && template.built
+                    && template
+                        .engine_kinds
+                        .iter()
+                        .any(|engine_kind| engine_kind == label)
+                    && template.entry_spec.as_ref().is_none_or(|spec| {
+                        spec.dte.as_ref().is_none_or(|window| {
+                            let minimum = window.first().copied().unwrap_or_default();
+                            let maximum = window.get(1).copied().unwrap_or(minimum);
+                            (minimum..=maximum).contains(&days_to_expiration)
+                        })
+                    })
+            })
+            .collect()
+    }
+
     /// Rank SIM-eligible built templates for this tape. Hold returns no matches.
     #[must_use]
     pub fn match_market(&self, snapshot: &MarketMatchSnapshot) -> Vec<TemplateMatch> {
@@ -254,7 +284,11 @@ fn score_template(
     {
         return None;
     }
-    if let Some(dte) = template.entry_spec.as_ref().and_then(|spec| spec.dte.as_ref()) {
+    if let Some(dte) = template
+        .entry_spec
+        .as_ref()
+        .and_then(|spec| spec.dte.as_ref())
+    {
         let min = dte.first().copied().unwrap_or(0);
         let max = dte.get(1).copied().unwrap_or(min);
         if snapshot.dte_days < min || snapshot.dte_days > max {
@@ -306,10 +340,12 @@ fn score_template(
             matches!(bias, "BEARISH")
                 || (matches!(bias, "NEUTRAL" | "DIRECTIONAL") && snapshot.probability_up < 0.5)
         }
-        MatchTrigger::FireRange => matches!(
-            snapshot.archetype,
-            MatchArchetype::Neutral | MatchArchetype::Uncertain
-        ) || matches!(bias, "NEUTRAL" | "VOLATILE"),
+        MatchTrigger::FireRange => {
+            matches!(
+                snapshot.archetype,
+                MatchArchetype::Neutral | MatchArchetype::Uncertain
+            ) || matches!(bias, "NEUTRAL" | "VOLATILE")
+        }
         MatchTrigger::Hold => false,
     };
     if !bias_ok && snapshot.trigger != MatchTrigger::FireRange {
@@ -434,6 +470,17 @@ mod tests {
                 .map(|template| template.template_id.as_str()),
             Some("IRON_CONDOR_INTRADAY")
         );
+    }
+
+    #[test]
+    fn zero_dte_lookup_keeps_all_applicable_credit_templates() {
+        let templates = STRATEGY_PLAYBOOK
+            .templates_for_kind_and_dte(SpreadKind::BullPutCredit, 0)
+            .into_iter()
+            .map(|template| template.template_id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(templates.contains("BULL_PUT_CREDIT_INTRADAY"));
+        assert!(templates.contains("ZERO_DTE_CREDIT_OR_IRON_CONDOR"));
     }
 
     #[test]

@@ -12,7 +12,6 @@ clap.workspace = true
 journal = { package = "tasty6-journal", path = "../../journal" }
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 tasty6-core = { path = "../../core" }
 tasty6-options = { path = "../../options" }
 tasty6-prediction = { path = "../../prediction" }
