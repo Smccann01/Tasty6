@@ -173,8 +173,9 @@ pub fn spread_order_request(
         "{}/{}/{created_at}/{quantity}/{limit_price_micros}/{fill_policy_version}",
         candidate.candidate_id, candidate.snapshot_id
     );
-    let legs = [&candidate.long_leg, &candidate.short_leg]
-        .into_iter()
+    let legs = candidate
+        .legs
+        .iter()
         .map(|leg| SimOrderLeg {
             symbol: leg.symbol.clone(),
             action: match leg.side {
@@ -1011,20 +1012,22 @@ mod tests {
             underlying_symbol: "SPY".to_owned(),
             expiration: "2027-01-15".to_owned(),
             multiplier: 100,
-            long_leg: SpreadLeg {
-                symbol: "LONG".to_owned(),
-                side: LegSide::Long,
-                right: OptionRight::Call,
-                strike_micros: 185_000_000,
-                quantity: 1,
-            },
-            short_leg: SpreadLeg {
-                symbol: "SHORT".to_owned(),
-                side: LegSide::Short,
-                right: OptionRight::Call,
-                strike_micros: 190_000_000,
-                quantity: 1,
-            },
+            legs: vec![
+                SpreadLeg {
+                    symbol: "LONG".to_owned(),
+                    side: LegSide::Long,
+                    right: OptionRight::Call,
+                    strike_micros: 185_000_000,
+                    quantity: 1,
+                },
+                SpreadLeg {
+                    symbol: "SHORT".to_owned(),
+                    side: LegSide::Short,
+                    right: OptionRight::Call,
+                    strike_micros: 190_000_000,
+                    quantity: 1,
+                },
+            ],
             price_effect: PriceEffect::Debit,
             entry_price_micros: 2_480_000,
             opening_cash_per_share_micros: -2_480_000,
@@ -1049,5 +1052,76 @@ mod tests {
         assert_eq!(order.legs.len(), 2);
         assert_eq!(order.legs[0].action, SimLegAction::Buy);
         assert_eq!(order.legs[1].action, SimLegAction::Sell);
+    }
+
+    #[test]
+    fn iron_condor_converts_to_one_four_leg_order() {
+        let candidate = SpreadCandidate {
+            candidate_id: CandidateId::derived("iron-candidate"),
+            prediction_id: PredictionId::derived("iron-prediction"),
+            snapshot_id: SnapshotId::derived("iron-snapshot"),
+            kind: SpreadKind::IronCondor,
+            underlying_symbol: "SPY".to_owned(),
+            expiration: "2027-01-15".to_owned(),
+            multiplier: 100,
+            legs: vec![
+                SpreadLeg {
+                    symbol: "P175".to_owned(),
+                    side: LegSide::Long,
+                    right: OptionRight::Put,
+                    strike_micros: 175_000_000,
+                    quantity: 1,
+                },
+                SpreadLeg {
+                    symbol: "P180".to_owned(),
+                    side: LegSide::Short,
+                    right: OptionRight::Put,
+                    strike_micros: 180_000_000,
+                    quantity: 1,
+                },
+                SpreadLeg {
+                    symbol: "C190".to_owned(),
+                    side: LegSide::Short,
+                    right: OptionRight::Call,
+                    strike_micros: 190_000_000,
+                    quantity: 1,
+                },
+                SpreadLeg {
+                    symbol: "C195".to_owned(),
+                    side: LegSide::Long,
+                    right: OptionRight::Call,
+                    strike_micros: 195_000_000,
+                    quantity: 1,
+                },
+            ],
+            price_effect: PriceEffect::Credit,
+            entry_price_micros: 800_000,
+            opening_cash_per_share_micros: 800_000,
+            width_micros: 5_000_000,
+            breakeven_micros: 179_200_000,
+            max_loss_micros: 428_000_000,
+            max_profit_micros: 72_000_000,
+            entry_fees_micros: 4_000_000,
+            exit_fees_micros: 4_000_000,
+            fill_uncertainty_micros: 10_000_000,
+            liquidity_score: 90.0,
+            generator_version: "generator-v2".to_owned(),
+            cost_policy_version: "cost-v1".to_owned(),
+        };
+        let order = spread_order_request(
+            &candidate,
+            MoverObservationId::derived("iron-mover"),
+            at(0),
+            1,
+            800_000,
+            15_000,
+            "fill-v1",
+        );
+        assert_eq!(order.legs.len(), 4);
+        assert_eq!(order.price_effect, SimPriceEffect::Credit);
+        assert_eq!(order.legs[0].action, SimLegAction::Buy);
+        assert_eq!(order.legs[1].action, SimLegAction::Sell);
+        assert_eq!(order.legs[2].action, SimLegAction::Sell);
+        assert_eq!(order.legs[3].action, SimLegAction::Buy);
     }
 }

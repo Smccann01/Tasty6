@@ -14,11 +14,11 @@ pub struct ActionHunterPolicy {
 impl Default for ActionHunterPolicy {
     fn default() -> Self {
         Self {
-            building_threshold: 45.0,
-            surging_threshold: 70.0,
+            building_threshold: 22.0,
+            surging_threshold: 50.0,
             direction_threshold: 0.18,
             minimum_liquidity_score: 35.0,
-            scoring_version: "ACTION_HUNTER_DETERMINISTIC_V1".to_owned(),
+            scoring_version: "ACTION_HUNTER_DETERMINISTIC_V2".to_owned(),
         }
     }
 }
@@ -264,7 +264,7 @@ fn liquidity_score(width_bps: f64, depth: f64, stability: f64) -> f64 {
 }
 
 fn magnitude(value: f64) -> f64 {
-    (value.abs() / 4.0).clamp(0.0, 1.0)
+    (value.abs() / 2.0).clamp(0.0, 1.0)
 }
 
 fn bps_magnitude(value: f64) -> f64 {
@@ -272,7 +272,7 @@ fn bps_magnitude(value: f64) -> f64 {
 }
 
 fn signed_z(value: f64) -> f64 {
-    (value / 4.0).clamp(-1.0, 1.0)
+    (value / 2.0).clamp(-1.0, 1.0)
 }
 
 fn signed_bps(value: f64) -> f64 {
@@ -346,6 +346,13 @@ mod tests {
         assert_eq!(result.state, ActionState::Surging);
         assert_eq!(result.direction_bias, Direction::Up);
         assert_eq!(result.authority, WAVE_AUTHORITY);
+    }
+
+    #[test]
+    fn moderate_250ms_z_reaches_building() {
+        let result = score_action(&snapshot(1.0), &ActionHunterPolicy::default()).unwrap();
+        assert_eq!(result.state, ActionState::Building);
+        assert!(result.score >= 22.0);
     }
 
     #[test]

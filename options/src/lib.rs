@@ -1,4 +1,4 @@
-//! Deterministic, distribution-first evaluation of bounded two-leg option spreads.
+//! Deterministic, distribution-first evaluation of bounded defined-risk option structures.
 //!
 //! This crate has no broker adapter and cannot submit orders. Scenario paths arrive after the
 //! underlying, volatility, repricing, and fill models; the evaluator converts them into complete
@@ -7,8 +7,11 @@
 mod compatibility;
 mod evaluator;
 mod generator;
+mod playbook;
 mod ranking;
 mod repricing;
+mod sensor;
+mod sensor_feeds;
 mod strategy_projection;
 mod trade_qualification;
 mod types;
@@ -17,10 +20,28 @@ mod ui_projection;
 pub use compatibility::*;
 pub use evaluator::{EvaluationError, evaluate_spread, evaluate_spreads};
 pub use generator::{GeneratorError, generate_spreads};
+pub use playbook::{
+    MarketMatchSnapshot, MatchArchetype, MatchIvRegime, MatchRun, MatchTrigger, PlaybookGroundRule,
+    PlaybookHorizon, PlaybookRiskClass, PlaybookTrigger, STRATEGY_PLAYBOOK, StrategyPlaybook,
+    StrategyTemplate, TemplateEntrySpec, TemplateExitSpec, TemplateMatch,
+};
 pub use ranking::{RankingError, rank_spreads};
 pub use repricing::{
     GreekScenario, ModelAuthority, OptionAnalyticsSnapshot, OptionModelEvidence, OptionModelPolicy,
     OptionProjection, model_option_scenario,
+};
+pub use sensor::{
+    EvidenceTag, SELECTOR_VERSION, SENSOR_CACHE_TTL_SECS, SENSOR_VERSION, SelectorChoice,
+    SensorDirection, SensorEvent, SensorEvidence, SensorHysteresis, SensorInputs, SensorReading,
+    SensorVolLevel, SensorVolTrend, observe_sensor, select_strategy,
+};
+pub use sensor_feeds::{
+    DailyBar, DailyBarCache, DailyTrendSnapshot, EconomicCalendar, EconomicEvent, SensorCache,
+    SensorReplayContext, SensorReplayFrame, SensorReplayPick, SensorReplayReport, SymbolMetrics,
+    compute_daily_trend, earnings_inside_window, index_agreement_score,
+    iv_5d_change_to_acceleration_z, load_daily_bar_cache, load_economic_calendar,
+    load_sensor_cache, merge_daily_bars, replay_sensor_frames,
+    sensor_frame_from_tastycast_forecast, upsert_daily_bar,
 };
 pub use strategy_projection::*;
 pub use trade_qualification::*;
@@ -97,12 +118,14 @@ mod tests {
             symbol: symbol.to_owned(),
             underlying_symbol: "AMD".to_owned(),
             expiration: "2026-10-16".to_owned(),
+            days_to_expiration: 3,
             right,
             strike_micros: strike * MICROS_PER_DOLLAR,
             bid_micros: bid,
             ask_micros: ask,
             multiplier: 100,
             liquidity_score: 90.0,
+            delta: None,
         }
     }
 
@@ -113,6 +136,8 @@ mod tests {
                 SpreadKind::BullPutCredit,
                 SpreadKind::BearPutDebit,
                 SpreadKind::BearCallCredit,
+                SpreadKind::CallCalendarDebit,
+                SpreadKind::PutCalendarDebit,
             ],
             maximum_width_micros: 10 * MICROS_PER_DOLLAR,
             maximum_loss_micros: 1000 * MICROS_PER_DOLLAR,
@@ -123,6 +148,7 @@ mod tests {
             maximum_candidates: 100,
             generator_version: "spread-gen-v1".to_owned(),
             cost_policy_version: "cost-v1".to_owned(),
+            underlying_price_micros: None,
         }
     }
 
@@ -160,12 +186,12 @@ mod tests {
                         skew_change: 0.0,
                         liquidity_regime: "NORMAL".to_owned(),
                         leg_sell_fill_micros: BTreeMap::from([
-                            (candidate.long_leg.symbol.clone(), *long_close),
-                            (candidate.short_leg.symbol.clone(), *short_close),
+                            (candidate.long_leg().symbol.clone(), *long_close),
+                            (candidate.short_leg().symbol.clone(), *short_close),
                         ]),
                         leg_buy_fill_micros: BTreeMap::from([
-                            (candidate.long_leg.symbol.clone(), *long_close),
-                            (candidate.short_leg.symbol.clone(), *short_close),
+                            (candidate.long_leg().symbol.clone(), *long_close),
+                            (candidate.short_leg().symbol.clone(), *short_close),
                         ]),
                     },
                 )
@@ -249,32 +275,113 @@ mod tests {
             .collect();
         assert_eq!(kinds.len(), 4);
         let bull_call = kinds[&SpreadKind::BullCallDebit];
-        assert_eq!(bull_call.long_leg.symbol, "C185");
-        assert_eq!(bull_call.short_leg.symbol, "C190");
+        assert_eq!(bull_call.long_leg().symbol, "C185");
+        assert_eq!(bull_call.short_leg().symbol, "C190");
+        assert_eq!(bull_call.legs.len(), 2);
         assert_eq!(bull_call.entry_price_micros, 2_480_000);
         assert_eq!(bull_call.breakeven_micros, 187_480_000);
         assert_eq!(bull_call.max_loss_micros, 252_000_000);
         assert_eq!(bull_call.max_profit_micros, 248_000_000);
 
         let bull_put = kinds[&SpreadKind::BullPutCredit];
-        assert_eq!(bull_put.long_leg.symbol, "P180");
-        assert_eq!(bull_put.short_leg.symbol, "P185");
+        assert_eq!(bull_put.long_leg().symbol, "P180");
+        assert_eq!(bull_put.short_leg().symbol, "P185");
         assert_eq!(bull_put.price_effect, PriceEffect::Credit);
         assert_eq!(bull_put.entry_price_micros, 1_800_000);
         assert_eq!(bull_put.max_loss_micros, 324_000_000);
         assert_eq!(bull_put.max_profit_micros, 176_000_000);
 
         let bear_put = kinds[&SpreadKind::BearPutDebit];
-        assert_eq!(bear_put.long_leg.symbol, "P185");
-        assert_eq!(bear_put.short_leg.symbol, "P180");
+        assert_eq!(bear_put.long_leg().symbol, "P185");
+        assert_eq!(bear_put.short_leg().symbol, "P180");
         assert_eq!(bear_put.max_loss_micros, 204_000_000);
         assert_eq!(bear_put.max_profit_micros, 296_000_000);
 
         let bear_call = kinds[&SpreadKind::BearCallCredit];
-        assert_eq!(bear_call.long_leg.symbol, "C190");
-        assert_eq!(bear_call.short_leg.symbol, "C185");
+        assert_eq!(bear_call.long_leg().symbol, "C190");
+        assert_eq!(bear_call.short_leg().symbol, "C185");
         assert_eq!(bear_call.max_loss_micros, 274_000_000);
         assert_eq!(bear_call.max_profit_micros, 226_000_000);
+    }
+
+    #[test]
+    fn generator_builds_iron_condor_as_one_four_leg_candidate() {
+        let prediction = PredictionId::derived("iron-condor");
+        let snapshot = SnapshotId::derived("iron-condor-snapshot");
+        let quotes = vec![
+            quote("P175", OptionRight::Put, 175, 400_000, 500_000),
+            quote("P180", OptionRight::Put, 180, 2_200_000, 2_300_000),
+            quote("C190", OptionRight::Call, 190, 1_200_000, 1_300_000),
+            quote("C195", OptionRight::Call, 195, 400_000, 500_000),
+        ];
+        let mut config = generation_config();
+        config.enabled_kinds = vec![SpreadKind::IronCondor];
+        config.underlying_price_micros = Some(185 * MICROS_PER_DOLLAR);
+        let result = generate_spreads(prediction, snapshot, &quotes, &config).unwrap();
+        assert_eq!(result.candidates.len(), 1);
+        let condor = &result.candidates[0];
+        assert_eq!(condor.kind, SpreadKind::IronCondor);
+        assert_eq!(condor.legs.len(), 4);
+        assert_eq!(condor.legs[0].symbol, "P175");
+        assert_eq!(condor.legs[0].side, LegSide::Long);
+        assert_eq!(condor.legs[1].symbol, "P180");
+        assert_eq!(condor.legs[1].side, LegSide::Short);
+        assert_eq!(condor.legs[2].symbol, "C190");
+        assert_eq!(condor.legs[2].side, LegSide::Short);
+        assert_eq!(condor.legs[3].symbol, "C195");
+        assert_eq!(condor.legs[3].side, LegSide::Long);
+        assert_eq!(condor.price_effect, PriceEffect::Credit);
+        assert_eq!(condor.entry_price_micros, 2_400_000);
+        assert_eq!(condor.max_loss_micros, 268_000_000);
+        assert_eq!(condor.max_profit_micros, 232_000_000);
+        assert_eq!(condor.contract_count(), 4);
+    }
+
+    #[test]
+    fn generator_rejects_iron_condor_credit_below_template_fraction() {
+        let prediction = PredictionId::derived("iron-skinny");
+        let snapshot = SnapshotId::derived("iron-skinny-snapshot");
+        let quotes = vec![
+            quote("P175", OptionRight::Put, 175, 400_000, 500_000),
+            quote("P180", OptionRight::Put, 180, 900_000, 1_000_000),
+            quote("C190", OptionRight::Call, 190, 900_000, 1_000_000),
+            quote("C195", OptionRight::Call, 195, 400_000, 500_000),
+        ];
+        let mut config = generation_config();
+        config.enabled_kinds = vec![SpreadKind::IronCondor];
+        config.underlying_price_micros = Some(185 * MICROS_PER_DOLLAR);
+        config.generator_version = "live_structure_generator_v2".to_owned();
+        let result = generate_spreads(prediction, snapshot, &quotes, &config).unwrap();
+        assert!(result.candidates.is_empty());
+        assert!(result.rejections.iter().any(|rejection| {
+            rejection
+                .reason_codes
+                .iter()
+                .any(|code| code == "CREDIT_FRACTION_BELOW_TEMPLATE")
+        }));
+    }
+
+    #[test]
+    fn generator_builds_call_butterfly_as_one_one_two_one_candidate() {
+        let prediction = PredictionId::derived("call-fly");
+        let snapshot = SnapshotId::derived("call-fly-snapshot");
+        let quotes = vec![
+            quote("C180", OptionRight::Call, 180, 4_200_000, 4_300_000),
+            quote("C185", OptionRight::Call, 185, 2_000_000, 2_100_000),
+            quote("C190", OptionRight::Call, 190, 800_000, 900_000),
+        ];
+        let mut config = generation_config();
+        config.enabled_kinds = vec![SpreadKind::CallButterfly];
+        config.underlying_price_micros = Some(185 * MICROS_PER_DOLLAR);
+        let result = generate_spreads(prediction, snapshot, &quotes, &config).unwrap();
+        assert_eq!(result.candidates.len(), 1);
+        let fly = &result.candidates[0];
+        assert_eq!(fly.kind, SpreadKind::CallButterfly);
+        assert_eq!(fly.legs.len(), 3);
+        assert_eq!(fly.legs[1].quantity, 2);
+        assert_eq!(fly.contract_count(), 4);
+        assert_eq!(fly.price_effect, PriceEffect::Debit);
+        assert_eq!(fly.entry_price_micros, 1_200_000);
     }
 
     #[test]
@@ -380,7 +487,7 @@ mod tests {
         let mut negative_fill = scenario_set(&candidate);
         negative_fill.paths[0].steps[0]
             .leg_sell_fill_micros
-            .insert(candidate.long_leg.symbol.clone(), -1);
+            .insert(candidate.long_leg().symbol.clone(), -1);
         assert_eq!(
             evaluate_spread(&candidate, &negative_fill, &exit_policy()),
             Err(EvaluationError::InvalidScenarioSet)

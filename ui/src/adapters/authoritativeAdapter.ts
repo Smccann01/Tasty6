@@ -28,10 +28,37 @@ const dataStates = new Set(['REPLAY', 'HYBRID_READ_ONLY', 'LIVE_HEALTHY', 'STALE
 const optionSides = new Set(['CALL', 'PUT'])
 const brokerWriteCapabilities = new Set(['NONE', 'CONFIRMED_ONLY'])
 const gatewayStates = new Set(['UNAVAILABLE', 'READY', 'BLOCKED'])
-const spreadKinds = new Set(['BULL_CALL_DEBIT', 'BULL_PUT_CREDIT', 'BEAR_PUT_DEBIT', 'BEAR_CALL_CREDIT'])
+const spreadKinds = new Set([
+  'BULL_CALL_DEBIT',
+  'BULL_PUT_CREDIT',
+  'BEAR_PUT_DEBIT',
+  'BEAR_CALL_CREDIT',
+  'CALL_CALENDAR_DEBIT',
+  'PUT_CALENDAR_DEBIT',
+  'IRON_CONDOR',
+  'IRON_BUTTERFLY',
+  'CALL_BUTTERFLY',
+  'PUT_BUTTERFLY',
+])
 const strategyKinds = new Set(['LONG_CALL', 'LONG_PUT', ...spreadKinds])
 const researchTradeStatuses = new Set(['OPEN', 'EXIT_PENDING', 'CLOSED'])
 const researchTradeResults = new Set(['OPEN', 'WIN', 'LOSS', 'BREAKEVEN'])
+const structureLegCounts = new Map<string, number>([
+  ['BULLCALLDEBIT', 2],
+  ['BULLPUTCREDIT', 2],
+  ['BEARPUTDEBIT', 2],
+  ['BEARCALLCREDIT', 2],
+  ['CALLCALENDARDEBIT', 2],
+  ['PUTCALENDARDEBIT', 2],
+  ['IRONCONDOR', 4],
+  ['IRONBUTTERFLY', 4],
+  ['CALLBUTTERFLY', 3],
+  ['PUTBUTTERFLY', 3],
+])
+
+function structureLegCount(structure: string): number {
+  return structureLegCounts.get(structure.replaceAll('_', '').toUpperCase()) ?? 2
+}
 const strategyRankingLabels = new Set(['BEST_DIRECTIONAL_EDGE', 'HIGHEST_EXPECTED_VALUE', 'BEST_RISK_EFFICIENCY', 'BEST_BALANCED'])
 const priceEffects = new Set(['DEBIT', 'CREDIT'])
 const spreadRankingLabels = new Set([
@@ -47,7 +74,7 @@ const executionModes = new Set(['SIM', 'LIVE'])
 const brokerEnvironments = new Set(['PROD', 'CERT'])
 const connectionStates = new Set(['CONNECTED', 'RECONNECTING', 'DISCONNECTED', 'REPLAY'])
 const positionSources = new Set(['SIM', 'LIVE'])
-const managerActions = new Set(['PENDING_MARK', 'HOLD', 'EXIT_REQUIRED', 'MANAGEMENT_BLOCKED', 'CLOSED'])
+const managerActions = new Set(['PENDING_MARK', 'HOLD', 'EXIT_REQUIRED', 'CLOSE_SHORT_KEEP_LONG', 'CLOSE_RESIDUAL_LONG', 'MANAGEMENT_BLOCKED', 'CLOSED'])
 const evidenceAuthorityLevels = new Set(['REFERENCE_ONLY', 'QUOTE_FRESH', 'GREEKS_FRESH', 'MODEL_ELIGIBLE', 'SCENARIO_EVALUATED', 'CALIBRATED', 'VALIDATED', 'GATE_ELIGIBLE'])
 const modeledOptionAvailability = new Set(['AVAILABLE', 'SCENARIO_EVALUATED', 'SCENARIO_EVALUATED_UNCALIBRATED'])
 
@@ -63,10 +90,108 @@ export function authoritativeAdapter(url: string): PredictiveViewAdapter {
 }
 
 export function parseAuthoritativeView(candidate: unknown): PredictiveTradeView {
-  if (!isAuthoritativeView(candidate)) {
-    throw new Error('Authoritative projection failed its runtime contract')
+  normalizeOptionalShadowChallengers(candidate)
+  dropMismatchedForecastCompatibility(candidate)
+  const reason = contractBreakReason(candidate)
+  if (reason) {
+    throw new Error(`Authoritative projection failed its runtime contract (${reason})`)
   }
-  return candidate
+  return candidate as PredictiveTradeView
+}
+
+function dropMismatchedForecastCompatibility(value: unknown): void {
+  if (!record(value) || !nonEmpty(value.predictionId)) return
+  if (record(value.forecastCompatibility)) {
+    const evidence = value.forecastCompatibility.evidence
+    const mismatched = Array.isArray(evidence) && evidence.some((item) => record(item)
+      && nonEmpty(item.forecastId)
+      && item.forecastId !== value.predictionId)
+    if (mismatched) {
+      delete value.forecastCompatibility
+      if (Array.isArray(value.strategyOpportunities)) {
+        for (const item of value.strategyOpportunities) {
+          if (record(item)) delete item.forecastCompatibility
+        }
+      }
+    }
+  }
+  if (!record(value.forecastAcceptance) || !nonEmpty(value.forecastAcceptance.acceptanceId)) return
+  const acceptanceId = value.forecastAcceptance.acceptanceId
+  if (Array.isArray(value.spreads)) {
+    value.spreads = value.spreads.filter((item) => !record(item)
+      || !nonEmpty(item.forecastAcceptanceId)
+      || item.forecastAcceptanceId === acceptanceId)
+  }
+  if (Array.isArray(value.strategyOpportunities)) {
+    value.strategyOpportunities = value.strategyOpportunities.filter((item) => !record(item)
+      || !nonEmpty(item.forecastAcceptanceId)
+      || item.forecastAcceptanceId === acceptanceId)
+  }
+}
+
+function normalizeOptionalShadowChallengers(value: unknown): void {
+  if (!record(value) || !record(value.tastycast)) return
+  const tastycast = value.tastycast
+  if (record(tastycast.barrierSurface) && Array.isArray(tastycast.barrierSurface.barriers)) {
+    for (const barrier of tastycast.barrierSurface.barriers) {
+      if (record(barrier) && record(barrier.challenger)) {
+        normalizeBarrierProbabilityList(barrier.challenger.probabilities)
+      }
+    }
+  }
+  if (Array.isArray(tastycast.strikeMap)) {
+    for (const strike of tastycast.strikeMap) {
+      if (record(strike) && record(strike.challenger)) {
+        normalizeBarrierProbabilityList(strike.challenger.probabilities)
+      }
+    }
+  }
+}
+
+function normalizeBarrierProbabilityList(value: unknown): void {
+  if (!Array.isArray(value)) return
+  let priorTouch = 0
+  for (const item of value) {
+    if (!record(item) || !finite(item.probabilityTouch) || !finite(item.probabilityTerminalCross)) continue
+    const touch = Math.min(1, Math.max(priorTouch, item.probabilityTouch, 0))
+    item.probabilityTouch = touch
+    item.probabilityTerminalCross = Math.min(touch, Math.max(0, item.probabilityTerminalCross))
+    priorTouch = touch
+  }
+}
+
+function contractBreakReason(value: unknown): string | null {
+  if (!record(value) || !record(value.provenance) || !record(value.availability) || !record(value.liveControl) || !record(value.operatingContext)) {
+    return 'envelope'
+  }
+  if (!isAuthoritativeView(value)) {
+    const view = value as Record<string, unknown>
+    if (view.controlPlane !== undefined) {
+      const reason = controlPlaneBreakReason(view.controlPlane)
+      if (reason) return `controlPlane.${reason}`
+    }
+    if (view.waveChart !== undefined && !waveChart(view.waveChart, String((view as { symbol?: string }).symbol ?? ''))) return 'waveChart'
+    if (view.tastycast !== undefined) {
+      const tastycastReason = tastycastBreakReason(view.tastycast, String((view as { symbol?: string }).symbol ?? ''))
+      if (tastycastReason) return `tastycast.${tastycastReason}`
+    }
+    if (view.forecastAcceptance !== undefined && !forecastAcceptance(view.forecastAcceptance, (view as { predictionId?: string | null }).predictionId ?? null)) return 'forecastAcceptance'
+    if (view.forecastCompatibility !== undefined && !forecastCompatibilitySummary(view.forecastCompatibility, (view as { predictionId?: string | null }).predictionId ?? null)) return 'forecastCompatibility'
+    if (view.research !== undefined && !researchReport(view.research)) return 'research'
+    if (view.v4ForecastCenter !== undefined && !v4ForecastCenter(view.v4ForecastCenter, String((view as { symbol?: string }).symbol ?? ''))) return 'v4ForecastCenter'
+    if (view.structureAdvice !== undefined && !structureAdvice(view.structureAdvice, (view as { predictionId?: string | null }).predictionId ?? null)) return 'structureAdvice'
+    if (view.runState !== undefined && !runState(view.runState)) return 'runState'
+    if (view.discoveryUniverse !== undefined && !discoveryUniverse(view.discoveryUniverse)) return 'discoveryUniverse'
+    if (!Array.isArray(view.contracts) || !view.contracts.every(contract)) return 'contracts'
+    if (!Array.isArray(view.spreads) || !view.spreads.every(spread)) return 'spreads'
+    if (view.strategyOpportunities !== undefined
+      && (!Array.isArray(view.strategyOpportunities) || !view.strategyOpportunities.every(strategyOpportunity))) return 'strategyOpportunities'
+    if (!Array.isArray(view.positions) || !view.positions.every(position)) return 'positions'
+    if (!Array.isArray(view.movers) || !view.movers.every(mover)) return 'movers'
+    if (view.waveTrader !== undefined && !waveTrader(view.waveTrader, String((view as { symbol?: string }).symbol ?? ''))) return 'waveTrader'
+    return 'top-level-or-cross-field'
+  }
+  return null
 }
 
 function isAuthoritativeView(value: unknown): value is PredictiveTradeView {
@@ -328,8 +453,12 @@ function waveChart(value: unknown, expectedSymbol: string): boolean {
 }
 
 function controlPlane(value: unknown): boolean {
+  return controlPlaneBreakReason(value) === null
+}
+
+function controlPlaneBreakReason(value: unknown): string | null {
   if (!record(value) || !record(value.engine) || !record(value.policy)
-    || !record(value.funnel) || !record(value.operator)) return false
+    || !record(value.funnel) || !record(value.operator)) return 'record'
   const engine = value.engine
   const policy = value.policy
   const funnel = value.funnel
@@ -342,8 +471,18 @@ function controlPlane(value: unknown): boolean {
     'positionVersion',
   ]
   const funnelNumbers = ['forecastAccepted', 'forecastRejected', 'optionEvaluations', 'selected', 'filled', 'open', 'closed']
-  if (!simExecutionShape(policy.simExecution)) return false
-  return value.schemaVersion === 1
+  if (!simExecutionShape(policy.simExecution)) return 'simExecution'
+  if (policy.compiledSimExecution !== undefined && !simExecutionShape(policy.compiledSimExecution)) return 'compiledSimExecution'
+  if (!forecastTrade(policy.forecastTrade)) return 'forecastTrade'
+  if (!forecastTrade(policy.compiledForecastTrade)) return 'compiledForecastTrade'
+  if (!overlay(policy.overlay)) return 'overlay'
+  if (!teacher(value.teacher)) return 'teacher'
+  if (!compatibilityPopulation(value.compatibilityCounterfactualPopulation)) return 'compatibilityPopulation'
+  if (!admissionExplorationPopulation(value.admissionExplorationPopulation)) return 'admissionExploration'
+  if (!fastEntry(value.fastEntry)) return 'fastEntry'
+  if (value.sensor !== undefined && !sensorHeader(value.sensor)) return 'sensor'
+  if (value.flightControl !== undefined && !flightControl(value.flightControl)) return 'flightControl'
+  const ok = value.schemaVersion === 1
     && nonEmpty(value.runId)
     && validTimestamp(value.generatedAt)
     && engineStates.has(String(engine.state))
@@ -353,15 +492,7 @@ function controlPlane(value: unknown): boolean {
     && typeof engine.newEntriesPaused === 'boolean'
     && brokerWriteCapabilities.has(String(engine.brokerWriteCapability))
     && policyKeys.every((key) => nonEmpty(policy[key]))
-    && (policy.compiledSimExecution === undefined || simExecutionShape(policy.compiledSimExecution))
     && (policy.forecastTradeVersion === undefined || nonEmpty(policy.forecastTradeVersion))
-    && forecastTrade(policy.forecastTrade)
-    && forecastTrade(policy.compiledForecastTrade)
-    && overlay(policy.overlay)
-    && teacher(value.teacher)
-    && compatibilityPopulation(value.compatibilityCounterfactualPopulation)
-    && admissionExplorationPopulation(value.admissionExplorationPopulation)
-    && fastEntry(value.fastEntry)
     && funnelNumbers.every((key) => Number.isInteger(funnel[key]) && Number(funnel[key]) >= 0)
     && record(funnel.rejectionReasons)
     && Object.values(funnel.rejectionReasons).every((item) => Number.isInteger(item) && Number(item) >= 0)
@@ -381,6 +512,75 @@ function controlPlane(value: unknown): boolean {
     && operator.supportedCommands.every(nonEmpty)
     && (operator.authority === 'READ_ONLY' || operator.authority === 'AUDITED_SIM_OPERATIONS')
     && nonEmptyOrNull(operator.endpoint)
+  return ok ? null : 'contract'
+}
+
+function flightControl(value: unknown): boolean {
+  if (!record(value) || !record(value.activeProfile) || !record(value.commandedProfile)
+    || !record(value.activeProfile.setpoints) || !record(value.commandedProfile.setpoints)) return false
+  const safety = new Set(['NOMINAL', 'DEGRADED', 'HALT', 'RECOVERY'])
+  const mission = new Set(['STANDBY', 'SEARCH', 'TREND_ATTACK', 'RANGE_HARVEST', 'LONG_CONVEXITY', 'MANAGE_ONLY'])
+  const authority = new Set(['ADVISORY', 'BOUNDED_SIM'])
+  const intent = new Set(['CAPITAL_PRESERVATION', 'BALANCED', 'OPPORTUNITY_CAPTURE', 'RESEARCH'])
+  const styles = new Set(['DISABLED', 'RESTING_LIMIT', 'BOUNDED_MARKETABLE_LIMIT'])
+  const setpoints = value.activeProfile.setpoints
+  return value.schemaVersion === 1
+    && nonEmpty(value.policyVersion)
+    && authority.has(String(value.authority))
+    && intent.has(String(value.operatorIntent))
+    && validTimestamp(value.observedAt)
+    && safety.has(String(value.safetyMode))
+    && safety.has(String(value.commandedSafetyMode))
+    && mission.has(String(value.missionMode))
+    && mission.has(String(value.commandedMissionMode))
+    && nonEmpty(value.activeProfile.profileId)
+    && nonEmpty(value.activeProfile.profileHash)
+    && styles.has(String(setpoints.entryStyle))
+    && finite(setpoints.sizeMultiplier)
+    && Number(setpoints.sizeMultiplier) >= 0 && Number(setpoints.sizeMultiplier) <= 1
+    && finite(setpoints.minimumExpectedPnl) && Number(setpoints.minimumExpectedPnl) >= 0
+    && finite(setpoints.minimumReturnOnRisk) && Number(setpoints.minimumReturnOnRisk) >= 0
+    && finite(setpoints.minimumFillProbability)
+    && Array.isArray(setpoints.allowedStrategyFamilies)
+    && setpoints.allowedStrategyFamilies.every(nonEmpty)
+    && typeof value.applied === 'boolean'
+    && typeof value.transitionPending === 'boolean'
+    && Number.isInteger(value.confirmationFrames) && Number(value.confirmationFrames) >= 0
+    && Array.isArray(value.reasonCodes) && value.reasonCodes.every(nonEmpty)
+    && nonEmpty(value.nextCondition)
+    && Array.isArray(value.interlocks)
+    && Array.isArray(value.recentTransitions)
+    && value.brokerWriteCapability === 'NONE'
+}
+
+function sensorHeader(value: unknown): boolean {
+  if (!record(value) || !record(value.evidence)) return false
+  const evidence = value.evidence
+  const tags = new Set(['REAL', 'PROXY', 'MISSING'])
+  const evidenceKeys = [
+    'ivRank', 'ivMinusHv', 'liquidity', 'earnings', 'macro',
+    'dailyTrend', 'momentumAtr', 'indexContext', 'vix', 'tradability',
+  ]
+  return nonEmpty(value.version)
+    && nonEmpty(value.selectorVersion)
+    && nonEmpty(value.symbol)
+    && validTimestamp(value.asOf)
+    && (value.metricsCachedAt === null || validTimestamp(value.metricsCachedAt))
+    && typeof value.metricsFresh === 'boolean'
+    && nonEmpty(value.direction)
+    && finite(value.directionScore)
+    && nonEmpty(value.volLevel)
+    && nonEmpty(value.volTrend)
+    && nonEmpty(value.event)
+    && typeof value.tradable === 'boolean'
+    && typeof value.shock === 'boolean'
+    && finite(value.sizeMult)
+    && typeof value.noTrade === 'boolean'
+    && (value.primaryTemplateId === null || nonEmpty(value.primaryTemplateId))
+    && (value.alternateTemplateId === null || nonEmpty(value.alternateTemplateId))
+    && evidenceKeys.every((key) => tags.has(String(evidence[key])))
+    && Array.isArray(value.reasons)
+    && value.reasons.every(nonEmpty)
 }
 
 function fastEntry(value: unknown): boolean {
@@ -388,6 +588,7 @@ function fastEntry(value: unknown): boolean {
   if (!record(value)
     || !nonEmpty(value.runtimeVersion)
     || !['SIM_LEARNING_ACTIVE', 'QUALIFIED_SIM_ACTIVE'].includes(String(value.activationState))
+    || (value.auditMode !== undefined && !['RAM_JOURNAL', 'DISCARD_AFTER_DECISION'].includes(String(value.auditMode)))
     || !nonEmpty(value.authority)
     || !Array.isArray(value.oiLandscapeSymbols)
     || !value.oiLandscapeSymbols.every(nonEmpty)
@@ -540,7 +741,17 @@ function overlay(value: unknown): boolean {
     && (value.appliedAt === undefined || validTimestamp(value.appliedAt))
     && (value.commandId === undefined || nonEmpty(value.commandId))
     && (value.reason === undefined || nonEmpty(value.reason))
-    && (value.fields === undefined || (record(value.fields) && forecastTrade(value.fields.forecastTrade)))
+    && (value.fields === undefined || overlayFields(value.fields))
+}
+
+function overlayFields(value: unknown): boolean {
+  if (!record(value)) return false
+  if (value.forecastTrade === undefined) return true
+  if (!record(value.forecastTrade)) return false
+  const trade = value.forecastTrade
+  if (trade.ranking !== undefined) return forecastTrade(trade)
+  return trade.invalidationGraceSeconds === undefined
+    || (Number.isInteger(trade.invalidationGraceSeconds) && Number(trade.invalidationGraceSeconds) >= 0)
 }
 
 function compatibilityPopulation(value: unknown): boolean {
@@ -558,7 +769,50 @@ function admissionExplorationPopulation(value: unknown): boolean {
   return compatibilityPopulation(value)
     && record(value)
     && Number.isInteger(value.censored) && Number(value.censored) >= 0
-    && ['SHADOW_ONLY_COLLECTING_EVIDENCE', 'REVIEW_ELIGIBLE', 'RETIRED_LEGACY_ADMISSION_RESEARCH_ONLY'].includes(String(value.promotionState))
+    && (value.trigger === undefined || nonEmpty(value.trigger))
+    && (value.maximumOpenOrPending === undefined || (Number.isInteger(value.maximumOpenOrPending) && Number(value.maximumOpenOrPending) > 0))
+    && (value.maximumCandidatesPerFrame === undefined || (Number.isInteger(value.maximumCandidatesPerFrame) && Number(value.maximumCandidatesPerFrame) > 0))
+    && (value.maximumPairsPerFrame === undefined || (Number.isInteger(value.maximumPairsPerFrame) && Number(value.maximumPairsPerFrame) > 0))
+    && (value.maximumCellsPerLayer === undefined || (Number.isInteger(value.maximumCellsPerLayer) && Number(value.maximumCellsPerLayer) > 0))
+    && (value.checkpointHorizonsSeconds === undefined || (Array.isArray(value.checkpointHorizonsSeconds)
+      && value.checkpointHorizonsSeconds.length > 0
+      && value.checkpointHorizonsSeconds.every((item) => Number.isInteger(item) && Number(item) > 0)))
+    && (value.pairsSubmitted === undefined || (Number.isInteger(value.pairsSubmitted) && Number(value.pairsSubmitted) >= 0))
+    && (value.pairsFilled === undefined || (Number.isInteger(value.pairsFilled) && Number(value.pairsFilled) >= 0))
+    && (value.pendingPairFragments === undefined || (Number.isInteger(value.pendingPairFragments) && Number(value.pendingPairFragments) >= 0))
+    && (value.rawOutcomesPersisted === undefined || (Number.isInteger(value.rawOutcomesPersisted) && Number(value.rawOutcomesPersisted) >= 0))
+    && (value.onlineLearner === undefined || onlineExplorationLearner(value.onlineLearner))
+    && ['SHADOW_ONLY_COLLECTING_EVIDENCE', 'REVIEW_ELIGIBLE', 'RETIRED_LEGACY_ADMISSION_RESEARCH_ONLY', 'RAM_ONLY_RESEARCH_NO_EXECUTION_AUTHORITY'].includes(String(value.promotionState))
+}
+
+function onlineExplorationLearner(value: unknown): boolean {
+  if (!record(value) || !record(value.cells)) return false
+  const counts = ['completed', 'wins', 'losses', 'breakeven']
+  const pairCounts = ['pairsCompleted', 'pairCheckpointsCompleted', 'checkpointOutcomesDiscarded', 'primaryProfitable', 'mirrorProfitable', 'bothProfitable', 'bothLost', 'neitherProfitable', 'primaryRelativeWins', 'mirrorRelativeWins', 'relativeTies']
+  const pairCellCounts = ['completed', 'primaryProfitable', 'mirrorProfitable', 'bothProfitable', 'bothLost', 'neitherProfitable', 'primaryRelativeWins', 'mirrorRelativeWins', 'relativeTies']
+  return Number.isInteger(value.schemaVersion) && Number(value.schemaVersion) > 0
+    && nonEmpty(value.policyVersion)
+    && nonEmpty(value.authority)
+    && Number.isInteger(value.rawOutcomesDiscarded) && Number(value.rawOutcomesDiscarded) >= 0
+    && pairCounts.every((key) => value[key] === undefined || (Number.isInteger(value[key]) && Number(value[key]) >= 0))
+    && Object.values(value.cells).every((cell) => record(cell)
+      && counts.every((key) => Number.isInteger(cell[key]) && Number(cell[key]) >= 0)
+      && finite(cell.realizedPnlMicros)
+      && finite(cell.realizedReturnOnRiskSum))
+    && (value.pairCells === undefined || (record(value.pairCells)
+      && Object.values(value.pairCells).every((cell) => record(cell)
+        && pairCellCounts.every((key) => Number.isInteger(cell[key]) && Number(cell[key]) >= 0)
+        && finite(cell.primaryRealizedPnlMicros)
+        && finite(cell.mirrorRealizedPnlMicros)
+        && finite(cell.pairNetPnlMicros))))
+    && (value.hierarchicalCells === undefined || (record(value.hierarchicalCells)
+      && Object.values(value.hierarchicalCells).every((cell) => record(cell)
+        && pairCellCounts.every((key) => Number.isInteger(cell[key]) && Number(cell[key]) >= 0)
+        && finite(cell.primaryRealizedPnlMicros)
+        && finite(cell.mirrorRealizedPnlMicros)
+        && finite(cell.pairNetPnlMicros)
+        && finite(cell.primaryRealizedReturnOnRiskSum)
+        && finite(cell.mirrorRealizedReturnOnRiskSum))))
 }
 
 function forecastAcceptance(value: unknown, predictionId: string | null): boolean {
@@ -648,30 +902,33 @@ function runState(value: unknown): boolean {
 }
 
 function tastycast(value: unknown, expectedSymbol: string): boolean {
-  if (!record(value)) return false
+  return tastycastBreakReason(value, expectedSymbol) === null
+}
+
+function tastycastBreakReason(value: unknown, expectedSymbol: string): string | null {
+  if (!record(value)) return 'record'
   const regimes = new Set(['TREND_UP', 'TREND_DOWN', 'MEAN_REVERTING', 'HIGH_VOLATILITY', 'LOW_VOLATILITY', 'EVENT_SHOCK', 'CHOP'])
   const qualities = new Set(['HIGH', 'MEDIUM', 'LOW', 'ABSTAIN'])
-  if (!nonEmpty(value.forecastId)
-    || value.symbol !== expectedSymbol
-    || !validTimestamp(value.decisionTimestamp)
-    || !nonEmpty(value.sourceSnapshotId)
-    || !validTimestamp(value.sourcePriceTimestamp)
-    || !finite(value.sourcePrice) || value.sourcePrice <= 0
-    || !nonnegativeInteger(value.sourceSampleCount)
-    || !finite(value.sourceAgeMs) || value.sourceAgeMs < 0
-    || !regimes.has(String(value.regime))
-    || !probability(value.regimeConfidence)
-    || !qualities.has(String(value.quality))
-    || !nonEmpty(value.qualityReason)
-    || !nonEmpty(value.ensembleVersion)
-    || !nonEmpty(value.weightPolicyVersion)
-    || !nonEmpty(value.calibrationVersion)
-    || (value.calibrationSnapshotId !== undefined && !nonEmpty(value.calibrationSnapshotId))
-    || (value.barrierSurface !== undefined && !barrierSurface(value.barrierSurface))
-    || (value.strikeMap !== undefined && (!Array.isArray(value.strikeMap) || !value.strikeMap.every(strikeCrossing)))
-    || !Array.isArray(value.horizons)
-    || value.horizons.length === 0) return false
-  return value.horizons.every((candidate) => {
+  if (!nonEmpty(value.forecastId)) return 'forecastId'
+  if (value.symbol !== expectedSymbol) return 'symbol'
+  if (!validTimestamp(value.decisionTimestamp)) return 'decisionTimestamp'
+  if (!nonEmpty(value.sourceSnapshotId)) return 'sourceSnapshotId'
+  if (!validTimestamp(value.sourcePriceTimestamp)) return 'sourcePriceTimestamp'
+  if (!finite(value.sourcePrice) || value.sourcePrice <= 0) return 'sourcePrice'
+  if (!nonnegativeInteger(value.sourceSampleCount)) return 'sourceSampleCount'
+  if (!finite(value.sourceAgeMs) || value.sourceAgeMs < 0) return 'sourceAgeMs'
+  if (!regimes.has(String(value.regime))) return 'regime'
+  if (!probability(value.regimeConfidence)) return 'regimeConfidence'
+  if (!qualities.has(String(value.quality))) return 'quality'
+  if (!nonEmpty(value.qualityReason)) return 'qualityReason'
+  if (!nonEmpty(value.ensembleVersion)) return 'ensembleVersion'
+  if (!nonEmpty(value.weightPolicyVersion)) return 'weightPolicyVersion'
+  if (!nonEmpty(value.calibrationVersion)) return 'calibrationVersion'
+  if (value.calibrationSnapshotId !== undefined && !nonEmpty(value.calibrationSnapshotId)) return 'calibrationSnapshotId'
+  if (value.barrierSurface !== undefined && !barrierSurface(value.barrierSurface)) return 'barrierSurface'
+  if (value.strikeMap !== undefined && (!Array.isArray(value.strikeMap) || !value.strikeMap.every(strikeCrossing))) return 'strikeMap'
+  if (!Array.isArray(value.horizons) || value.horizons.length === 0) return 'horizons'
+  const horizonOk = value.horizons.every((candidate) => {
     if (!record(candidate)
       || !Number.isInteger(candidate.horizonSeconds) || Number(candidate.horizonSeconds) <= 0
       || !probability(candidate.probabilityUp)
@@ -696,6 +953,7 @@ function tastycast(value: unknown, expectedSymbol: string): boolean {
     }, 0)
     return Number.isFinite(activeWeight) && Math.abs(activeWeight - 1) < 1e-6
   })
+  return horizonOk ? null : 'horizons'
 }
 
 function barrierProbability(value: unknown): boolean {
@@ -1046,7 +1304,7 @@ function researchTrade(value: unknown): value is ResearchTradeView {
     && nonEmpty(trade.candidate_id)
     && nonEmpty(trade.policy_version)
     && Array.isArray(trade.legs)
-    && trade.legs.length === 2
+    && trade.legs.length === structureLegCount(trade.structure)
     && trade.legs.every((leg) => record(leg)
       && nonEmpty(leg.contract_id)
       && (leg.action === 'BUY' || leg.action === 'SELL')
@@ -1117,6 +1375,7 @@ function position(value: unknown): value is PositionView {
     && finiteOrNull(item.targetValue)
     && finiteOrNull(item.stopValue)
     && timestampOrNull(item.exitDeadline)
+    && (item.hardExitDeadline === undefined || timestampOrNull(item.hardExitDeadline))
     && nonnegativeOrNull(item.freshnessMs)
     && nonEmpty(item.status)
     && managerActions.has(item.managerAction)
@@ -1130,7 +1389,9 @@ function position(value: unknown): value is PositionView {
     && nonEmpty(item.predictionId)
     && nonEmpty(item.candidateId)
     && (item.legs === undefined
-      || (Array.isArray(item.legs) && item.legs.length === 2 && item.legs.every(positionLeg)))
+      || (Array.isArray(item.legs)
+        && item.legs.length === structureLegCount(item.structure)
+        && item.legs.every(positionLeg)))
     && (item.markHistory === undefined
       || (Array.isArray(item.markHistory)
         && item.markHistory.length <= 240
@@ -1193,6 +1454,7 @@ function positionLeg(value: unknown): value is SpreadLegView {
     && leg.strike > 0
     && Number.isInteger(leg.quantity)
     && leg.quantity > 0
+    && optionalFiniteOrNull(leg.liquidationValue)
 }
 
 function orderedTimestamps(values: string[]): boolean {
@@ -1293,7 +1555,7 @@ function strategyOpportunity(value: unknown): value is StrategyOpportunityView {
   const item = value as unknown as StrategyOpportunityView
   const isSingle = item.kind === 'LONG_CALL' || item.kind === 'LONG_PUT'
   const legsValid = Array.isArray(item.legs)
-    && item.legs.length === (isSingle ? 1 : 2)
+    && item.legs.length === (isSingle ? 1 : structureLegCount(item.kind))
     && item.legs.every((leg) => record(leg)
       && nonEmpty(leg.contractId)
       && (leg.action === 'BUY' || leg.action === 'SELL')
@@ -1328,8 +1590,31 @@ function strategyOpportunity(value: unknown): value is StrategyOpportunityView {
     && (item.forecastCompatibility === undefined || forecastCompatibilityEvidence(item.forecastCompatibility, item.candidateId))
     && (item.tradeQualification === undefined || tradeQualification(item.tradeQualification, item))
     && (item.shadowHierarchicalScore === undefined || shadowHierarchicalScore(item.shadowHierarchicalScore))
+    && (item.simLearning === undefined || simLearningOpportunity(item.simLearning))
     && (!isSingle || (item.legs[0].action === 'BUY'
       && item.legs[0].side === (item.kind === 'LONG_CALL' ? 'CALL' : 'PUT')))
+}
+
+function simLearningOpportunity(value: unknown): boolean {
+  if (!record(value)) return false
+  return nonEmpty(value.policyVersion)
+    && value.authority === 'SIM_ONLY_VETO_OR_REWEIGHT_NO_RISK_INCREASE'
+    && typeof value.baselineEligible === 'boolean'
+    && typeof value.enhancedLaneEligible === 'boolean'
+    && new Set([
+      'ALLOW',
+      'ALLOW_REDUCED_CONFIDENCE',
+      'REJECT_DIRECTION_UNCERTAIN',
+      'REJECT_TARGET_UNREACHABLE',
+      'REJECT_INVALIDATION_FIRST',
+      'REJECT_VOLATILITY_SCENARIO',
+      'REJECT_STRUCTURE_PROFILE',
+      'REJECT_AFTER_COST_EDGE',
+    ]).has(String(value.disposition))
+    && Array.isArray(value.reasonCodes)
+    && value.reasonCodes.every(nonEmpty)
+    && (value.structureRecommendationId === null || nonEmpty(value.structureRecommendationId))
+    && (value.structureEvidenceState === null || nonEmpty(value.structureEvidenceState))
 }
 
 function shadowHierarchicalScore(value: unknown): boolean {
@@ -1453,12 +1738,13 @@ function spread(value: unknown): value is SpreadView {
     && validTimestamp(`${item.expiration}T00:00:00Z`)
     && priceEffects.has(item.priceEffect)
     && finite(item.netPrice) && item.netPrice > 0
-    && finite(item.width) && item.width > item.netPrice
+    && finite(item.width) && item.width > 0
     && finite(item.breakeven)
     && finite(item.maxLoss) && item.maxLoss > 0
     && finite(item.maxProfit) && item.maxProfit > 0
     && spreadLeg(item.longLeg, 'BUY')
     && spreadLeg(item.shortLeg, 'SELL')
+    && validSpreadLegs(item)
     && validSpreadLegRelationship(item)
     && probability(item.probabilityTarget)
     && probability(item.probabilityStop)
@@ -1478,11 +1764,23 @@ function spread(value: unknown): value is SpreadView {
     && Array.isArray(item.rankingLabels)
     && item.rankingLabels.every((label) => nonEmpty(label) && spreadRankingLabels.has(label))
     && unique(item.rankingLabels)
+    && optionalPlaybook(item.playbook)
     && nonEmpty(item.versions.generator)
     && nonEmpty(item.versions.costPolicy)
     && nonEmpty(item.versions.scenarioSet)
     && nonEmpty(item.versions.exitPolicy)
     && nonEmpty(item.versions.rankingPolicy)
+}
+
+function optionalPlaybook(value: SpreadView['playbook'] | unknown): boolean {
+  if (value === undefined) return true
+  if (!record(value)) return false
+  return nonEmpty(value.templateId)
+    && nonEmpty(value.name)
+    && (value.horizon === 'INTRADAY' || value.horizon === 'SWING')
+    && typeof value.useWhen === 'string'
+    && typeof value.entry === 'string'
+    && typeof value.exit === 'string'
 }
 
 function spreadLeg(value: unknown, action: 'BUY' | 'SELL'): value is SpreadLegView {
@@ -1495,19 +1793,54 @@ function spreadLeg(value: unknown, action: 'BUY' | 'SELL'): value is SpreadLegVi
     && Number.isInteger(leg.quantity) && leg.quantity > 0
 }
 
+function validSpreadLegs(item: SpreadView): boolean {
+  if (!item.legs || item.legs.length === 0) return true
+  return item.legs.every((leg) => spreadLeg(leg, leg.action))
+    && item.legs.some((leg) => leg.action === 'BUY')
+    && item.legs.some((leg) => leg.action === 'SELL')
+}
+
 function validSpreadLegRelationship(item: SpreadView): boolean {
-  if (item.longLeg.side !== item.shortLeg.side || item.longLeg.contractId === item.shortLeg.contractId) return false
-  if (item.longLeg.quantity !== item.shortLeg.quantity) return false
   switch (item.kind) {
     case 'BULL_CALL_DEBIT':
-      return item.priceEffect === 'DEBIT' && item.longLeg.side === 'CALL' && item.longLeg.strike < item.shortLeg.strike
+      return item.priceEffect === 'DEBIT' && item.longLeg.side === 'CALL' && item.shortLeg.side === 'CALL' && item.longLeg.strike < item.shortLeg.strike && item.width > item.netPrice
     case 'BEAR_CALL_CREDIT':
-      return item.priceEffect === 'CREDIT' && item.longLeg.side === 'CALL' && item.longLeg.strike > item.shortLeg.strike
+      return item.priceEffect === 'CREDIT' && item.longLeg.side === 'CALL' && item.shortLeg.side === 'CALL' && item.longLeg.strike > item.shortLeg.strike && item.width > item.netPrice
     case 'BEAR_PUT_DEBIT':
-      return item.priceEffect === 'DEBIT' && item.longLeg.side === 'PUT' && item.longLeg.strike > item.shortLeg.strike
+      return item.priceEffect === 'DEBIT' && item.longLeg.side === 'PUT' && item.shortLeg.side === 'PUT' && item.longLeg.strike > item.shortLeg.strike && item.width > item.netPrice
     case 'BULL_PUT_CREDIT':
-      return item.priceEffect === 'CREDIT' && item.longLeg.side === 'PUT' && item.longLeg.strike < item.shortLeg.strike
+      return item.priceEffect === 'CREDIT' && item.longLeg.side === 'PUT' && item.shortLeg.side === 'PUT' && item.longLeg.strike < item.shortLeg.strike && item.width > item.netPrice
+    case 'CALL_CALENDAR_DEBIT':
+      return item.priceEffect === 'DEBIT' && item.longLeg.side === 'CALL' && item.shortLeg.side === 'CALL' && item.longLeg.strike === item.shortLeg.strike
+    case 'PUT_CALENDAR_DEBIT':
+      return item.priceEffect === 'DEBIT' && item.longLeg.side === 'PUT' && item.shortLeg.side === 'PUT' && item.longLeg.strike === item.shortLeg.strike
+    case 'IRON_CONDOR':
+    case 'IRON_BUTTERFLY':
+      return validIronPackage(item)
+    case 'CALL_BUTTERFLY':
+      return validButterfly(item, 'CALL')
+    case 'PUT_BUTTERFLY':
+      return validButterfly(item, 'PUT')
   }
+}
+
+function validIronPackage(item: SpreadView): boolean {
+  const legs = item.legs && item.legs.length > 0 ? item.legs : [item.longLeg, item.shortLeg]
+  if (item.priceEffect !== 'CREDIT' || legs.length !== 4) return false
+  const longPuts = legs.filter((leg) => leg.action === 'BUY' && leg.side === 'PUT')
+  const shortPuts = legs.filter((leg) => leg.action === 'SELL' && leg.side === 'PUT')
+  const shortCalls = legs.filter((leg) => leg.action === 'SELL' && leg.side === 'CALL')
+  const longCalls = legs.filter((leg) => leg.action === 'BUY' && leg.side === 'CALL')
+  if (longPuts.length !== 1 || shortPuts.length !== 1 || shortCalls.length !== 1 || longCalls.length !== 1) return false
+  return longPuts[0].strike < shortPuts[0].strike && shortPuts[0].strike <= shortCalls[0].strike && shortCalls[0].strike < longCalls[0].strike
+}
+
+function validButterfly(item: SpreadView, side: 'CALL' | 'PUT'): boolean {
+  const legs = item.legs && item.legs.length > 0 ? item.legs : [item.longLeg, item.shortLeg]
+  if (item.priceEffect !== 'DEBIT' || legs.length !== 3) return false
+  const longs = legs.filter((leg) => leg.action === 'BUY' && leg.side === side)
+  const shorts = legs.filter((leg) => leg.action === 'SELL' && leg.side === side)
+  return longs.length === 2 && shorts.length === 1 && shorts[0].quantity === 2
 }
 
 function pnlForecastPoint(value: unknown): value is PnlForecastPoint {

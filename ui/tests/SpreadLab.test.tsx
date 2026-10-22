@@ -16,11 +16,11 @@ describe('defined-risk Spread Lab', () => {
     render(<SpreadLab view={authoritativeSpreadTestView()} />)
 
     expect(screen.getByText('Distribution evidence · not an order')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Select spread 185.0C by 190.0C' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Select spread BUY 185.0C / SELL 190.0C' })).toBeInTheDocument()
     expect(screen.getByText('Directional path events')).toBeInTheDocument()
     expect(screen.getByRole('img', { name: /payoff zones over the underlying forecast/i })).toBeInTheDocument()
 
-    await user.click(screen.getByRole('button', { name: 'Select spread 182.5C by 187.5C' }))
+    await user.click(screen.getByRole('button', { name: 'Select spread BUY 182.5C / SELL 187.5C' }))
     expect(screen.getByText('BEST DIRECTIONAL EDGE')).toBeInTheDocument()
   })
 })

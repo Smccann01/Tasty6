@@ -2,7 +2,7 @@
 
 **State:** implemented instrumentation and bounded optimizations; partial retained-journal proof;
 complete-session acceptance remains open.  
-**As of:** 2026-09-17  
+**As of:** 2026-09-29
 **Authority:** engineering telemetry only. Nothing in this release grants model validation, setup
 promotion, LIVE context, or broker-write capability.
 
@@ -175,6 +175,25 @@ contain local state. The read-only projection server merges shared fields before
 delivering a symbol view. This keeps the public browser contract unchanged while preventing the
 same global ledger from being rewritten once per published symbol. The server still coalesces
 identical content before SSE.
+
+The SSE loop always waits between authority checks. Repeated authority failures use bounded
+exponential backoff (up to 16 times the configured interval), preventing a missing symbol or
+invalid context from becoming a tight error loop. When the browser intentionally falls back to a
+recorded per-symbol view, it closes that symbol's live stream instead of continuing requests that
+cannot produce a live projection.
+
+Production UI builds do not copy the session-generated `public/views` archive. They contain only
+the explicit replay seed plus compiled application assets; the development server can still expose
+local recorded symbol views for investigation.
+
+## Compressed fast-magazine evidence
+
+Warm fast-wave magazine snapshots remain append-only and byte-reconstructable, but are written as
+`FAST_WAVE_MAGAZINE_ZSTD_V1` events. Each event contains versioned codec metadata, generation and
+authority fields, population counts, compressed and uncompressed lengths, the SHA-256 of the
+canonical uncompressed JSON, and its zstd payload encoded as base64. Tests prove lossless recovery
+and fail closed on integrity mismatch. Fast decisions and decision traces retain their existing
+independent journal records.
 
 ## Position availability telemetry
 

@@ -6,10 +6,73 @@ import { Cockpit } from '../src/components/Cockpit'
 import { controlPlaneTestView, marketOnlyTestView } from './support/authoritativeView'
 
 describe('Cockpit', () => {
+  it('renders the active fly-by-wire mode and bounded setpoints', () => {
+    const control = controlPlaneTestView()
+    const view = marketOnlyTestView()
+    view.controlPlane = control
+    expect(parseAuthoritativeView(view).controlPlane?.flightControl?.missionMode).toBe('TREND_ATTACK')
+    render(<Cockpit control={control} positions={[]} onClose={() => undefined} />)
+    expect(screen.getByLabelText('Fly-by-wire mode')).toHaveTextContent('TREND ATTACK')
+    expect(screen.getByText('Fly-by-wire flight director')).toBeInTheDocument()
+    expect(screen.getByText('EXECUTE BEST QUALIFIED CANDIDATE')).toBeInTheDocument()
+    expect(screen.getAllByText(/broker write capability NONE/).length).toBeGreaterThan(0)
+  })
+
+  it('keeps volatility evidence available when control-plane evidence is unavailable', () => {
+    render(<Cockpit positions={[]} symbol="SPY" onClose={() => undefined} />)
+
+    expect(screen.getByText('Control-plane evidence unavailable')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Load volatility evidence' })).toBeInTheDocument()
+  })
+
   it('shows an empty state when the producer has no control plane', () => {
     render(<Cockpit positions={[]} onClose={() => undefined} />)
     expect(screen.getByText('Instruments unavailable')).toBeInTheDocument()
     expect(screen.getByText(/Control-plane evidence unavailable/)).toBeInTheDocument()
+  })
+
+  it('renders sensor provenance tags in the cockpit header', () => {
+    const control = controlPlaneTestView()
+    control.sensor = {
+      version: 'TASTY6_MARKET_SENSOR_V2',
+      selectorVersion: 'TASTY6_STRATEGY_SELECTOR_V2_DEFINED_RISK',
+      symbol: 'SPY',
+      asOf: '2026-09-21T16:00:00Z',
+      metricsCachedAt: '2026-09-21T15:58:00Z',
+      metricsFresh: true,
+      direction: 'Neutral',
+      directionScore: 4,
+      volLevel: 'High',
+      volTrend: 'Rich',
+      event: 'None',
+      tradable: true,
+      shock: false,
+      sizeMult: 1,
+      noTrade: false,
+      primaryTemplateId: 'IRON_CONDOR_INTRADAY',
+      alternateTemplateId: 'IRON_BUTTERFLY_INTRADAY',
+      evidence: {
+        ivRank: 'REAL',
+        ivMinusHv: 'REAL',
+        liquidity: 'REAL',
+        earnings: 'REAL',
+        macro: 'REAL',
+        dailyTrend: 'PROXY',
+        momentumAtr: 'MISSING',
+        indexContext: 'REAL',
+        vix: 'REAL',
+        tradability: 'REAL',
+      },
+      reasons: ['SELECT_IRON_CONDOR_INTRADAY'],
+    }
+    const view = marketOnlyTestView()
+    view.controlPlane = control
+    expect(parseAuthoritativeView(view).controlPlane?.sensor?.primaryTemplateId).toBe('IRON_CONDOR_INTRADAY')
+    render(<Cockpit control={control} positions={[]} onClose={() => undefined} />)
+    expect(screen.getByLabelText('Market sensor')).toBeInTheDocument()
+    expect(screen.getByText('IV REAL')).toBeInTheDocument()
+    expect(screen.getByText('DAILY PROXY')).toBeInTheDocument()
+    expect(screen.getAllByText('IRON_CONDOR_INTRADAY').length).toBeGreaterThan(0)
   })
 
   it('renders published forecast-trade knobs and keeps commands reason-gated', async () => {
@@ -23,6 +86,80 @@ describe('Cockpit', () => {
     expect(pause).toBeDisabled()
     await user.type(screen.getByPlaceholderText('Required audit reason'), 'tune session')
     expect(pause).toBeEnabled()
+  })
+
+  it('loads volatility evidence without changing cockpit authority', async () => {
+    const user = userEvent.setup()
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        schemaVersion: 1,
+        authority: 'REPLAY_SHADOW_SIM_ONLY_NO_BROKER_WRITE_AUTHORITY',
+        surface: {
+          underlying_symbol: 'SPY',
+          observed_at: '2026-09-29T15:00:00Z',
+          authority: 'HEALTHY_RESEARCH',
+          expiries: [{ expiry: '2026-10-16', weighted_rmse_total_variance: 0.001, fitted_point_count: 12, authority: 'HEALTHY_RESEARCH' }],
+        },
+        volatilityState: {
+          implied_annualized_variance: 0.04,
+          expected_realized_annualized_variance: 0.025,
+          raw_vrp: 0.015,
+          vrp_star: 0.009,
+          volatility_of_volatility: 0.02,
+          jump_score: 0.1,
+          hedge_penalty: 0.001,
+          reason_codes: [],
+        },
+        variancePermission: {
+          allow_short_variance: true,
+          allow_long_variance: false,
+          regime: 'LONG_G_STABLE',
+          stress: false,
+          reason_codes: ['LONG_VARIANCE_NOT_CHEAP'],
+        },
+        strategyExpression: { expression: 'DEFINED_RISK_SHORT_VARIANCE', forecast_bias: 'NEUTRAL', reason_codes: [] },
+        shadowHedge: null,
+        attribution: null,
+        projectionStatus: { ageSeconds: 3, stale: false, authority: 'READ_ONLY_VOLATILITY_PROJECTION_NO_EXECUTION_AUTHORITY' },
+      }),
+      text: async () => '',
+    } as Response)
+    render(<Cockpit control={controlPlaneTestView()} positions={[]} symbol="SPY" onClose={() => undefined} />)
+    await user.click(screen.getByRole('button', { name: 'Load volatility evidence' }))
+    expect(await screen.findByText('ALLOW / BLOCK')).toBeInTheDocument()
+    expect(screen.getByText('DEFINED RISK SHORT VARIANCE · NEUTRAL')).toBeInTheDocument()
+    expect(fetchSpy).toHaveBeenCalledWith('/projection-api/volatility?symbol=SPY', expect.objectContaining({ cache: 'no-store' }))
+    fetchSpy.mockRestore()
+  })
+
+  it('shows live volatility warmup instead of presenting an older report as current', async () => {
+    const user = userEvent.setup()
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: false,
+      status: 425,
+      json: async () => ({
+        schemaVersion: 1,
+        authority: 'READ_ONLY_VOLATILITY_PIPELINE_NO_EXECUTION_AUTHORITY',
+        pipelineStatus: {
+          schemaVersion: 1,
+          status: 'WARMING',
+          detail: 'insufficient causal surface history',
+          session: 'volatility-shadow-test-SPY',
+          checkedAt: '2026-09-29T18:10:00Z',
+          attempts: 6,
+          published: 0,
+          authority: 'REPLAY_SHADOW_SIM_ONLY_NO_BROKER_WRITE_AUTHORITY',
+          brokerWriteCapability: 'NONE',
+        },
+      }),
+    } as Response)
+    render(<Cockpit control={controlPlaneTestView()} positions={[]} symbol="SPY" onClose={() => undefined} />)
+    await user.click(screen.getByRole('button', { name: 'Load volatility evidence' }))
+    expect(await screen.findByRole('heading', { name: 'Volatility intelligence · warming' })).toBeInTheDocument()
+    expect(screen.getByText('WARMING · attempt 6')).toBeInTheDocument()
+    expect(screen.getAllByText(/broker write capability NONE/).length).toBeGreaterThan(0)
+    fetchSpy.mockRestore()
   })
 
   it('accepts optional forecast-trade fields and rejects a malformed overlay', () => {
@@ -93,6 +230,7 @@ describe('Cockpit', () => {
     expect(screen.getAllByText('CACHED VETO CLOSED').length).toBeGreaterThan(0)
     expect(screen.getByText('NON POSITIVE EXPECTED PNL')).toBeInTheDocument()
     expect(screen.getByText('Why no trade? · authoritative decision trace')).toBeInTheDocument()
+    expect(screen.getByRole('columnheader', { name: 'Fill' })).toBeInTheDocument()
     expect(screen.getAllByText('PERSISTENCE NOT MET').length).toBeGreaterThan(0)
     expect(screen.getByText('persistence: 750 / 1,000 ms')).toBeInTheDocument()
   })
@@ -131,7 +269,7 @@ describe('Cockpit', () => {
     const body = JSON.parse(String(fetchSpy.mock.calls[0][1]?.body))
     expect(body.command).toBe('SET_SIM_OVERLAY')
     expect(body.payload.maximumOpenPositions).toBe(5)
-    expect(body.payload.maximumDailySelectedOrders).toBe(12)
+    expect(body.payload.maximumDailySelectedOrders).toBe(10_000)
     expect(body.payload.minimumEntryStopHeadroomReturnOnRisk).toBe(0.05)
     expect(body.payload.forecastTrade.invalidationMarks).toBe(2)
     expect(body.payload.forecastTrade.invalidationGraceSeconds).toBe(90)
@@ -143,6 +281,24 @@ describe('Cockpit', () => {
       liquidity: 0.10,
     })
     expect(screen.getByRole('button', { name: 'Clear overlay' })).toBeDisabled()
+    fetchSpy.mockRestore()
+  })
+
+  it('queues an audited fly-by-wire intent change', async () => {
+    const user = userEvent.setup()
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      text: async () => JSON.stringify({ status: 'QUEUED' }),
+    } as Response)
+    render(<Cockpit control={controlPlaneTestView()} positions={[]} onClose={() => undefined} />)
+    await user.type(screen.getByPlaceholderText('Required audit reason'), 'capture qualified opportunities')
+    await user.selectOptions(screen.getByLabelText('Operator intent'), 'OPPORTUNITY_CAPTURE')
+    await user.click(screen.getByRole('button', { name: 'Apply intent' }))
+    const body = JSON.parse(String(fetchSpy.mock.calls[0][1]?.body))
+    expect(body).toMatchObject({
+      command: 'SET_CONTROL_INTENT',
+      payload: { intent: 'OPPORTUNITY_CAPTURE' },
+    })
     fetchSpy.mockRestore()
   })
 })

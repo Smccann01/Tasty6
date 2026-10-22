@@ -23,10 +23,10 @@ impl Default for FocusPolicy {
             watch_capacity: 20,
             hot_capacity: 5,
             attack_capacity: 3,
-            watch_minimum_score: 40.0,
-            hot_minimum_score: 60.0,
-            attack_minimum_score: 70.0,
-            allocator_version: "FOCUS_ALLOCATOR_DIRECTIONAL_BREAKOUT_V2".to_owned(),
+            watch_minimum_score: 18.0,
+            hot_minimum_score: 22.0,
+            attack_minimum_score: 40.0,
+            allocator_version: "FOCUS_ALLOCATOR_DIRECTIONAL_BREAKOUT_V3".to_owned(),
         }
     }
 }
@@ -53,10 +53,12 @@ pub fn allocate_focus(
             .total_cmp(&left.score)
             .then_with(|| left.symbol.cmp(&right.symbol))
     });
-    let select = |minimum: f64, capacity: usize| {
+    let select = |minimum: f64, capacity: usize, allow_quiet: bool| {
         ranked
             .iter()
-            .filter(|score| score.score >= minimum && score.state != ActionState::Quiet)
+            .filter(|score| {
+                score.score >= minimum && (allow_quiet || score.state != ActionState::Quiet)
+            })
             .take(capacity)
             .map(|score| score.symbol.clone())
             .collect::<Vec<_>>()
@@ -64,10 +66,12 @@ pub fn allocate_focus(
     let watch = select(
         policy.watch_minimum_score,
         policy.watch_capacity.min(MAXIMUM_WATCH_SYMBOLS),
+        true,
     );
     let mut hot = select(
         policy.hot_minimum_score,
         policy.hot_capacity.min(MAXIMUM_HOT_SYMBOLS),
+        false,
     )
     .into_iter()
     .filter(|symbol| watch.contains(symbol))
@@ -81,6 +85,7 @@ pub fn allocate_focus(
     let attack = select(
         policy.attack_minimum_score,
         policy.attack_capacity.min(MAXIMUM_ATTACK_SYMBOLS),
+        false,
     )
     .into_iter()
     .filter(|symbol| hot.contains(symbol))
@@ -125,5 +130,36 @@ mod tests {
         let allocation = allocate_focus(&scores, &BTreeSet::from(["PINNED".to_owned()]), &policy);
         assert_eq!(allocation.attack, vec!["A"]);
         assert!(allocation.hot.contains(&"PINNED".to_owned()));
+    }
+
+    fn quiet_score(symbol: &str, value: f64) -> ActionScore {
+        ActionScore {
+            action_snapshot_id: ActionSnapshotId::derived(symbol),
+            symbol: symbol.to_owned(),
+            observed_at: Utc::now(),
+            score: value,
+            state: ActionState::Quiet,
+            direction_bias: Direction::Up,
+            liquidity_score: 90.0,
+            reason_codes: Vec::new(),
+            scoring_version: "v2".to_owned(),
+            authority: crate::WAVE_AUTHORITY.to_owned(),
+        }
+    }
+
+    #[test]
+    fn quieter_relative_leaders_still_enter_watch() {
+        let allocation = allocate_focus(
+            &[
+                quiet_score("A", 22.0),
+                quiet_score("B", 18.0),
+                quiet_score("C", 5.0),
+            ],
+            &BTreeSet::new(),
+            &FocusPolicy::default(),
+        );
+        assert_eq!(allocation.watch, vec!["A".to_owned(), "B".to_owned()]);
+        assert!(allocation.hot.is_empty());
+        assert!(allocation.attack.is_empty());
     }
 }

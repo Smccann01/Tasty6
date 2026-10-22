@@ -1,7 +1,8 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use tasty6_core::{
-    CandidateEvidenceEvent, DecisionFrameDeclared, EventId, PredictionDispositionEvent,
+    CandidateEvidenceEvent, CandidateVolatilityEvidenceEvent, DecisionFrameDeclared, EventId,
+    PredictionDispositionEvent,
 };
 
 pub struct EvidenceLedger {
@@ -36,6 +37,14 @@ impl EvidenceLedger {
                 event_id TEXT PRIMARY KEY,
                 candidate_id TEXT NOT NULL,
                 prediction_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS candidate_volatility_events (
+                event_id TEXT PRIMARY KEY,
+                candidate_id TEXT NOT NULL,
+                prediction_id TEXT NOT NULL,
+                surface_id TEXT NOT NULL,
+                volatility_state_id TEXT NOT NULL,
                 payload_json TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS checkpoints (
@@ -82,6 +91,50 @@ impl EvidenceLedger {
                 event.candidate_id.to_string(),
                 event.prediction_id.to_string(),
                 payload
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Applies an immutable candidate-to-volatility feature join idempotently.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid evidence, conflicting IDs, serialization, or database failure.
+    pub fn apply_candidate_volatility_event(
+        &self,
+        event: &CandidateVolatilityEvidenceEvent,
+    ) -> Result<(), LedgerError> {
+        event
+            .validate()
+            .map_err(LedgerError::InvalidCandidateVolatilityEvidence)?;
+        let payload = serde_json::to_string(event)?;
+        let existing: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT payload_json FROM candidate_volatility_events WHERE event_id=?1",
+                [event.event_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            return if existing == payload {
+                Ok(())
+            } else {
+                Err(LedgerError::EventConflict(event.event_id))
+            };
+        }
+        self.connection.execute(
+            "INSERT INTO candidate_volatility_events(
+                event_id,candidate_id,prediction_id,surface_id,volatility_state_id,payload_json
+             ) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![
+                event.event_id.to_string(),
+                event.candidate_id.to_string(),
+                event.prediction_id.to_string(),
+                event.surface_id.to_string(),
+                event.volatility_state_id.to_string(),
+                payload,
             ],
         )?;
         Ok(())
@@ -235,6 +288,8 @@ pub enum LedgerError {
     InvalidObservation(#[source] tasty6_core::ObservationError),
     #[error("invalid candidate evidence: {0}")]
     InvalidCandidateEvidence(#[source] tasty6_core::CandidateEvidenceError),
+    #[error("invalid candidate volatility evidence: {0}")]
+    InvalidCandidateVolatilityEvidence(#[source] tasty6_core::CandidateVolatilityEvidenceError),
 }
 
 #[cfg(test)]
@@ -243,7 +298,7 @@ mod tests {
     use chrono::{TimeZone, Utc};
     use tasty6_core::{
         CandidateDisposition, CandidateId, DecisionFrameId, ObservationId, PredictionId, SessionId,
-        SnapshotId,
+        SnapshotId, VariancePermissionId, VolSurfaceId, VolatilityStateId,
     };
     use tempfile::tempdir;
 
@@ -309,5 +364,36 @@ mod tests {
             ledger.apply_candidate_event(&conflict),
             Err(LedgerError::EventConflict(_))
         ));
+    }
+
+    #[test]
+    fn candidate_volatility_join_is_immutable_and_idempotent() {
+        let directory = tempdir().unwrap();
+        let ledger = EvidenceLedger::open(directory.path().join("ledger.sqlite")).unwrap();
+        let event = CandidateVolatilityEvidenceEvent {
+            event_id: EventId::derived("candidate-volatility-event"),
+            candidate_id: CandidateId::derived("candidate"),
+            prediction_id: PredictionId::derived("prediction"),
+            source_snapshot_id: SnapshotId::derived("snapshot"),
+            surface_id: VolSurfaceId::derived("surface"),
+            volatility_state_id: VolatilityStateId::derived("volatility-state"),
+            structure_state_id: None,
+            variance_permission_id: VariancePermissionId::derived("permission"),
+            data_tier: "RETAIL".to_owned(),
+            authority: "SHADOW_ONLY".to_owned(),
+            policy_version: "candidate-volatility-v1".to_owned(),
+            attached_at: Utc.with_ymd_and_hms(2026, 9, 29, 15, 0, 0).unwrap(),
+        };
+        ledger.apply_candidate_volatility_event(&event).unwrap();
+        ledger.apply_candidate_volatility_event(&event).unwrap();
+        let count: i64 = ledger
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM candidate_volatility_events",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
     }
 }

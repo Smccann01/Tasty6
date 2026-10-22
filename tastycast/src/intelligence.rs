@@ -282,7 +282,7 @@ pub fn attach_feature_conditioned_hazard(
     let state = forecast
         .market_state
         .as_ref()
-        .ok_or(TastyCastError::InvalidMarketState)?;
+        .ok_or(TastyCastError::InvalidConditionalHazardModel)?;
     state.validate()?;
     let base = feature_map(state);
     let surface = forecast
@@ -589,7 +589,7 @@ pub fn attach_joint_price_iv_challenger(
     let state = forecast
         .market_state
         .as_ref()
-        .ok_or(TastyCastError::InvalidMarketState)?;
+        .ok_or(TastyCastError::InvalidJointPriceIvModel)?;
     let features = feature_map(state);
     if artifact.schema_version != 1
         || artifact.status != "SHADOW"

@@ -11,7 +11,7 @@ fit or UI appearance.
 |---|---|---|
 | T0 — Truth and safety | Implemented; next-session proof pending | No false calibrated-direction label; no transaction-cost zero-second stop; selector limits visible. |
 | T1 — Bounded runtime | Implemented first reduction; soak pending | Source age p95 <500 ms, projection p95 <50 ms, source-to-UI p95 <1 s, flat RSS. |
-| T2 — Bounded storage | Implemented; first close proof pending | Verified learning precedes compaction; ordinary completed session compact; root ≤12 GiB. |
+| T2 — Bounded storage | Implemented; backlog migration complete | Verified learning precedes compaction; ordinary completed session compact; root ≤4 GiB. |
 | T3 — Forecast skill | Evidence accumulation | Direction Brier skill >5% over baseline, ECE <3%, 80% coverage 77–83%, 50% coverage 47–53%, ≥20 sessions. |
 | T4 — Option distributions | Not promoted | Qualified joint price/IV paths, calibrated path events, p95 <50 ms/symbol. |
 | T5 — Strategy selection | Shadow qualifier implemented; not promoted | ≥500 completed trades, positive 95% expectancy lower bound, PF >1.15, positive at 1.5× costs, and shadow qualification improves admitted expectancy/tail loss on chronological holdout. |

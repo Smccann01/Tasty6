@@ -2,6 +2,64 @@
 
 Acceptance gates are recorded here. A later failure or contract change reopens affected gates.
 
+## 2026-09-30 high-throughput motion-learning SIM
+
+- Added a broker-disabled motion laboratory beside the selective portfolio simulator. Action Hunter
+  `HOT`/`ATTACK` roots can open up to ten balanced one-lot experiments per warm frame across every
+  generated bullish, bearish, credit, debit, and range family, with 128 experiments open or
+  pending at once. Portfolio position, order, loss, and defined-risk budgets remain unchanged.
+- Exploration intentionally admits negative-model-edge controls when quotes are executable. Closed
+  outcomes immediately update compact symbol × regime × structure-profile statistics in RAM;
+  UCB scoring favors untested profiles and then adapts to realized after-cost return. Raw motion
+  trades are discarded and never appended to the counterfactual journal.
+- Confirmed attack roots may preempt an ordinary young option root after two observations. Ordinary
+  hot/watch roots still obey the five-minute residency rule, preserving the anti-churn network
+  bound. Open-position pins retain first priority.
+- The trading chain now defaults to four OTM strikes per side, bounded at eight contracts per root
+  and three roots (24 contracts total), so low-delta shorts retain farther protective wings.
+- Credit construction evaluates complete DTE-applicable playbook alternatives. The zero-DTE row can
+  therefore admit its 5–15 delta structure without borrowing the incompatible 33%-of-width rule
+  from another template.
+- Source freshness is monotonic across out-of-order provider quote, Greek, and summary timestamps,
+  preventing an older event from falsely regressing the live-tail clock.
+- Archived and discarded positions are now removed from the internal position manager as well as
+  the outer runtime maps, closing the duplicate-retention leak that would otherwise grow with a
+  high experiment count.
+- Workspace all-target compilation, options tests, recorder tests, focused session-engine tests,
+  and strict workspace Clippy pass. A regular-session volume and outcome canary is still required
+  before claiming a measured daily experiment count.
+
+## 2026-09-30 RAM-first live SIM operation
+
+- Normal live capture no longer persists raw provider payloads. Frames are normalized in memory
+  and discarded; the transitional normalized bus and every research journal live in tmpfs.
+- The live runner is restricted to SPY for the next canary, disables dynamic mover-option rotation,
+  and caps each complete transient session at 1 GiB. The volatility shadow no longer duplicates the
+  43-underlying mover universe.
+- TastyCast forecast, model-forecast, and outcome journals are disabled in live operation. Matured
+  horizons immediately update conformal, direction, model-skill, and residual state in RAM; only a
+  changed compact learner checkpoint is persisted.
+- Durable evidence is limited to nonempty SIM execution, position, operator, and fly-by-wire
+  journals plus compact status/performance summaries. Broker-write capability remains `NONE`.
+- Both session services enable network and I/O accounting, disable swap, and enforce hard memory
+  ceilings. Morning readiness verifies tmpfs capacity, the learn-then-discard flags, compressed
+  fast-magazine release support, and installed accounting policy.
+- Recorder integrity summaries count accepted provider frames and application payload bytes before
+  parsing, including in discard mode. This provides a bounded-stream volume measurement on hosts
+  where user-systemd cannot expose kernel IP byte counters.
+- A 60-second source-attributed canary accepted 8,439,789 application bytes: 7,721,285 from the
+  one-time SPY option-chain snapshot, 702,888 from one-time optionability validation, and only
+  12,426 from the continuous bounded DXLink stream. Background metrics and daily-bar polling are
+  now restricted to the configured SPY scope; VIX remains the explicit risk context.
+- A 90-second live read-only canary processed 132 normalized events and five forecasts, matured one
+  online outcome, generated no raw or forecast evidence journals, peaked at 2,965,504 transient
+  bytes, removed the entire tmpfs session at shutdown, and retained a 14,433-byte fly-by-wire
+  ledger. The canary remained SIM-only with broker-write capability `NONE`.
+- The post-learning purge removed legacy raw recordings, replay copies, smoke-session evidence,
+  UI history, and the 1.98 GB example database. Persistent `data/` fell from about 11 GB to 9.6 MB;
+  compact calibration, policy/skill artifacts, qualification metadata, and the safety ledger were
+  retained. The root filesystem now has about 93 GB free.
+
 ## 2026-09-26 One-shot loss protection V5
 
 - Every automatic hot-path root entry now requires a fresh opposite-side protection ticket at no
@@ -592,7 +650,7 @@ Acceptance gates are recorded here. A later failure or contract change reopens a
   the scheduled sidecar consumes it across sessions rather than restarting calibration each day.
 - Added `tasty6-storage-controller`. Daily operation retains the current and previous sessions and
   deletes older ordinary sessions only after an exact-session `LEARNING_BUNDLE_VERIFIED` marker.
-  It refuses symlinks/path escapes, protects goldens, and enforces a 12 GiB live-session root.
+  It refuses symlinks/path escapes, protects goldens, and enforces a 4 GiB live-session root.
 - The market runner now checks for 20 GiB free before capture, verifies journals, emits a storage
   report, compiles learning, and then applies retention. Baseline research decisions were reduced
   from five-second to thirty-second cadence; TastyCast remains at fifteen seconds.

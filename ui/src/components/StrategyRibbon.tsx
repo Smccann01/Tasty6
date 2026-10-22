@@ -8,6 +8,12 @@ const families: Array<[StrategyOpportunityView['kind'], string]> = [
   ['BULL_PUT_CREDIT', 'Bull put credit'],
   ['BEAR_PUT_DEBIT', 'Bear put debit'],
   ['BEAR_CALL_CREDIT', 'Bear call credit'],
+  ['CALL_CALENDAR_DEBIT', 'Call calendar'],
+  ['PUT_CALENDAR_DEBIT', 'Put calendar'],
+  ['IRON_CONDOR', 'Iron condor'],
+  ['IRON_BUTTERFLY', 'Iron butterfly'],
+  ['CALL_BUTTERFLY', 'Call butterfly'],
+  ['PUT_BUTTERFLY', 'Put butterfly'],
 ] as const
 
 const kindLabels: Record<StrategyOpportunityView['kind'], string> = {
@@ -17,6 +23,12 @@ const kindLabels: Record<StrategyOpportunityView['kind'], string> = {
   BULL_PUT_CREDIT: 'Bull put credit',
   BEAR_PUT_DEBIT: 'Bear put debit',
   BEAR_CALL_CREDIT: 'Bear call credit',
+  CALL_CALENDAR_DEBIT: 'Call calendar',
+  PUT_CALENDAR_DEBIT: 'Put calendar',
+  IRON_CONDOR: 'Iron condor',
+  IRON_BUTTERFLY: 'Iron butterfly',
+  CALL_BUTTERFLY: 'Call butterfly',
+  PUT_BUTTERFLY: 'Put butterfly',
 }
 
 const money = (value: number) => `${value < 0 ? '−' : ''}$${Math.abs(value).toFixed(0)}`
@@ -99,7 +111,7 @@ export function StrategyRibbon({
                   </td>
                   <td><strong>{legLabel(opportunity)}</strong><small>{opportunity.expiration}</small></td>
                   <td>{opportunity.tradeQualification
-                    ? <><span className={`qualification-chip qualification-${opportunity.tradeQualification.disposition.toLowerCase().replace('_', '-')}`} title={opportunity.tradeQualification.reasonCodes.join(' · ')}>{qualificationLabel(opportunity.tradeQualification.disposition)} · {(opportunity.tradeQualification.overallScore * 100).toFixed(0)}</span>{opportunity.shadowHierarchicalScore && <small title="Forecast → barrier → economics → execution; shadow evidence only">Hierarchy {(opportunity.shadowHierarchicalScore.total * 100).toFixed(0)}</small>}</>
+                    ? <><span className={`qualification-chip qualification-${opportunity.tradeQualification.disposition.toLowerCase().replace('_', '-')}`} title={opportunity.tradeQualification.reasonCodes.join(' · ')}>{qualificationLabel(opportunity.tradeQualification.disposition)} · {(opportunity.tradeQualification.overallScore * 100).toFixed(0)}</span>{opportunity.shadowHierarchicalScore && <small title="Forecast → barrier → economics → execution; shadow evidence only">Hierarchy {(opportunity.shadowHierarchicalScore.total * 100).toFixed(0)}</small>}{opportunity.simLearning && <small title={opportunity.simLearning.reasonCodes.join(' · ')}>Enhanced SIM: {opportunity.simLearning.enhancedLaneEligible ? 'allow' : opportunity.simLearning.disposition.replaceAll('_', ' ').toLowerCase()}</small>}</>
                     : '—'}</td>
                   <td>{opportunity.forecastCompatibility
                     ? <span className={`forecast-fit fit-${opportunity.forecastCompatibility.fit.toLowerCase()}`} title={opportunity.forecastCompatibility.reasonCodes.join(' · ')}>{opportunity.forecastCompatibility.fit} · {opportunity.forecastCompatibility.gateMode}</span>

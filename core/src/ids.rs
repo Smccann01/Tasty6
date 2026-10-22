@@ -89,6 +89,12 @@ canonical_id!(StagedCandidateId);
 canonical_id!(ArmedTicketId);
 canonical_id!(HotTriggerId);
 canonical_id!(FireDecisionId);
+canonical_id!(VolSurfaceId);
+canonical_id!(VolatilityStateId);
+canonical_id!(StructureStateId);
+canonical_id!(VariancePermissionId);
+canonical_id!(HedgeIntentId);
+canonical_id!(VolAttributionId);
 
 #[cfg(test)]
 mod tests {

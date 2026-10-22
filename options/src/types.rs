@@ -29,6 +29,81 @@ pub enum SpreadKind {
     BullPutCredit,
     BearPutDebit,
     BearCallCredit,
+    CallCalendarDebit,
+    PutCalendarDebit,
+    IronCondor,
+    IronButterfly,
+    CallButterfly,
+    PutButterfly,
+}
+
+impl SpreadKind {
+    #[must_use]
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "BULL_CALL_DEBIT" => Some(Self::BullCallDebit),
+            "BULL_PUT_CREDIT" => Some(Self::BullPutCredit),
+            "BEAR_PUT_DEBIT" => Some(Self::BearPutDebit),
+            "BEAR_CALL_CREDIT" => Some(Self::BearCallCredit),
+            "CALL_CALENDAR_DEBIT" => Some(Self::CallCalendarDebit),
+            "PUT_CALENDAR_DEBIT" => Some(Self::PutCalendarDebit),
+            "IRON_CONDOR" => Some(Self::IronCondor),
+            "IRON_BUTTERFLY" => Some(Self::IronButterfly),
+            "CALL_BUTTERFLY" => Some(Self::CallButterfly),
+            "PUT_BUTTERFLY" => Some(Self::PutButterfly),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_label(self) -> &'static str {
+        match self {
+            Self::BullCallDebit => "BULL_CALL_DEBIT",
+            Self::BullPutCredit => "BULL_PUT_CREDIT",
+            Self::BearPutDebit => "BEAR_PUT_DEBIT",
+            Self::BearCallCredit => "BEAR_CALL_CREDIT",
+            Self::CallCalendarDebit => "CALL_CALENDAR_DEBIT",
+            Self::PutCalendarDebit => "PUT_CALENDAR_DEBIT",
+            Self::IronCondor => "IRON_CONDOR",
+            Self::IronButterfly => "IRON_BUTTERFLY",
+            Self::CallButterfly => "CALL_BUTTERFLY",
+            Self::PutButterfly => "PUT_BUTTERFLY",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_vertical(self) -> bool {
+        matches!(
+            self,
+            Self::BullCallDebit | Self::BullPutCredit | Self::BearPutDebit | Self::BearCallCredit
+        )
+    }
+
+    #[must_use]
+    pub const fn allows_residual_long(self) -> bool {
+        self.is_vertical()
+    }
+
+    #[must_use]
+    pub const fn is_range_structure(self) -> bool {
+        matches!(
+            self,
+            Self::CallCalendarDebit
+                | Self::PutCalendarDebit
+                | Self::IronCondor
+                | Self::IronButterfly
+                | Self::CallButterfly
+                | Self::PutButterfly
+        )
+    }
+
+    #[must_use]
+    pub const fn is_credit(self) -> bool {
+        matches!(
+            self,
+            Self::BullPutCredit | Self::BearCallCredit | Self::IronCondor | Self::IronButterfly
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -50,12 +125,17 @@ pub struct OptionQuote {
     pub symbol: String,
     pub underlying_symbol: String,
     pub expiration: String,
+    #[serde(default)]
+    pub days_to_expiration: i32,
     pub right: OptionRight,
     pub strike_micros: i64,
     pub bid_micros: i64,
     pub ask_micros: i64,
     pub multiplier: u32,
     pub liquidity_score: f64,
+    /// Signed contract delta when greeks are fresh. Missing means strike pick falls back to spot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<f64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -76,8 +156,9 @@ pub struct SpreadCandidate {
     pub underlying_symbol: String,
     pub expiration: String,
     pub multiplier: u32,
-    pub long_leg: SpreadLeg,
-    pub short_leg: SpreadLeg,
+    /// Source of truth for every defined-risk structure. Two-leg verticals still emit
+    /// `[long, short]`; butterflies put quantity 2 on the short strike.
+    pub legs: Vec<SpreadLeg>,
     pub price_effect: PriceEffect,
     pub entry_price_micros: i64,
     pub opening_cash_per_share_micros: i64,
@@ -93,6 +174,39 @@ pub struct SpreadCandidate {
     pub cost_policy_version: String,
 }
 
+impl SpreadCandidate {
+    /// First long contract in the package.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `legs` has no long contract. Generators never emit that state.
+    #[must_use]
+    pub fn long_leg(&self) -> &SpreadLeg {
+        self.legs
+            .iter()
+            .find(|leg| leg.side == LegSide::Long)
+            .expect("defined-risk candidate requires a long leg")
+    }
+
+    /// First short contract in the package.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `legs` has no short contract. Generators never emit that state.
+    #[must_use]
+    pub fn short_leg(&self) -> &SpreadLeg {
+        self.legs
+            .iter()
+            .find(|leg| leg.side == LegSide::Short)
+            .expect("defined-risk candidate requires a short leg")
+    }
+
+    #[must_use]
+    pub fn contract_count(&self) -> u32 {
+        self.legs.iter().map(|leg| leg.quantity).sum()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpreadGenerationConfig {
     pub enabled_kinds: Vec<SpreadKind>,
@@ -105,6 +219,9 @@ pub struct SpreadGenerationConfig {
     pub maximum_candidates: usize,
     pub generator_version: String,
     pub cost_policy_version: String,
+    /// Spot used to place iron/fly/butterfly wings. `None` infers ATM from put/call mids.
+    #[serde(default)]
+    pub underlying_price_micros: Option<i64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

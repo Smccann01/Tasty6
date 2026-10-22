@@ -387,6 +387,13 @@ fn soak(output: &Path, position_count: u32, iterations: u32) -> Result<()> {
                 portfolio_risk_exit: false,
                 protection_exit: None,
                 confirm_stop: true,
+                legs: Vec::new(),
+                continuation_intact: false,
+                split_capacity_available: false,
+                intel_wave: None,
+                long_strike_micros: None,
+                short_strike_micros: None,
+                wave_risk_exit: false,
             })?;
             if update.decision.action != ManagerAction::Hold {
                 bail!("soak position unexpectedly left HOLD state")
@@ -467,6 +474,11 @@ fn soak_position(index: u32, opened_at: DateTime<Utc>) -> ManagedPosition {
         fill_event_ids: vec![EventId::derived(&format!("soak-fill-{index}"))],
         exit_policy_version: "soak-policy-v1".to_owned(),
         status: PositionStatus::Open,
+        leg_phase: tasty6_positions::LegPhase::Vertical,
+        root_maximum_loss_micros: 252_000_000,
+        split_attempted: false,
+        residual_long_mark_at_split_micros: None,
+        template_id: None,
     }
 }
 
@@ -615,13 +627,22 @@ fn manage_replay(
                 portfolio_risk_exit: false,
                 protection_exit: None,
                 confirm_stop: true,
+                legs: Vec::new(),
+                continuation_intact: false,
+                split_capacity_available: false,
+                intel_wave: None,
+                long_strike_micros: None,
+                short_strike_micros: None,
+                wave_risk_exit: false,
             })?;
             last_evaluated_at.insert(position.position_id.clone(), event.decision_timestamp);
             update_count = update_count.saturating_add(1);
             let action = update.decision.action;
             match action {
-                ManagerAction::Hold => hold_count = hold_count.saturating_add(1),
-                ManagerAction::ExitRequired => {
+                ManagerAction::Hold | ManagerAction::CloseShortKeepLong => {
+                    hold_count = hold_count.saturating_add(1);
+                }
+                ManagerAction::ExitRequired | ManagerAction::CloseResidualLong => {
                     exit_count = exit_count.saturating_add(1);
                     closed.insert(position.position_id.clone());
                 }
@@ -653,7 +674,12 @@ fn manage_replay(
             while position_updates.len() > MAX_PERSISTED_UPDATES_PER_POSITION {
                 let _ = position_updates.pop_front();
             }
-            if matches!(action, ManagerAction::ExitRequired | ManagerAction::Closed) {
+            if matches!(
+                action,
+                ManagerAction::ExitRequired
+                    | ManagerAction::CloseResidualLong
+                    | ManagerAction::Closed
+            ) {
                 for leg in &position.legs {
                     if let Some(index) = positions_by_leg.get_mut(&leg.symbol) {
                         index.remove(&position.position_id);

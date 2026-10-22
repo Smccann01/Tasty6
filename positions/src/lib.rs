@@ -1,12 +1,25 @@
 //! Deterministic, source-separated position management and exit decisions.
 
+mod attribution;
+mod hedge;
+mod intel;
+mod volatility_management;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use tasty6_core::OrderState;
 use tasty6_core::{CandidateId, EventId, MoverObservationId, PredictionId, SnapshotId};
-use tasty6_options::{SpreadCandidate, SpreadLeg};
+use tasty6_options::{LegSide, STRATEGY_PLAYBOOK, SpreadCandidate, SpreadLeg};
 use tasty6_simulation::ReconstructedExecution;
+
+pub use attribution::*;
+pub use hedge::*;
+pub use intel::{
+    IntelAction, IntelWave, POSITION_INTEL_VERSION, PositionIntelDecision, PositionIntelSnapshot,
+    decide as decide_position_intel, map_intel_to_manager,
+};
+pub use volatility_management::*;
 
 const MAX_EXACT_F64_INTEGER: u64 = 9_007_199_254_740_992;
 
@@ -101,9 +114,34 @@ pub struct ManagedPosition {
     pub fill_event_ids: Vec<EventId>,
     pub exit_policy_version: String,
     pub status: PositionStatus,
+    /// Combined vertical until a legal short-lift; residual long afterwards.
+    #[serde(default)]
+    pub leg_phase: LegPhase,
+    /// Original defined-risk cap, frozen at fill. `0` means use `maximum_loss_micros`.
+    #[serde(default)]
+    pub root_maximum_loss_micros: i64,
+    #[serde(default)]
+    pub split_attempted: bool,
+    /// Long-leg liquidation value captured at the split instant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual_long_mark_at_split_micros: Option<i64>,
+    /// Playbook template that built this fill. Optional so historical journals still load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum LegPhase {
+    #[default]
+    Vertical,
+    ShortClosePending,
+    ResidualLong,
+    Flat,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct PositionMark {
     pub position_id: String,
     pub snapshot_id: SnapshotId,
@@ -120,6 +158,34 @@ pub struct PositionMark {
     pub protection_exit: Option<ProtectionExitReason>,
     #[serde(default = "default_confirm_stop")]
     pub confirm_stop: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legs: Vec<LegMark>,
+    /// Wave continuation still intact. Required for debit runner conversion.
+    #[serde(default)]
+    pub continuation_intact: bool,
+    /// Daily order cap can absorb the short close plus a later residual flatten.
+    #[serde(default)]
+    pub split_capacity_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intel_wave: Option<intel::IntelWave>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_strike_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_strike_micros: Option<i64>,
+    #[serde(default)]
+    pub wave_risk_exit: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegMark {
+    pub contract_id: String,
+    pub side: LegSide,
+    pub bid_micros: i64,
+    pub ask_micros: i64,
+    /// Conservative cash if this leg were closed now (long: +bid, short: −ask), already multiplied.
+    pub liquidation_value_micros: i64,
+    pub quote_age_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -138,6 +204,8 @@ const fn default_confirm_stop() -> bool {
 pub enum ManagerAction {
     Hold,
     ExitRequired,
+    CloseShortKeepLong,
+    CloseResidualLong,
     ManagementBlocked,
     Closed,
 }
@@ -153,6 +221,11 @@ pub enum ExitTrigger {
     PortfolioRisk,
     LossProtection,
     ProtectionRecovery,
+    ShortLiftRunner,
+    ShortLiftDefense,
+    ResidualRunnerTarget,
+    ResidualStop,
+    IntelFlatten,
     DataUnhealthy,
     AlreadyClosed,
 }
@@ -185,6 +258,8 @@ pub struct PositionDecision {
     pub mark_age_ms: u64,
     pub policy_version: String,
     pub reason_codes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intel: Option<intel::PositionIntelDecision>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -243,7 +318,7 @@ pub fn simulated_position_from_fill(
         source: PositionSource::Simulation,
         symbol: candidate.underlying_symbol.clone(),
         structure: format!("{:?}", candidate.kind).to_ascii_uppercase(),
-        legs: vec![candidate.long_leg.clone(), candidate.short_leg.clone()],
+        legs: candidate.legs.clone(),
         quantity,
         multiplier: candidate.multiplier,
         opened_at,
@@ -261,6 +336,13 @@ pub fn simulated_position_from_fill(
         fill_event_ids: execution.fill_event_ids.clone(),
         exit_policy_version: exit_policy_version.to_owned(),
         status: PositionStatus::Open,
+        leg_phase: LegPhase::Vertical,
+        root_maximum_loss_micros: maximum_loss_micros,
+        split_attempted: false,
+        residual_long_mark_at_split_micros: None,
+        template_id: STRATEGY_PLAYBOOK
+            .template_for_kind(candidate.kind)
+            .map(|template| template.template_id.clone()),
     };
     validate_position(&position)?;
     Ok(position)
@@ -292,6 +374,13 @@ impl PositionManager {
         Ok(())
     }
 
+    /// Forgets a position after its owner has durably consumed or deliberately discarded the
+    /// terminal evidence. The caller owns retention policy; this method only prevents the manager
+    /// from retaining an unbounded duplicate of archived SIM state.
+    pub fn forget(&mut self, position_id: &str) -> bool {
+        self.records.remove(position_id).is_some()
+    }
+
     /// Evaluates an authoritative liquidation mark and advances only the managed position state.
     /// SIM exits close immediately at the supplied conservative mark. LIVE exits stop at
     /// `EXIT_PENDING`; an isolated gateway still needs order-bound ARM and risk confirmation.
@@ -309,11 +398,20 @@ impl PositionManager {
             return Err(PositionError::BackwardMarkTime);
         }
         let decision = evaluate(&record.position, &record.policy, &mark)?;
-        if decision.action == ManagerAction::ExitRequired {
+        if matches!(
+            decision.action,
+            ManagerAction::ExitRequired | ManagerAction::CloseResidualLong
+        ) {
             record.position.status = match record.position.source {
                 PositionSource::Simulation => PositionStatus::Closed,
                 PositionSource::Live => PositionStatus::ExitPending,
             };
+            if record.position.status == PositionStatus::Closed {
+                record.position.leg_phase = LegPhase::Flat;
+            }
+        } else if decision.action == ManagerAction::CloseShortKeepLong {
+            record.position.leg_phase = LegPhase::ShortClosePending;
+            record.position.split_attempted = true;
         }
         Ok(PositionUpdate {
             position: record.position.clone(),
@@ -321,6 +419,48 @@ impl PositionManager {
             mark,
             decision,
         })
+    }
+
+    /// Converts a vertical into a residual long after the short is closed at a conservative mark.
+    ///
+    /// # Errors
+    ///
+    /// Fails unless the position is pending a short lift, still has both legs, and the residual
+    /// long mark is positive.
+    pub fn lift_short_to_residual(
+        &mut self,
+        position_id: &str,
+        short_close_cash_micros: i64,
+        residual_long_mark_micros: i64,
+    ) -> Result<ManagedPosition, PositionError> {
+        let record = self
+            .records
+            .get_mut(position_id)
+            .ok_or(PositionError::UnknownPosition)?;
+        if record.position.leg_phase != LegPhase::ShortClosePending
+            || record.position.legs.len() != 2
+            || residual_long_mark_micros <= 0
+        {
+            return Err(PositionError::InvalidPosition);
+        }
+        let long = record
+            .position
+            .legs
+            .iter()
+            .find(|leg| leg.side == LegSide::Long)
+            .cloned()
+            .ok_or(PositionError::InvalidPosition)?;
+        record.position.entry_cash_flow_micros = record
+            .position
+            .entry_cash_flow_micros
+            .checked_add(short_close_cash_micros)
+            .ok_or(PositionError::ArithmeticOverflow)?;
+        record.position.legs = vec![long];
+        record.position.structure = residual_structure(&record.position.structure);
+        record.position.leg_phase = LegPhase::ResidualLong;
+        record.position.residual_long_mark_at_split_micros = Some(residual_long_mark_micros);
+        record.position.maximum_loss_micros = residual_long_mark_micros;
+        Ok(record.position.clone())
     }
 
     #[must_use]
@@ -348,16 +488,18 @@ fn evaluate(
         .and_then(|value| value.checked_sub(mark.exit_fees_micros))
         .ok_or(PositionError::ArithmeticOverflow)?;
     // Validation bounds all monetary integers to the exact-integer range of f64 before this ratio.
-    let return_on_risk = pnl as f64 / position.maximum_loss_micros as f64;
+    let root_loss = root_maximum_loss(position).max(1);
+    let return_on_risk = pnl as f64 / root_loss as f64;
     let stop_return_on_risk = match policy.stop_return_reference {
         ReturnReference::TotalAfterCost => return_on_risk,
         ReturnReference::EntryLiquidation => {
             let reference_pnl = position
                 .entry_liquidation_pnl_micros
                 .ok_or(PositionError::MissingEntryLiquidationReference)?;
-            return_on_risk - reference_pnl as f64 / position.maximum_loss_micros as f64
+            return_on_risk - reference_pnl as f64 / root_loss as f64
         }
     };
+    let residual = position.leg_phase == LegPhase::ResidualLong;
     if position.status == PositionStatus::Closed {
         return Ok(decision(
             position,
@@ -372,7 +514,20 @@ fn evaluate(
             "POSITION_ALREADY_CLOSED",
         ));
     }
-    if mark.health != MarkHealth::Healthy || mark_age_ms > policy.maximum_mark_age_ms {
+    if mark.portfolio_risk_exit
+        || policy
+            .profit_target_return_on_risk
+            .is_some_and(|threshold| return_on_risk >= threshold)
+        || policy
+            .absolute_stop_loss_return_on_risk
+            .is_some_and(|threshold| return_on_risk <= threshold)
+        || policy
+            .expiration_exit_at
+            .is_some_and(|deadline| mark.marked_at >= deadline)
+    {
+        // Force-close, hit targets/stops, and expired holds must flatten even on a
+        // slightly stale option mark. DXLink option quotes often land every few seconds.
+    } else if mark.health != MarkHealth::Healthy || mark_age_ms > policy.maximum_mark_age_ms {
         return Ok(decision(
             position,
             mark,
@@ -391,26 +546,29 @@ fn evaluate(
     } else if policy
         .absolute_stop_loss_return_on_risk
         .is_some_and(|threshold| return_on_risk <= threshold)
+        || (residual && return_on_risk <= -0.40)
     {
         Some((ExitTrigger::StopLoss, "ABSOLUTE_STOP_LOSS_REACHED"))
-    } else if mark.protection_exit == Some(ProtectionExitReason::LossReversal) {
+    } else if !residual && mark.protection_exit == Some(ProtectionExitReason::LossReversal) {
         Some((ExitTrigger::LossProtection, "LOSS_PROTECTION_REVERSAL_EXIT"))
-    } else if mark.protection_exit == Some(ProtectionExitReason::ChainRecovery) {
+    } else if !residual && mark.protection_exit == Some(ProtectionExitReason::ChainRecovery) {
         Some((
             ExitTrigger::ProtectionRecovery,
             "PROTECTION_CHAIN_RECOVERED",
         ))
-    } else if mark.confirm_stop
+    } else if !residual
+        && mark.confirm_stop
         && policy
             .stop_loss_return_on_risk
             .is_some_and(|threshold| stop_return_on_risk <= threshold)
     {
         Some((ExitTrigger::StopLoss, "REFERENCED_STOP_LOSS_REACHED"))
-    } else if mark.signal_valid == Some(false) || invalidated(policy, mark) {
+    } else if !residual && (mark.signal_valid == Some(false) || invalidated(policy, mark)) {
         Some((ExitTrigger::SignalInvalidation, "SIGNAL_INVALIDATED"))
-    } else if policy
-        .profit_target_return_on_risk
-        .is_some_and(|threshold| return_on_risk >= threshold)
+    } else if !residual
+        && policy
+            .profit_target_return_on_risk
+            .is_some_and(|threshold| return_on_risk >= threshold)
     {
         Some((
             ExitTrigger::ProfitTarget,
@@ -424,7 +582,10 @@ fn evaluate(
     } else if policy
         .time_exit_at
         .is_some_and(|deadline| mark.marked_at >= deadline)
+        && return_on_risk <= 0.0
+        && return_on_risk > -0.05
     {
+        // Scratch only the dead money. Real losers stay for stop / reversal / 15m ceiling.
         Some((ExitTrigger::TimeExit, "TIME_EXIT_REACHED"))
     } else {
         None
@@ -445,6 +606,46 @@ fn evaluate(
             mark_age_ms,
             reason,
         ));
+    }
+    if let Some(snapshot) = intel_snapshot(position, mark, pnl, return_on_risk) {
+        let intel = intel::decide(&snapshot);
+        if let Some((action, trigger, reason)) = intel::map_intel_to_manager(&intel) {
+            let mut decided = decision(
+                position,
+                mark,
+                action,
+                Some(trigger),
+                match position.source {
+                    PositionSource::Simulation => ExecutionInstruction::AutoExitSimulation,
+                    PositionSource::Live => ExecutionInstruction::ProposeLiveExitRequiresArm,
+                },
+                pnl,
+                return_on_risk,
+                stop_return_on_risk,
+                mark_age_ms,
+                reason,
+            );
+            decided
+                .reason_codes
+                .extend(intel.reason_codes.iter().cloned());
+            decided.intel = Some(intel);
+            return Ok(decided);
+        }
+        let mut held = decision(
+            position,
+            mark,
+            ManagerAction::Hold,
+            None,
+            ExecutionInstruction::None,
+            pnl,
+            return_on_risk,
+            stop_return_on_risk,
+            mark_age_ms,
+            "INTEL_HOLD",
+        );
+        held.reason_codes.extend(intel.reason_codes.iter().cloned());
+        held.intel = Some(intel);
+        return Ok(held);
     }
     Ok(decision(
         position,
@@ -489,6 +690,79 @@ fn decision(
         mark_age_ms,
         policy_version: position.exit_policy_version.clone(),
         reason_codes: vec![reason.to_owned()],
+        intel: None,
+    }
+}
+
+fn intel_snapshot(
+    position: &ManagedPosition,
+    mark: &PositionMark,
+    pnl: i64,
+    return_on_risk: f64,
+) -> Option<intel::PositionIntelSnapshot> {
+    let long = mark
+        .legs
+        .iter()
+        .find(|leg| leg.side == LegSide::Long)
+        .cloned()?;
+    Some(intel::PositionIntelSnapshot {
+        structure: position.structure.clone(),
+        phase: position.leg_phase,
+        root_maximum_loss_micros: root_maximum_loss(position),
+        pnl_micros: pnl,
+        return_on_risk,
+        short: mark
+            .legs
+            .iter()
+            .find(|leg| leg.side == LegSide::Short)
+            .cloned(),
+        long,
+        underlying_price_micros: mark.underlying_price_micros,
+        long_strike_micros: mark.long_strike_micros.or_else(|| {
+            position
+                .legs
+                .iter()
+                .find(|leg| leg.side == LegSide::Long)
+                .map(|leg| leg.strike_micros)
+        })?,
+        short_strike_micros: mark
+            .short_strike_micros
+            .or_else(|| {
+                position
+                    .legs
+                    .iter()
+                    .find(|leg| leg.side == LegSide::Short)
+                    .map(|leg| leg.strike_micros)
+            })
+            .unwrap_or(0),
+        wave: mark.intel_wave.clone(),
+        split_capacity_available: mark.split_capacity_available
+            && position.legs.len() == 2
+            && position.leg_phase == LegPhase::Vertical
+            && allows_residual_long_structure(&position.structure),
+        split_attempted: position.split_attempted,
+        residual_long_mark_at_split_micros: position.residual_long_mark_at_split_micros,
+    })
+}
+
+fn root_maximum_loss(position: &ManagedPosition) -> i64 {
+    if position.root_maximum_loss_micros > 0 {
+        position.root_maximum_loss_micros
+    } else {
+        position.maximum_loss_micros
+    }
+}
+
+fn allows_residual_long_structure(structure: &str) -> bool {
+    let compact = structure.replace('_', "");
+    !(compact.contains("IRON") || compact.contains("BUTTERFLY") || compact.contains("CALENDAR"))
+}
+
+fn residual_structure(structure: &str) -> String {
+    if structure.contains("PUT") {
+        "LONG_PUT".to_owned()
+    } else {
+        "LONG_CALL".to_owned()
     }
 }
 
@@ -510,7 +784,12 @@ fn validate_position(position: &ManagedPosition) -> Result<(), PositionError> {
     if position.position_id.trim().is_empty()
         || position.symbol.trim().is_empty()
         || position.structure.trim().is_empty()
-        || position.legs.len() != 2
+        || position.legs.is_empty()
+        || position.legs.len() > 4
+        || (position.legs.len() == 1
+            && (position.leg_phase != LegPhase::ResidualLong
+                || position.legs[0].side != LegSide::Long))
+        || (position.leg_phase == LegPhase::ResidualLong && position.legs.len() != 1)
         || position
             .legs
             .iter()
@@ -646,6 +925,11 @@ mod tests {
             fill_event_ids: vec![EventId::derived("fill")],
             exit_policy_version: "exit-v1".to_owned(),
             status: PositionStatus::Open,
+            leg_phase: LegPhase::Vertical,
+            root_maximum_loss_micros: 248_000_000,
+            split_attempted: false,
+            residual_long_mark_at_split_micros: None,
+            template_id: None,
         }
     }
 
@@ -680,6 +964,13 @@ mod tests {
             portfolio_risk_exit: false,
             protection_exit: None,
             confirm_stop: true,
+            legs: Vec::new(),
+            continuation_intact: false,
+            split_capacity_available: false,
+            intel_wave: None,
+            long_strike_micros: None,
+            short_strike_micros: None,
+            wave_risk_exit: false,
         }
     }
 
@@ -858,6 +1149,227 @@ mod tests {
     }
 
     #[test]
+    fn forgotten_terminal_position_releases_manager_storage() {
+        let mut manager = PositionManager::default();
+        let position = position(PositionSource::Simulation);
+        let id = position.position_id.clone();
+        manager.open(position, policy()).unwrap();
+        manager.apply_mark(mark(&id, 330_000_000)).unwrap();
+        assert!(manager.forget(&id));
+        assert!(manager.records.is_empty());
+        assert!(!manager.forget(&id));
+    }
+
+    fn split_mark(
+        position_id: &str,
+        long_value: i64,
+        short_cost: i64,
+        continuation: bool,
+        capacity: bool,
+    ) -> PositionMark {
+        let mut marked = mark(position_id, long_value - short_cost);
+        marked.legs = vec![
+            LegMark {
+                contract_id: "SPY-C185".to_owned(),
+                side: tasty6_options::LegSide::Long,
+                bid_micros: long_value / 100,
+                ask_micros: long_value / 100 + 10_000,
+                liquidation_value_micros: long_value,
+                quote_age_ms: 200,
+            },
+            LegMark {
+                contract_id: "SPY-C190".to_owned(),
+                side: tasty6_options::LegSide::Short,
+                bid_micros: short_cost / 100 - 10_000,
+                ask_micros: short_cost / 100,
+                liquidation_value_micros: -short_cost,
+                quote_age_ms: 200,
+            },
+        ];
+        marked.continuation_intact = continuation;
+        marked.split_capacity_available = capacity;
+        marked.long_strike_micros = Some(185_000_000);
+        marked.short_strike_micros = Some(190_000_000);
+        marked.intel_wave = continuation.then_some(crate::IntelWave {
+            continuation: 0.70,
+            remaining_mfe_bps: 80.0,
+            reversal: 0.10,
+            exhaustion: 0.10,
+            regime_intact: true,
+            risk_exit: false,
+        });
+        marked
+    }
+
+    fn runner_ready(
+        position_id: &str,
+        long_value: i64,
+        short_cost: i64,
+        capacity: bool,
+    ) -> PositionMark {
+        let mut marked = split_mark(position_id, long_value, short_cost, true, capacity);
+        marked.underlying_price_micros = 189_500_000;
+        marked
+    }
+
+    #[test]
+    fn debit_runner_lifts_a_cheap_short_and_keeps_the_long() {
+        let mut manager = PositionManager::default();
+        let position = position(PositionSource::Simulation);
+        let id = position.position_id.clone();
+        manager.open(position, policy()).unwrap();
+        let update = manager
+            .apply_mark(runner_ready(&id, 400_000_000, 100_000_000, true))
+            .unwrap();
+        assert_eq!(update.decision.action, ManagerAction::CloseShortKeepLong);
+        assert_eq!(update.decision.trigger, Some(ExitTrigger::ShortLiftRunner));
+        assert_eq!(update.position.leg_phase, LegPhase::ShortClosePending);
+        let residual = manager
+            .lift_short_to_residual(&id, -100_000_000, 400_000_000)
+            .unwrap();
+        assert_eq!(residual.leg_phase, LegPhase::ResidualLong);
+        assert_eq!(residual.legs.len(), 1);
+        assert_eq!(residual.legs[0].side, tasty6_options::LegSide::Long);
+        assert_eq!(residual.structure, "LONG_CALL");
+        assert_eq!(residual.maximum_loss_micros, 400_000_000);
+        assert_eq!(residual.root_maximum_loss_micros, 248_000_000);
+    }
+
+    #[test]
+    fn expensive_short_does_not_split_a_working_debit() {
+        let mut manager = PositionManager::default();
+        let position = position(PositionSource::Simulation);
+        let id = position.position_id.clone();
+        manager.open(position, policy()).unwrap();
+        let update = manager
+            .apply_mark(split_mark(&id, 402_000_000, 201_000_000, true, true))
+            .unwrap();
+        assert_ne!(update.decision.action, ManagerAction::CloseShortKeepLong);
+    }
+
+    #[test]
+    fn credit_defense_lifts_the_bleeding_short() {
+        let mut manager = PositionManager::default();
+        let mut position = position(PositionSource::Simulation);
+        position.structure = "PUT_CREDIT_SPREAD".to_owned();
+        position.entry_cash_flow_micros = 176_000_000;
+        position.maximum_loss_micros = 324_000_000;
+        position.root_maximum_loss_micros = 324_000_000;
+        let id = position.position_id.clone();
+        manager.open(position, policy()).unwrap();
+        let mut defense = split_mark(&id, 80_000_000, 286_400_000, true, true);
+        defense.underlying_price_micros = 184_000_000;
+        defense.long_strike_micros = Some(175_000_000);
+        defense.short_strike_micros = Some(185_000_000);
+        let update = manager.apply_mark(defense).unwrap();
+        assert_eq!(update.decision.action, ManagerAction::CloseShortKeepLong);
+        assert_eq!(update.decision.trigger, Some(ExitTrigger::ShortLiftDefense));
+    }
+
+    #[test]
+    fn working_credit_does_not_lift_the_long() {
+        let mut manager = PositionManager::default();
+        let mut position = position(PositionSource::Simulation);
+        position.structure = "PUT_CREDIT_SPREAD".to_owned();
+        position.entry_cash_flow_micros = 176_000_000;
+        let id = position.position_id.clone();
+        manager.open(position, policy()).unwrap();
+        let update = manager
+            .apply_mark(split_mark(&id, 10_000_000, 135_400_000, true, true))
+            .unwrap();
+        assert_ne!(update.decision.trigger, Some(ExitTrigger::ShortLiftDefense));
+        assert_ne!(update.decision.trigger, Some(ExitTrigger::ShortLiftRunner));
+    }
+
+    #[test]
+    fn dying_debit_does_not_split() {
+        let mut manager = PositionManager::default();
+        let position = position(PositionSource::Simulation);
+        let id = position.position_id.clone();
+        manager.open(position, policy()).unwrap();
+        let update = manager
+            .apply_mark(split_mark(&id, 240_000_000, 14_800_000, true, true))
+            .unwrap();
+        assert_ne!(update.decision.action, ManagerAction::CloseShortKeepLong);
+    }
+
+    #[test]
+    fn missing_order_capacity_skips_the_split() {
+        let mut manager = PositionManager::default();
+        let position = position(PositionSource::Simulation);
+        let id = position.position_id.clone();
+        manager.open(position, policy()).unwrap();
+        let update = manager
+            .apply_mark(split_mark(&id, 400_000_000, 100_000_000, true, false))
+            .unwrap();
+        assert_eq!(update.decision.action, ManagerAction::Hold);
+    }
+
+    #[test]
+    fn residual_long_cashes_a_doubled_runner() {
+        let mut manager = PositionManager::default();
+        let position = position(PositionSource::Simulation);
+        let id = position.position_id.clone();
+        manager.open(position, policy()).unwrap();
+        manager
+            .apply_mark(runner_ready(&id, 400_000_000, 100_000_000, true))
+            .unwrap();
+        manager
+            .lift_short_to_residual(&id, -100_000_000, 400_000_000)
+            .unwrap();
+        let mut doubled = split_mark(&id, 800_000_000, 0, true, false);
+        doubled.legs.truncate(1);
+        doubled.close_cash_flow_micros = 800_000_000;
+        let update = manager.apply_mark(doubled).unwrap();
+        assert_eq!(update.decision.action, ManagerAction::CloseResidualLong);
+        assert_eq!(
+            update.decision.trigger,
+            Some(ExitTrigger::ResidualRunnerTarget)
+        );
+        assert_eq!(update.position.status, PositionStatus::Closed);
+    }
+
+    #[test]
+    fn residual_long_stops_at_half_the_leftover() {
+        let mut manager = PositionManager::default();
+        let position = position(PositionSource::Simulation);
+        let id = position.position_id.clone();
+        manager.open(position, policy()).unwrap();
+        manager
+            .apply_mark(runner_ready(&id, 400_000_000, 100_000_000, true))
+            .unwrap();
+        manager
+            .lift_short_to_residual(&id, -1_000_000, 400_000_000)
+            .unwrap();
+        let mut halved = split_mark(&id, 200_000_000, 0, true, false);
+        halved.legs.truncate(1);
+        halved.close_cash_flow_micros = 200_000_000;
+        let update = manager.apply_mark(halved).unwrap();
+        assert_eq!(update.decision.action, ManagerAction::CloseResidualLong);
+        assert_eq!(update.decision.trigger, Some(ExitTrigger::ResidualStop));
+    }
+
+    #[test]
+    fn residual_still_honors_the_root_absolute_stop() {
+        let mut manager = PositionManager::default();
+        let position = position(PositionSource::Simulation);
+        let id = position.position_id.clone();
+        manager.open(position, policy()).unwrap();
+        manager
+            .apply_mark(runner_ready(&id, 400_000_000, 100_000_000, true))
+            .unwrap();
+        manager
+            .lift_short_to_residual(&id, -100_000_000, 400_000_000)
+            .unwrap();
+        let mut crushed = split_mark(&id, 50_000_000, 0, true, false);
+        crushed.legs.truncate(1);
+        crushed.close_cash_flow_micros = 50_000_000;
+        let update = manager.apply_mark(crushed).unwrap();
+        assert_eq!(update.decision.trigger, Some(ExitTrigger::StopLoss));
+        assert_eq!(update.position.status, PositionStatus::Closed);
+    }
+
+    #[test]
     fn filled_exchange_execution_becomes_a_lineage_complete_position() {
         use tasty6_core::{ExecutionAttemptId, SimulationOrderId};
         use tasty6_options::{LegSide, OptionRight, PriceEffect, SpreadKind, SpreadLeg};
@@ -869,20 +1381,22 @@ mod tests {
             underlying_symbol: "SPY".to_owned(),
             expiration: "2026-09-18".to_owned(),
             multiplier: 100,
-            long_leg: SpreadLeg {
-                symbol: "SPY-LONG".to_owned(),
-                side: LegSide::Long,
-                right: OptionRight::Call,
-                strike_micros: 100_000_000,
-                quantity: 1,
-            },
-            short_leg: SpreadLeg {
-                symbol: "SPY-SHORT".to_owned(),
-                side: LegSide::Short,
-                right: OptionRight::Call,
-                strike_micros: 105_000_000,
-                quantity: 1,
-            },
+            legs: vec![
+                SpreadLeg {
+                    symbol: "SPY-LONG".to_owned(),
+                    side: LegSide::Long,
+                    right: OptionRight::Call,
+                    strike_micros: 100_000_000,
+                    quantity: 1,
+                },
+                SpreadLeg {
+                    symbol: "SPY-SHORT".to_owned(),
+                    side: LegSide::Short,
+                    right: OptionRight::Call,
+                    strike_micros: 105_000_000,
+                    quantity: 1,
+                },
+            ],
             price_effect: PriceEffect::Debit,
             entry_price_micros: 2_000_000,
             opening_cash_per_share_micros: -2_000_000,
@@ -918,5 +1432,92 @@ mod tests {
         assert_eq!(position.entry_cash_flow_micros, -201_000_000);
         assert_eq!(position.maximum_loss_micros, 200_000_000);
         assert_eq!(position.source, PositionSource::Simulation);
+        assert_eq!(
+            position.template_id.as_deref(),
+            Some("BULL_CALL_DEBIT_INTRADAY")
+        );
+    }
+
+    #[test]
+    fn four_leg_iron_condor_opens_as_one_package() {
+        use tasty6_core::{ExecutionAttemptId, SimulationOrderId};
+        use tasty6_options::{LegSide, OptionRight, PriceEffect, SpreadKind, SpreadLeg};
+        let candidate = SpreadCandidate {
+            candidate_id: CandidateId::derived("iron-candidate"),
+            prediction_id: PredictionId::derived("prediction"),
+            snapshot_id: SnapshotId::derived("entry"),
+            kind: SpreadKind::IronCondor,
+            underlying_symbol: "SPY".to_owned(),
+            expiration: "2026-09-18".to_owned(),
+            multiplier: 100,
+            legs: vec![
+                SpreadLeg {
+                    symbol: "P175".to_owned(),
+                    side: LegSide::Long,
+                    right: OptionRight::Put,
+                    strike_micros: 175_000_000,
+                    quantity: 1,
+                },
+                SpreadLeg {
+                    symbol: "P180".to_owned(),
+                    side: LegSide::Short,
+                    right: OptionRight::Put,
+                    strike_micros: 180_000_000,
+                    quantity: 1,
+                },
+                SpreadLeg {
+                    symbol: "C190".to_owned(),
+                    side: LegSide::Short,
+                    right: OptionRight::Call,
+                    strike_micros: 190_000_000,
+                    quantity: 1,
+                },
+                SpreadLeg {
+                    symbol: "C195".to_owned(),
+                    side: LegSide::Long,
+                    right: OptionRight::Call,
+                    strike_micros: 195_000_000,
+                    quantity: 1,
+                },
+            ],
+            price_effect: PriceEffect::Credit,
+            entry_price_micros: 800_000,
+            opening_cash_per_share_micros: 800_000,
+            width_micros: 5_000_000,
+            breakeven_micros: 179_200_000,
+            max_loss_micros: 428_000_000,
+            max_profit_micros: 72_000_000,
+            entry_fees_micros: 4_000_000,
+            exit_fees_micros: 4_000_000,
+            fill_uncertainty_micros: 10_000,
+            liquidity_score: 0.9,
+            generator_version: "g2".to_owned(),
+            cost_policy_version: "cost1".to_owned(),
+        };
+        let execution = ReconstructedExecution {
+            order_id: SimulationOrderId::derived("iron-order"),
+            execution_attempt_id: ExecutionAttemptId::derived("iron-attempt"),
+            candidate_id: candidate.candidate_id,
+            prediction_id: candidate.prediction_id,
+            mover_observation_id: MoverObservationId::derived("mover"),
+            snapshot_id: candidate.snapshot_id,
+            state: OrderState::Filled,
+            order_quantity: 1,
+            filled_quantity: 1,
+            event_count: 4,
+            fill_count: 1,
+            signed_cash_flow_micros: 76_000_000,
+            commission_and_fees_micros: 4_000_000,
+            fill_event_ids: vec![EventId::derived("fill")],
+        };
+        let position =
+            simulated_position_from_fill(&execution, &candidate, at(0), "exit-v1").unwrap();
+        assert_eq!(position.legs.len(), 4);
+        assert_eq!(
+            position.template_id.as_deref(),
+            Some("IRON_CONDOR_INTRADAY")
+        );
+        let mut manager = PositionManager::default();
+        manager.open(position, policy()).unwrap();
     }
 }

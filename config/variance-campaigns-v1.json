@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "authority": "REPLAY_SHADOW_SIM_ONLY_NO_BROKER_WRITE_AUTHORITY",
+  "campaigns": [
+    {
+      "campaignId": "SPEC_REPLICATION_SPX_ES",
+      "optionProduct": "SPX",
+      "hedgeProduct": "ES",
+      "dataTier": "RETAIL",
+      "mode": "REPLAY_THEN_SIM",
+      "evidenceMayPoolWith": [],
+      "limitations": [
+        "dealer sign is inferred with confidence",
+        "open interest carries an explicit as-of date",
+        "hedges are shadow-only"
+      ]
+    },
+    {
+      "campaignId": "PLUMBING_RETAIL_SPY_MES",
+      "optionProduct": "SPY",
+      "hedgeProduct": "MES",
+      "dataTier": "RETAIL",
+      "mode": "SIM_ONLY",
+      "evidenceMayPoolWith": [],
+      "limitations": [
+        "American exercise and dividends differ from SPX",
+        "results cannot qualify the SPX/ES specification",
+        "hedges are shadow-only"
+      ]
+    }
+  ]
+}

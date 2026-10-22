@@ -2539,15 +2539,24 @@ name = "tasty6-candidates"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "chrono",
  "clap",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tasty6-core",
  "tasty6-journal",
  "tasty6-options",
  "tasty6-simulation",
+]
+
+[[package]]
+name = "tasty6-control"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -2598,7 +2607,6 @@ dependencies = [
  "tasty6-core",
  "tempfile",
  "thiserror 2.0.20",
- "uuid",
  "zstd",
 ]
 
@@ -2622,7 +2630,6 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tasty6-core",
  "tasty6-journal",
  "tasty6-prediction",
@@ -2687,6 +2694,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "futures-util",
@@ -2697,6 +2705,7 @@ dependencies = [
  "serde_cbor",
  "serde_json",
  "sha2 0.10.9",
+ "tasty6-control",
  "tasty6-core",
  "tasty6-journal",
  "tasty6-market",
@@ -2724,7 +2733,6 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tasty6-core",
  "tasty6-journal",
  "tasty6-options",
@@ -2864,7 +2872,6 @@ dependencies = [
  "tasty6-options",
  "tasty6-positions",
  "tasty6-replay",
- "tokio",
 ]
 
 [[package]]
@@ -2874,7 +2881,6 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
- "hex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2892,6 +2898,17 @@ dependencies = [
  "serde",
  "tasty6-core",
  "tasty6-options",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "tasty6-structure"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "tasty6-core",
+ "tasty6-volatility",
  "thiserror 2.0.20",
 ]
 
@@ -2918,6 +2935,47 @@ dependencies = [
  "clap",
  "serde_json",
  "tasty6-core",
+]
+
+[[package]]
+name = "tasty6-variance"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "tasty6-core",
+ "tasty6-options",
+ "tasty6-structure",
+ "tasty6-volatility",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "tasty6-volatility"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "tasty6-core",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "tasty6-volatility-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "serde",
+ "serde_json",
+ "tasty6-core",
+ "tasty6-journal",
+ "tasty6-options",
+ "tasty6-positions",
+ "tasty6-structure",
+ "tasty6-variance",
+ "tasty6-volatility",
 ]
 
 [[package]]

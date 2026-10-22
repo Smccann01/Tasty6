@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use journal::{AppendOutcome, JournalError, JournalReader, JournalRecord, JournalWriter};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::Path;
 use tasty6_core::{
     CURRENT_SCHEMA_VERSION, ConfigHash, EventEnvelope, EventId, MarketOrigin, Origin, SessionId,
@@ -57,9 +57,18 @@ pub struct CapturedRaw {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct IntegrityMetrics {
+    /// Provider payloads accepted at the recorder boundary, whether retained or discarded.
+    pub ingress_payloads: u64,
+    /// Application payload bytes accepted before parsing; excludes TLS and transport framing.
+    pub ingress_payload_bytes: u64,
+    pub ingress_payloads_by_source: BTreeMap<String, u64>,
+    pub ingress_payload_bytes_by_source: BTreeMap<String, u64>,
     pub raw_records: u64,
     pub normalized_events: u64,
+    /// High-rate discovery ticks intentionally coalesced before entering the RAM journal.
+    pub sampled_events_discarded: u64,
     pub duplicate_record_ids: u64,
     /// Exact repetitions observed within the bounded recent-payload window.
     pub exact_payload_repetitions: u64,
@@ -76,7 +85,8 @@ pub struct IntegrityMetrics {
 }
 
 pub struct MarketRecorder {
-    raw: JournalWriter,
+    raw: Option<JournalWriter>,
+    raw_path: std::path::PathBuf,
     normalized: JournalWriter,
     session_id: SessionId,
     config_hash: ConfigHash,
@@ -86,6 +96,9 @@ pub struct MarketRecorder {
     raw_digests: HashSet<[u8; 32]>,
     raw_digest_order: VecDeque<[u8; 32]>,
     last_raw_received_at: Option<DateTime<Utc>>,
+    underlying_sample_interval_ms: u64,
+    full_rate_underlyings: BTreeSet<String>,
+    last_sampled_underlying_event_at: BTreeMap<(String, String), DateTime<Utc>>,
     metrics: IntegrityMetrics,
 }
 
@@ -108,7 +121,8 @@ impl MarketRecorder {
         let next_producer_sequence = next_event_sequence(&normalized_path)?;
         let existing_raw = existing_raw_state(&raw_path)?;
         Ok(Self {
-            raw: JournalWriter::open_append_only(raw_path)?,
+            raw: Some(JournalWriter::open_append_only(&raw_path)?),
+            raw_path,
             normalized: JournalWriter::open_append_only(normalized_path)?,
             session_id,
             config_hash,
@@ -118,8 +132,63 @@ impl MarketRecorder {
             raw_digests: existing_raw.digests,
             raw_digest_order: existing_raw.digest_order,
             last_raw_received_at: existing_raw.last_received_at,
+            underlying_sample_interval_ms: 0,
+            full_rate_underlyings: BTreeSet::new(),
+            last_sampled_underlying_event_at: BTreeMap::new(),
             metrics: IntegrityMetrics::default(),
         })
+    }
+
+    /// Opens a normalized event stream without retaining raw provider payloads.
+    ///
+    /// The raw payload remains in memory only long enough to normalize the frame. This mode is
+    /// intended for bounded live operation where the market stream is an input, not a recording.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the normalized journal cannot be verified and opened.
+    pub fn open_normalized_only(
+        raw_path: impl AsRef<Path>,
+        normalized_path: impl AsRef<Path>,
+        session_id: SessionId,
+        config_hash: ConfigHash,
+        code_version: impl Into<String>,
+    ) -> Result<Self, RecorderError> {
+        let raw_path = raw_path.as_ref().to_owned();
+        let normalized_path = normalized_path.as_ref().to_owned();
+        let next_producer_sequence = next_event_sequence(&normalized_path)?;
+        Ok(Self {
+            raw: None,
+            raw_path,
+            normalized: JournalWriter::open_append_only(normalized_path)?,
+            session_id,
+            config_hash,
+            code_version: code_version.into(),
+            next_transport_sequence: 1,
+            next_producer_sequence,
+            raw_digests: HashSet::new(),
+            raw_digest_order: VecDeque::new(),
+            last_raw_received_at: None,
+            underlying_sample_interval_ms: 0,
+            full_rate_underlyings: BTreeSet::new(),
+            last_sampled_underlying_event_at: BTreeMap::new(),
+            metrics: IntegrityMetrics::default(),
+        })
+    }
+
+    /// Coalesces quote/trade updates for discovery-only underlyings before they enter the RAM
+    /// journal. Active option roots stay full-rate because they can participate in SIM decisions.
+    pub fn configure_underlying_sampling<I, S>(&mut self, interval_ms: u64, full_rate_roots: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.underlying_sample_interval_ms = interval_ms;
+        self.full_rate_underlyings = full_rate_roots
+            .into_iter()
+            .map(|symbol| symbol.as_ref().to_ascii_uppercase())
+            .collect();
+        self.last_sampled_underlying_event_at.clear();
     }
 
     /// Durably stores one exact inbound payload inside its capture envelope.
@@ -135,6 +204,26 @@ impl MarketRecorder {
         received_at: DateTime<Utc>,
         bytes: Vec<u8>,
     ) -> Result<CapturedRaw, RecorderError> {
+        let source = source.into();
+        let content_type = content_type.into();
+        let payload_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        self.metrics.ingress_payloads = self.metrics.ingress_payloads.saturating_add(1);
+        self.metrics.ingress_payload_bytes = self
+            .metrics
+            .ingress_payload_bytes
+            .saturating_add(payload_bytes);
+        let source_payloads = self
+            .metrics
+            .ingress_payloads_by_source
+            .entry(source.clone())
+            .or_default();
+        *source_payloads = source_payloads.saturating_add(1);
+        let source_bytes = self
+            .metrics
+            .ingress_payload_bytes_by_source
+            .entry(source.clone())
+            .or_default();
+        *source_bytes = source_bytes.saturating_add(payload_bytes);
         if self
             .last_raw_received_at
             .is_some_and(|previous| received_at < previous)
@@ -149,20 +238,22 @@ impl MarketRecorder {
         let capture = RawCapture {
             transport_sequence: self.next_transport_sequence,
             received_at,
-            source: source.into(),
-            content_type: content_type.into(),
+            source,
+            content_type,
             bytes,
         };
         let record_id = EventId::new();
-        let record = JournalRecord {
-            record_id,
-            schema_version: CURRENT_SCHEMA_VERSION,
-            record_type: "RAW_MARKET_CAPTURE".to_owned(),
-            payload: serde_json::to_vec(&capture)?,
-        };
-        match self.raw.append(&record)? {
-            AppendOutcome::Written { .. } => self.metrics.raw_records += 1,
-            AppendOutcome::Duplicate => self.metrics.duplicate_record_ids += 1,
+        if let Some(raw) = &mut self.raw {
+            let record = JournalRecord {
+                record_id,
+                schema_version: CURRENT_SCHEMA_VERSION,
+                record_type: "RAW_MARKET_CAPTURE".to_owned(),
+                payload: serde_json::to_vec(&capture)?,
+            };
+            match raw.append(&record)? {
+                AppendOutcome::Written { .. } => self.metrics.raw_records += 1,
+                AppendOutcome::Duplicate => self.metrics.duplicate_record_ids += 1,
+            }
         }
         self.next_transport_sequence += 1;
         self.metrics.last_event_at = Some(received_at);
@@ -196,12 +287,17 @@ impl MarketRecorder {
                 return Err(RecorderError::Normalize(error));
             }
         };
-        let count = events.len();
-        let mut records = Vec::with_capacity(count);
+        let mut records = Vec::with_capacity(events.len());
         for event in &events {
+            if !self.retain_normalized_event(event) {
+                self.metrics.sampled_events_discarded =
+                    self.metrics.sampled_events_discarded.saturating_add(1);
+                continue;
+            }
             let envelope = self.normalized_envelope(raw, event)?;
             records.push(JournalRecord::from_event(&envelope)?);
         }
+        let count = records.len();
         for outcome in self.normalized.append_batch(&records)? {
             match outcome {
                 AppendOutcome::Written { .. } => self.metrics.normalized_events += 1,
@@ -266,6 +362,12 @@ impl MarketRecorder {
         delta: &OptionSubscriptionDelta,
         at: DateTime<Utc>,
     ) -> Result<(), RecorderError> {
+        let underlying = delta.underlying_symbol.to_ascii_uppercase();
+        if delta.add.is_empty() && !delta.remove.is_empty() {
+            self.full_rate_underlyings.remove(&underlying);
+        } else if !delta.add.is_empty() {
+            self.full_rate_underlyings.insert(underlying);
+        }
         let event_id = EventId::new();
         let envelope = EventEnvelope {
             event_id,
@@ -371,7 +473,7 @@ impl MarketRecorder {
 
     #[must_use]
     pub fn raw_path(&self) -> &Path {
-        self.raw.path()
+        &self.raw_path
     }
 
     #[must_use]
@@ -409,6 +511,34 @@ impl MarketRecorder {
             code_version: self.code_version.clone(),
             payload: serde_json::to_value(event)?,
         })
+    }
+
+    fn retain_normalized_event(&mut self, event: &NormalizedMarketEvent) -> bool {
+        if self.underlying_sample_interval_ms == 0
+            || event.symbol.starts_with('.')
+            || self
+                .full_rate_underlyings
+                .contains(&event.symbol.to_ascii_uppercase())
+            || !matches!(event.event_type.as_str(), "Quote" | "Trade")
+        {
+            return true;
+        }
+        let key = (event.symbol.to_ascii_uppercase(), event.event_type.clone());
+        let retain = self
+            .last_sampled_underlying_event_at
+            .get(&key)
+            .is_none_or(|prior| {
+                event
+                    .received_at
+                    .signed_duration_since(*prior)
+                    .num_milliseconds()
+                    >= i64::try_from(self.underlying_sample_interval_ms).unwrap_or(i64::MAX)
+            });
+        if retain {
+            self.last_sampled_underlying_event_at
+                .insert(key, event.received_at);
+        }
+        retain
     }
 
     fn append_envelope(&mut self, event: &EventEnvelope) -> Result<(), RecorderError> {
@@ -584,6 +714,85 @@ mod tests {
             .unwrap();
         let event = records[0].to_event().unwrap();
         assert_eq!(event.causation_id, Some(raw.record_id));
+    }
+
+    #[test]
+    fn normalized_only_mode_discards_raw_payload_after_normalization() {
+        let directory = tempdir().unwrap();
+        let raw_path = directory.path().join("raw.t6j");
+        let normalized_path = directory.path().join("normalized.t6j");
+        let mut recorder = MarketRecorder::open_normalized_only(
+            &raw_path,
+            &normalized_path,
+            SessionId::derived("ram-first-recorder-test"),
+            hash_config(&SystemConfig::baseline(OperatingMode::Research)).unwrap(),
+            "test",
+        )
+        .unwrap();
+        let raw = recorder
+            .capture_raw(
+                "dxlink",
+                "application/json",
+                Utc::now(),
+                br#"{"type":"FEED_DATA","channel":3,"data":["Trade",["Trade","SPY",650.0,1000,10]]}"#
+                    .to_vec(),
+            )
+            .unwrap();
+        assert_eq!(recorder.normalize_dxlink(&raw).unwrap(), 1);
+        assert_eq!(recorder.metrics().ingress_payloads, 1);
+        assert_eq!(recorder.metrics().ingress_payload_bytes, 79);
+        assert_eq!(recorder.metrics().ingress_payloads_by_source["dxlink"], 1);
+        assert_eq!(
+            recorder.metrics().ingress_payload_bytes_by_source["dxlink"],
+            79
+        );
+        assert_eq!(recorder.metrics().raw_records, 0);
+        assert!(!raw_path.exists());
+        drop(recorder);
+        assert_eq!(
+            JournalReader::open(normalized_path)
+                .unwrap()
+                .read_all()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn discovery_ticks_are_sampled_while_active_roots_remain_full_rate() {
+        let directory = tempdir().unwrap();
+        let mut recorder = recorder(directory.path());
+        recorder.configure_underlying_sampling(5_000, ["SPY"]);
+        let started = Utc::now();
+        let payload = |symbol: &str| {
+            format!(
+                r#"{{"type":"FEED_DATA","channel":3,"data":["Trade",["Trade","{symbol}",650.0,1000,10]]}}"#
+            )
+            .into_bytes()
+        };
+        let capture = |recorder: &mut MarketRecorder, symbol: &str, at: DateTime<Utc>| {
+            let raw = recorder
+                .capture_raw("dxlink", "application/json", at, payload(symbol))
+                .unwrap();
+            recorder.normalize_dxlink(&raw).unwrap()
+        };
+
+        assert_eq!(capture(&mut recorder, "AMD", started), 1);
+        assert_eq!(
+            capture(&mut recorder, "AMD", started + chrono::Duration::seconds(1)),
+            0
+        );
+        assert_eq!(
+            capture(&mut recorder, "AMD", started + chrono::Duration::seconds(5)),
+            1
+        );
+        assert_eq!(capture(&mut recorder, "SPY", started), 1);
+        assert_eq!(
+            capture(&mut recorder, "SPY", started + chrono::Duration::seconds(1)),
+            1
+        );
+        assert_eq!(recorder.metrics().sampled_events_discarded, 1);
     }
 
     #[test]

@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+base64.workspace = true
 serde_cbor.workspace = true
 chrono.workspace = true
 clap.workspace = true
@@ -21,6 +22,7 @@ rusqlite.workspace = true
 uuid.workspace = true
 zstd.workspace = true
 tasty6-core = { path = "../../core" }
+tasty6-control = { path = "../../control" }
 tasty6-platform = { path = "../../platform" }
 tasty6-market = { path = "../../market" }
 tasty6-movers = { path = "../../movers" }

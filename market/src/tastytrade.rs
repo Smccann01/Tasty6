@@ -3,6 +3,7 @@ use chrono::{DateTime, Duration, Utc};
 use reqwest::{Client, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 const USER_AGENT: &str = "tasty6-recorder/0.1.0";
 
@@ -49,6 +50,10 @@ pub struct EquitySessionInfo {
     pub state: String,
     pub open_at: DateTime<Utc>,
     pub close_at: DateTime<Utc>,
+    /// `DXLink` stale-reconnect window. For a closed, overnight-eligible equity this spans
+    /// the previous extended close through the next session start, not the next regular open.
+    pub feed_activity_start: DateTime<Utc>,
+    pub feed_activity_end: DateTime<Utc>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -254,6 +259,82 @@ impl ReadOnlyTastyClient {
         })
     }
 
+    /// Retrieves a current index quote (VIX, SPX) as recordable market-data bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a sanitized status or transport error.
+    pub async fn index_quote(
+        &self,
+        token: &AccessToken,
+        symbol: &str,
+    ) -> Result<PublicResponse, TastyApiError> {
+        validate_symbol(symbol)?;
+        let endpoint = format!("{}/market-data/by-type", self.environment.api_base_url());
+        let response = self
+            .http
+            .get(endpoint)
+            .bearer_auth(token.expose())
+            .query(&[("index[]", symbol)])
+            .send()
+            .await
+            .map_err(|_| TastyApiError::Transport("index-quote"))?;
+        ensure_success(response.status(), "index-quote")?;
+        let received_at = Utc::now();
+        let body = response
+            .bytes()
+            .await
+            .map_err(|_| TastyApiError::Transport("index-quote"))?
+            .to_vec();
+        Ok(PublicResponse {
+            endpoint: "index-quote",
+            received_at,
+            body,
+        })
+    }
+
+    /// Retrieves volatility, liquidity, and earnings metrics for the requested underlyings.
+    ///
+    /// # Errors
+    ///
+    /// Returns a sanitized status or transport error. At most 100 symbols are accepted.
+    pub async fn market_metrics(
+        &self,
+        token: &AccessToken,
+        symbols: &[String],
+    ) -> Result<PublicResponse, TastyApiError> {
+        if symbols.is_empty() || symbols.len() > 100 {
+            return Err(TastyApiError::InvalidPagination);
+        }
+        for symbol in symbols {
+            validate_symbol(symbol)?;
+        }
+        let joined = symbols.join(",");
+        let response = self
+            .http
+            .get(format!(
+                "{}/market-metrics",
+                self.environment.api_base_url()
+            ))
+            .bearer_auth(token.expose())
+            .query(&[("symbols", joined.as_str())])
+            .send()
+            .await
+            .map_err(|_| TastyApiError::Transport("market-metrics"))?;
+        ensure_success(response.status(), "market-metrics")?;
+        let received_at = Utc::now();
+        let body = response
+            .bytes()
+            .await
+            .map_err(|_| TastyApiError::Transport("market-metrics"))?
+            .to_vec();
+        Ok(PublicResponse {
+            endpoint: "market-metrics",
+            received_at,
+            body,
+        })
+    }
+
     async fn public_bytes(
         &self,
         token: &AccessToken,
@@ -289,6 +370,93 @@ impl ReadOnlyTastyClient {
             .map_err(|_| TastyApiError::Transport(endpoint_name))?;
         ensure_success(response.status(), endpoint_name)?;
         Ok(response)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketMetric {
+    pub symbol: String,
+    pub iv_rank: Option<f64>,
+    pub implied_volatility: Option<f64>,
+    pub historical_volatility_30d: Option<f64>,
+    pub iv_minus_hv: Option<f64>,
+    pub iv_5d_change: Option<f64>,
+    pub liquidity_rating: Option<f64>,
+    pub next_earnings: Option<chrono::NaiveDate>,
+}
+
+/// Parses `/market-metrics` into IV rank (0–100), IV−HV, liquidity rating, and next earnings.
+///
+/// # Errors
+///
+/// Returns a sanitized contract error. Response bodies are never retained in the error.
+pub fn parse_market_metrics(body: &[u8]) -> Result<Vec<MarketMetric>, TastyApiError> {
+    let response: MarketMetricsResponse = serde_json::from_slice(body)
+        .map_err(|_| TastyApiError::InvalidResponse("market-metrics"))?;
+    let mut metrics = Vec::with_capacity(response.data.items.len());
+    for item in response.data.items {
+        let Some(symbol) = item.get("symbol").and_then(Value::as_str) else {
+            continue;
+        };
+        if validate_symbol(symbol).is_err() {
+            continue;
+        }
+        let iv_rank = json_ratio_as_percent(item.get("tw-implied-volatility-index-rank"))
+            .or_else(|| json_ratio_as_percent(item.get("implied-volatility-index-rank")))
+            .or_else(|| json_ratio_as_percent(item.get("implied-volatility-rank")))
+            .or_else(|| json_ratio_as_percent(item.get("tos-implied-volatility-index-rank")));
+        let implied_volatility = json_number(item.get("implied-volatility-index"))
+            .or_else(|| json_number(item.get("implied-volatility-30-day")));
+        let historical_volatility_30d = json_number(item.get("historical-volatility-30-day"));
+        let iv_minus_hv = json_number(item.get("iv-hv-30-day-difference")).or(
+            match (implied_volatility, historical_volatility_30d) {
+                (Some(iv), Some(hv)) => Some(iv - hv),
+                _ => None,
+            },
+        );
+        let iv_5d_change = json_number(item.get("implied-volatility-index-5-day-change"));
+        let liquidity_rating = json_number(item.get("liquidity-rating"));
+        let next_earnings = item
+            .get("earnings")
+            .and_then(Value::as_object)
+            .and_then(|earnings| earnings.get("expected-report-date"))
+            .and_then(Value::as_str)
+            .and_then(|value| chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").ok());
+        metrics.push(MarketMetric {
+            symbol: symbol.to_ascii_uppercase(),
+            iv_rank,
+            implied_volatility,
+            historical_volatility_30d,
+            iv_minus_hv,
+            iv_5d_change,
+            liquidity_rating,
+            next_earnings,
+        });
+    }
+    Ok(metrics)
+}
+
+fn json_number(value: Option<&Value>) -> Option<f64> {
+    let value = value?;
+    value
+        .as_f64()
+        .or_else(|| value.as_str().and_then(|item| item.parse().ok()))
+        .or_else(|| {
+            value.as_i64().and_then(|item| {
+                let converted = f64::from(i32::try_from(item).ok()?);
+                converted.is_finite().then_some(converted)
+            })
+        })
+        .filter(|item| item.is_finite())
+}
+
+fn json_ratio_as_percent(value: Option<&Value>) -> Option<f64> {
+    let raw = json_number(value)?;
+    if (0.0..=1.5).contains(&raw) {
+        Some(raw * 100.0)
+    } else {
+        Some(raw)
     }
 }
 
@@ -378,6 +546,9 @@ pub fn parse_session_state(body: &[u8]) -> Result<String, TastyApiError> {
 
 /// Extracts the current equity-session state and regular activity window.
 ///
+/// When the venue is between regular sessions the current payload omits top-level
+/// `open-at`/`close-at` and nests those times on `next-session` / `previous-session`.
+///
 /// # Errors
 ///
 /// Returns an error without embedding the response payload.
@@ -387,11 +558,58 @@ pub fn parse_equity_session(body: &[u8]) -> Result<EquitySessionInfo, TastyApiEr
     if response.data.state.trim().is_empty() {
         return Err(TastyApiError::InvalidResponse("session"));
     }
+    let (open_at, close_at) = session_activity_window(&response.data)?;
+    let (feed_activity_start, feed_activity_end) =
+        session_feed_activity_window(&response.data, open_at, close_at)?;
     Ok(EquitySessionInfo {
         state: response.data.state,
-        open_at: response.data.open_at,
-        close_at: response.data.close_at,
+        open_at,
+        close_at,
+        feed_activity_start,
+        feed_activity_end,
     })
+}
+
+fn session_feed_activity_window(
+    data: &SessionData,
+    regular_open: DateTime<Utc>,
+    regular_close: DateTime<Utc>,
+) -> Result<(DateTime<Utc>, DateTime<Utc>), TastyApiError> {
+    if let (Some(previous), Some(next)) =
+        (data.previous_session.as_ref(), data.next_session.as_ref())
+    {
+        let start = previous.close_at_ext.unwrap_or(previous.close_at);
+        let end = next.start_at.unwrap_or(next.open_at);
+        if start < end {
+            return Ok((start, end));
+        }
+    }
+    valid_session_window(regular_open, regular_close)
+}
+
+fn session_activity_window(
+    data: &SessionData,
+) -> Result<(DateTime<Utc>, DateTime<Utc>), TastyApiError> {
+    if let (Some(open_at), Some(close_at)) = (data.open_at, data.close_at) {
+        return valid_session_window(open_at, close_at);
+    }
+    let nested = data
+        .next_session
+        .as_ref()
+        .or(data.previous_session.as_ref())
+        .ok_or(TastyApiError::InvalidResponse("session"))?;
+    valid_session_window(nested.open_at, nested.close_at)
+}
+
+fn valid_session_window(
+    open_at: DateTime<Utc>,
+    close_at: DateTime<Utc>,
+) -> Result<(DateTime<Utc>, DateTime<Utc>), TastyApiError> {
+    if open_at < close_at {
+        Ok((open_at, close_at))
+    } else {
+        Err(TastyApiError::InvalidResponse("session"))
+    }
 }
 
 fn parse_decimal(value: &str) -> Option<f64> {
@@ -440,6 +658,16 @@ struct QuoteTokenData {
     #[serde(rename = "expires-at")]
     expires_at: Option<DateTime<Utc>>,
     level: String,
+}
+
+#[derive(Deserialize)]
+struct MarketMetricsResponse {
+    data: MarketMetricsData,
+}
+
+#[derive(Deserialize)]
+struct MarketMetricsData {
+    items: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -513,9 +741,25 @@ struct SessionResponse {
 struct SessionData {
     state: String,
     #[serde(rename = "open-at")]
+    open_at: Option<DateTime<Utc>>,
+    #[serde(rename = "close-at")]
+    close_at: Option<DateTime<Utc>>,
+    #[serde(rename = "next-session")]
+    next_session: Option<SessionWindow>,
+    #[serde(rename = "previous-session")]
+    previous_session: Option<SessionWindow>,
+}
+
+#[derive(Deserialize)]
+struct SessionWindow {
+    #[serde(rename = "open-at")]
     open_at: DateTime<Utc>,
     #[serde(rename = "close-at")]
     close_at: DateTime<Utc>,
+    #[serde(rename = "close-at-ext")]
+    close_at_ext: Option<DateTime<Utc>>,
+    #[serde(rename = "start-at")]
+    start_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
@@ -572,10 +816,56 @@ mod tests {
     }
 
     #[test]
+    fn market_metrics_parse_iv_rank_percent_and_earnings() {
+        let body = br#"{
+            "data": {
+                "items": [{
+                    "symbol": "SPY",
+                    "implied-volatility-index": "0.16",
+                    "tw-implied-volatility-index-rank": "0.42",
+                    "historical-volatility-30-day": "0.13",
+                    "iv-hv-30-day-difference": "0.03",
+                    "implied-volatility-index-5-day-change": "0.021",
+                    "liquidity-rating": "4",
+                    "earnings": { "expected-report-date": "2026-10-15" }
+                }]
+            }
+        }"#;
+        let parsed = parse_market_metrics(body).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].symbol, "SPY");
+        assert!((parsed[0].iv_rank.unwrap() - 42.0).abs() < f64::EPSILON);
+        assert!((parsed[0].iv_minus_hv.unwrap() - 0.03).abs() < f64::EPSILON);
+        assert!((parsed[0].iv_5d_change.unwrap() - 0.021).abs() < f64::EPSILON);
+        assert!((parsed[0].liquidity_rating.unwrap() - 4.0).abs() < f64::EPSILON);
+        assert_eq!(
+            parsed[0].next_earnings,
+            chrono::NaiveDate::from_ymd_opt(2026, 10, 15)
+        );
+    }
+
+    #[test]
     fn current_session_requires_a_nonempty_state() {
         let body = br#"{"data":{"state":"Closed","open-at":"2026-09-15T13:30:00Z","close-at":"2026-09-15T20:00:00Z"}}"#;
         assert_eq!(parse_session_state(body).unwrap(), "Closed");
         assert!(parse_session_state(br#"{"data":{"state":""}}"#).is_err());
+    }
+
+    #[test]
+    fn closed_current_session_uses_nested_next_window() {
+        let body = br#"{"data":{"instrument-collection":"Equity","next-session":{"close-at":"2026-09-28T20:00:00.000+00:00","close-at-ext":"2026-09-29T00:00:00.000+00:00","instrument-collection":"Equity","open-at":"2026-09-28T13:30:00.000+00:00","session-date":"2026-09-28","start-at":"2026-09-28T12:15:00.000+00:00"},"previous-session":{"close-at":"2026-09-25T20:00:00.000+00:00","close-at-ext":"2026-09-26T00:00:00.000+00:00","instrument-collection":"Equity","open-at":"2026-09-25T13:30:00.000+00:00","session-date":"2026-09-25","start-at":"2026-09-25T12:15:00.000+00:00"},"state":"Closed"},"context":"/market-time/equities/sessions/current"}"#;
+        let session = parse_equity_session(body).unwrap();
+        assert_eq!(session.state, "Closed");
+        assert_eq!(session.open_at.to_rfc3339(), "2026-09-28T13:30:00+00:00");
+        assert_eq!(session.close_at.to_rfc3339(), "2026-09-28T20:00:00+00:00");
+        assert_eq!(
+            session.feed_activity_start.to_rfc3339(),
+            "2026-09-26T00:00:00+00:00"
+        );
+        assert_eq!(
+            session.feed_activity_end.to_rfc3339(),
+            "2026-09-28T12:15:00+00:00"
+        );
     }
 
     #[test]

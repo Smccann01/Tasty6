@@ -2,6 +2,7 @@ import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { App } from '../src/app/App'
+import { parseAuthoritativeView } from '../src/adapters/authoritativeAdapter'
 import type { ResearchTradeView, StrategyOpportunityView, StrikeModelEvidenceView } from '../src/domain/view'
 import { authoritativeConnectedSimTestView, authoritativeHybridPositionTestView, authoritativePositionTestView, authoritativeSpreadTestView, authoritativeTestView, controlPlaneTestView, marketOnlyTestView } from './support/authoritativeView'
 
@@ -57,6 +58,7 @@ function strikeModelEvidence(): StrikeModelEvidenceView {
 
 afterEach(() => {
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
   window.history.replaceState({}, '', '/')
 })
 
@@ -186,6 +188,24 @@ describe('authoritative market application', () => {
   })
 
   it('opens a recorded forecast when the live session has not published the ticker', async () => {
+    const streams: Array<{ url: string; closed: boolean }> = []
+    class EventSourceStub {
+      readonly url: string
+      closed = false
+
+      constructor(url: string | URL) {
+        this.url = String(url)
+        streams.push(this)
+      }
+
+      addEventListener() {}
+      removeEventListener() {}
+
+      close() {
+        this.closed = true
+      }
+    }
+    vi.stubGlobal('EventSource', EventSourceStub)
     const reference = marketOnlyTestView()
     reference.symbol = 'SPY'
     reference.discoveryUniverse = ['SPY', 'AMD']
@@ -213,6 +233,8 @@ describe('authoritative market application', () => {
     expect(screen.getByRole('dialog', { name: 'AMD' })).toBeInTheDocument()
     expect(screen.getByText(/Recorded forecast for AMD/)).toBeInTheDocument()
     expect(screen.queryByText('Market data unavailable')).not.toBeInTheDocument()
+    const liveAmdStream = streams.find(({ url }) => url.includes('symbol=AMD'))
+    expect(liveAmdStream?.closed).toBe(true)
   })
 
   it('does not confuse the SIM context selector with an active simulated execution loop', async () => {
@@ -453,6 +475,73 @@ describe('authoritative market application', () => {
     await user.click(screen.getAllByText('Details')[0])
     expect(screen.getByText('prediction prediction-sim-win')).toBeInTheDocument()
     expect(screen.getByText('candidate candidate-sim-win')).toBeInTheDocument()
+  })
+
+  it('accepts range research trades with their authoritative leg counts', () => {
+    const view = marketOnlyTestView()
+    const callFly = researchTrade('call-fly', '2026-09-29', 'SPY', -10_000_000)
+    callFly.structure = 'CALL_BUTTERFLY'
+    callFly.legs.push({
+      contract_id: 'call-fly-upper',
+      action: 'BUY',
+      side: 'CALL',
+      strike_micros: 110_000_000,
+      quantity: 1,
+    })
+    const ironFly = researchTrade('iron-fly', '2026-09-29', 'SPY', -20_000_000)
+    ironFly.structure = 'IRON_BUTTERFLY'
+    ironFly.legs.push(
+      { contract_id: 'iron-fly-short-call', action: 'SELL', side: 'CALL', strike_micros: 105_000_000, quantity: 1 },
+      { contract_id: 'iron-fly-long-call', action: 'BUY', side: 'CALL', strike_micros: 110_000_000, quantity: 1 },
+    )
+    view.research = {
+      schema_version: 1,
+      status: 'LIVE_SESSION_RESEARCH_UNVALIDATED',
+      experiment_name: 'range-ledger-test',
+      source_sha256: 'b'.repeat(64),
+      code_version: 'test-code-v1',
+      config_hash: 'a'.repeat(64),
+      cost_model_version: 'cost-v1',
+      fill_policy_version: 'fill-v1',
+      observations: 2,
+      filled_trades: 2,
+      daily_summaries: [{
+        trading_date: '2026-09-29', filled_trades: 2, completed_trades: 2, open_trades: 0,
+        wins: 0, losses: 2, win_rate: 0, realized_pnl_micros: -30_000_000,
+        expectancy_micros: -15_000_000, maximum_drawdown_micros: 30_000_000,
+        total_fees_micros: 4_000_000,
+      }],
+      trades: [callFly, ironFly],
+      metrics: [{
+        population: 'SIMULATION_SELECTED', observations: 2, completed_trades: 2,
+        wins: 0, losses: 2, win_rate: 0, average_win_micros: null,
+        average_loss_micros: -15_000_000, expectancy_micros: -15_000_000,
+        total_pnl_micros: -30_000_000, maximum_drawdown_micros: 30_000_000,
+        total_slippage_micros: 0, total_fees_micros: 4_000_000,
+      }],
+    }
+
+    expect(parseAuthoritativeView(view).research?.trades).toHaveLength(2)
+
+    const malformed = structuredClone(view)
+    malformed.research?.trades?.[1]?.legs.pop()
+    expect(() => parseAuthoritativeView(malformed)).toThrow(/runtime contract \(research\)/)
+
+    const positionView = authoritativePositionTestView()
+    const position = positionView.positions[0]
+    position.structure = 'CALLBUTTERFLY'
+    position.legs?.push({
+      contractId: 'position-upper-call',
+      action: 'BUY',
+      side: 'CALL',
+      strike: 110,
+      quantity: 1,
+    })
+    expect(parseAuthoritativeView(positionView).positions[0]?.legs).toHaveLength(3)
+
+    const malformedPosition = structuredClone(positionView)
+    malformedPosition.positions[0]?.legs?.pop()
+    expect(() => parseAuthoritativeView(malformedPosition)).toThrow(/runtime contract \(positions\)/)
   })
 
   it('rejects internally inconsistent research evidence', async () => {
@@ -705,6 +794,82 @@ describe('authoritative market application', () => {
     expect(screen.getByText('SHADOW FIT · 0 remote / 1 observed')).toBeInTheDocument()
     expect(screen.getAllByText('HIGH · SHADOW').length).toBeGreaterThanOrEqual(1)
     expect(screen.getAllByText('SCENARIO_EVALUATED').length).toBeGreaterThanOrEqual(1)
+  })
+
+  it('keeps the cockpit open when warm compatibility lags the current forecast', async () => {
+    const view = structuredClone(authoritativeTestView)
+    view.forecastCompatibility = {
+      gateMode: 'SHADOW',
+      policyVersion: 'TASTYCAST_FORECAST_COMPATIBILITY_SHADOW_V1',
+      authority: 'SHADOW_ONLY_UNCALIBRATED',
+      observations: 1,
+      passes: 1,
+      shadowRejections: 0,
+      indeterminate: 0,
+      gateEligible: false,
+      evidence: [{
+        compatibilityId: 'compatibility/stale-forecast/test-snapshot/candidate/shadow-v1',
+        forecastId: 'stale-forecast',
+        snapshotId: 'test-snapshot',
+        candidateId: 'candidate-1',
+        structureKind: 'LONG_CALL',
+        objective: 'REACH_ECONOMIC_BREAKEVEN',
+        fit: 'HIGH',
+        disposition: 'PASS',
+        gateMode: 'SHADOW',
+        gateEligible: false,
+        primaryBarrier: null,
+        secondaryBarrier: null,
+        reasonCodes: ['ECONOMIC_BREAKEVEN_HIGH_REACHABILITY'],
+        policyVersion: 'TASTYCAST_FORECAST_COMPATIBILITY_SHADOW_V1',
+      }],
+    }
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue({ ok: true, json: async () => view } as Response)
+
+    render(<App />)
+
+    expect(await screen.findByText('SPY')).toBeInTheDocument()
+    expect(screen.queryByText('Market data unavailable')).not.toBeInTheDocument()
+  })
+
+  it('drops stale warm spreads when the current forecast abstains', () => {
+    const view = authoritativeSpreadTestView()
+    if (!view.forecastAcceptance) throw new Error('forecast acceptance fixture is missing')
+    view.forecastAcceptance.acceptanceId = 'current-abstain-acceptance'
+    view.forecastAcceptance.disposition = 'ABSTAIN'
+    view.forecastAcceptance.authority = 'ABSTAIN'
+
+    const parsed = parseAuthoritativeView(view)
+
+    expect(parsed.spreads).toEqual([])
+    expect(parsed.strategyOpportunities ?? []).toEqual([])
+
+    const malformedCurrent = authoritativeSpreadTestView()
+    if (!malformedCurrent.forecastAcceptance) throw new Error('forecast acceptance fixture is missing')
+    malformedCurrent.forecastAcceptance.disposition = 'ABSTAIN'
+    malformedCurrent.forecastAcceptance.authority = 'ABSTAIN'
+    expect(() => parseAuthoritativeView(malformedCurrent)).toThrow(/runtime contract/)
+  })
+
+  it('still rejects malformed compatibility for the current forecast', async () => {
+    const view = structuredClone(authoritativeTestView)
+    view.forecastCompatibility = {
+      gateMode: 'SHADOW',
+      policyVersion: 'TASTYCAST_FORECAST_COMPATIBILITY_SHADOW_V1',
+      authority: 'SHADOW_ONLY_UNCALIBRATED',
+      observations: 1,
+      passes: 1,
+      shadowRejections: 0,
+      indeterminate: 0,
+      gateEligible: false,
+      evidence: [],
+    }
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue({ ok: true, json: async () => view } as Response)
+
+    render(<App />)
+
+    expect(await screen.findByText('Market data unavailable')).toBeInTheDocument()
+    expect(screen.getByText(/failed its runtime contract/i)).toBeInTheDocument()
   })
 
   it('hides legacy expressions and spreads when the forecast gate is missing', async () => {

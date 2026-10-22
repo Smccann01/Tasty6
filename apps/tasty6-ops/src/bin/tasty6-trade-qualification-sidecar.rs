@@ -1,13 +1,13 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use clap::Parser;
+use clap::{ArgAction, Parser};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::thread;
 use std::time::{Duration, Instant};
+use tasty6_ops::projection_transport::{ProjectionSnapshot, read_snapshot_frame};
 use tasty6_options::{
     TradeQualificationInput, TradeQualificationPolicy, TradeQualificationResult, qualify_trade,
 };
@@ -24,6 +24,12 @@ struct Arguments {
     state_dir: PathBuf,
     #[arg(long, default_value_t = 500)]
     poll_interval_ms: u64,
+    /// Shared in-memory projection fan-out. When set, filesystem projection polling is disabled.
+    #[arg(long)]
+    snapshot_connect: Option<PathBuf>,
+    /// Retain independently reproduced results. Disable for the RAM-only live path.
+    #[arg(long, default_value_t = true, action = ArgAction::Set)]
+    persist_results: bool,
     /// Zero runs until interrupted.
     #[arg(long, default_value_t = 0)]
     duration_seconds: u64,
@@ -56,10 +62,20 @@ struct ActiveViewEntry {
     decision_timestamp: DateTime<Utc>,
 }
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     let arguments = Arguments::parse();
     let latest_dir = arguments.state_dir.join("latest");
-    fs::create_dir_all(&latest_dir)?;
+    if arguments.persist_results {
+        fs::create_dir_all(&latest_dir)?;
+    }
+    if let Some(socket) = arguments.snapshot_connect.as_deref() {
+        return run_memory_source(&arguments, &latest_dir, socket).await;
+    }
+    run_file_source(&arguments, &latest_dir).await
+}
+
+async fn run_file_source(arguments: &Arguments, latest_dir: &Path) -> Result<()> {
     let started = Instant::now();
     loop {
         if let Some(manifest) = load_active_manifest(&arguments.projection_root)? {
@@ -68,14 +84,16 @@ fn main() -> Result<()> {
                 .iter()
                 .map(|entry| entry.symbol.clone())
                 .collect::<BTreeSet<_>>();
-            prune_inactive_results(&latest_dir, &active_symbols)?;
+            if arguments.persist_results {
+                prune_inactive_results(latest_dir, &active_symbols)?;
+            }
             for entry in &manifest.views {
                 process_projection(
                     &arguments
                         .projection_root
                         .join("views")
                         .join(format!("{}.json", entry.symbol)),
-                    &latest_dir,
+                    arguments.persist_results.then_some(latest_dir),
                     entry,
                 )?;
             }
@@ -85,7 +103,72 @@ fn main() -> Result<()> {
         {
             break;
         }
-        thread::sleep(Duration::from_millis(arguments.poll_interval_ms.max(50)));
+        tokio::time::sleep(Duration::from_millis(arguments.poll_interval_ms.max(50))).await;
+    }
+    Ok(())
+}
+
+async fn run_memory_source(arguments: &Arguments, latest_dir: &Path, socket: &Path) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        if arguments.duration_seconds > 0
+            && started.elapsed() >= Duration::from_secs(arguments.duration_seconds)
+        {
+            return Ok(());
+        }
+        let Ok(mut stream) = tokio::net::UnixStream::connect(socket).await else {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        };
+        loop {
+            let snapshot = if arguments.duration_seconds == 0 {
+                read_snapshot_frame(&mut stream).await?
+            } else {
+                let remaining = Duration::from_secs(arguments.duration_seconds)
+                    .saturating_sub(started.elapsed());
+                match tokio::time::timeout(remaining, read_snapshot_frame(&mut stream)).await {
+                    Ok(result) => result?,
+                    Err(_) => return Ok(()),
+                }
+            };
+            let Some(snapshot) = snapshot else {
+                break;
+            };
+            process_snapshot(arguments, latest_dir, &snapshot)?;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+fn process_snapshot(
+    arguments: &Arguments,
+    latest_dir: &Path,
+    snapshot: &ProjectionSnapshot,
+) -> Result<()> {
+    let active_symbols = snapshot.views.keys().cloned().collect::<BTreeSet<_>>();
+    if arguments.persist_results {
+        prune_inactive_results(latest_dir, &active_symbols)?;
+    }
+    for (symbol, projection) in &snapshot.views {
+        let snapshot_id = projection
+            .get("snapshotId")
+            .and_then(Value::as_str)
+            .context("memory projection is missing snapshotId")?;
+        let decision_timestamp = projection
+            .get("decisionTimestamp")
+            .and_then(Value::as_str)
+            .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+            .map(|value| value.with_timezone(&Utc))
+            .context("memory projection has an invalid decisionTimestamp")?;
+        process_projection_value(
+            projection,
+            arguments.persist_results.then_some(latest_dir),
+            &ActiveViewEntry {
+                symbol: symbol.clone(),
+                snapshot_id: snapshot_id.to_owned(),
+                decision_timestamp,
+            },
+        )?;
     }
     Ok(())
 }
@@ -127,12 +210,24 @@ fn prune_inactive_results(latest_dir: &Path, active: &BTreeSet<String>) -> Resul
     Ok(())
 }
 
-fn process_projection(path: &Path, latest_dir: &Path, active: &ActiveViewEntry) -> Result<()> {
+fn process_projection(
+    path: &Path,
+    latest_dir: Option<&Path>,
+    active: &ActiveViewEntry,
+) -> Result<()> {
     let Ok(bytes) = fs::read(path) else {
         return Ok(());
     };
     let projection: Value = serde_json::from_slice(&bytes)
         .with_context(|| format!("invalid projection {}", path.display()))?;
+    process_projection_value(&projection, latest_dir, active)
+}
+
+fn process_projection_value(
+    projection: &Value,
+    latest_dir: Option<&Path>,
+    active: &ActiveViewEntry,
+) -> Result<()> {
     let Some(symbol) = projection.get("symbol").and_then(Value::as_str) else {
         return Ok(());
     };
@@ -182,10 +277,13 @@ fn process_projection(path: &Path, latest_dir: &Path, active: &ActiveViewEntry) 
         inline_mismatches: mismatches,
         results,
     };
-    write_atomic(
-        &latest_dir.join(format!("{}.json", safe_symbol(symbol))),
-        &serde_json::to_vec_pretty(&output)?,
-    )
+    if let Some(latest_dir) = latest_dir {
+        write_atomic(
+            &latest_dir.join(format!("{}.json", safe_symbol(symbol))),
+            &serde_json::to_vec_pretty(&output)?,
+        )?;
+    }
+    Ok(())
 }
 
 fn safe_symbol(symbol: &str) -> String {
@@ -251,7 +349,7 @@ mod tests {
             decision_timestamp: decision,
         };
 
-        process_projection(&projection_path, &latest, &active).unwrap();
+        process_projection(&projection_path, Some(&latest), &active).unwrap();
 
         assert!(!latest.join("AMD.json").exists());
     }

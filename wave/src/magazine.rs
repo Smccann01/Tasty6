@@ -7,7 +7,7 @@ use tasty6_core::{
 
 use crate::{Direction, FAST_WAVE_AUTHORITY, RemainingExcursionCurve};
 
-pub const MAGAZINE_POLICY_VERSION: &str = "FAST_WAVE_MAGAZINE_V2";
+pub const MAGAZINE_POLICY_VERSION: &str = "FAST_WAVE_MAGAZINE_V3";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -114,14 +114,14 @@ pub struct MagazineFreshnessPolicy {
 impl Default for MagazineFreshnessPolicy {
     fn default() -> Self {
         Self {
-            // A warm build may begin between sparse option quote updates. Five seconds keeps the
-            // prebuilt ticket usable without weakening the independent two-second fire last-look.
-            quote_ttl_ms: 5_000,
-            ticket_ttl_ms: 3_000,
-            consider_ttl_ms: 3_000,
+            // DXLink option quotes often land every few seconds, not every 250ms. Fifteen seconds
+            // keeps a warm ticket usable across that cadence. Fire last-look is eight seconds.
+            quote_ttl_ms: 15_000,
+            ticket_ttl_ms: 15_000,
+            consider_ttl_ms: 15_000,
             // DXLink publishes authoritative option Greeks roughly every five minutes. Tickets
-            // still require a two-second quote and a three-second consider snapshot; this small
-            // cadence buffer avoids treating a healthy sparse-Greek stream as a dead feed.
+            // still require a two-second fire last-look quote; this cadence buffer avoids treating
+            // a healthy sparse-Greek stream as a dead feed.
             greeks_ttl_ms: 330_000,
         }
     }
@@ -180,7 +180,7 @@ pub fn arm_candidate(
     policy: MagazineFreshnessPolicy,
 ) -> ArmResult {
     let mut reasons = Vec::new();
-    if candidate.direction == Direction::None {
+    if candidate.direction == Direction::None && !range_structure(&candidate.structure) {
         reasons.push(ArmBlockReason::DirectionMissing);
     }
     if candidate.legs.is_empty() {
@@ -260,6 +260,18 @@ pub fn arm_candidate(
     })
 }
 
+fn range_structure(structure: &str) -> bool {
+    matches!(
+        structure,
+        "IRON_CONDOR"
+            | "IRON_BUTTERFLY"
+            | "CALL_BUTTERFLY"
+            | "PUT_BUTTERFLY"
+            | "CALL_CALENDAR_DEBIT"
+            | "PUT_CALENDAR_DEBIT"
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MagazineSnapshot {
     pub generation_id: MagazineGenerationId,
@@ -334,14 +346,25 @@ mod tests {
         let ArmResult::Armed(ticket) = result else {
             panic!("candidate must arm")
         };
-        assert_eq!((ticket.armed_until - now).num_milliseconds(), 3_000);
+        assert_eq!((ticket.armed_until - now).num_milliseconds(), 15_000);
+    }
+
+    #[test]
+    fn quote_inside_option_cadence_still_arms() {
+        let now = Utc.timestamp_opt(1_750_000_000, 0).unwrap();
+        let mut within_cadence = candidate(now);
+        within_cadence.legs[0].quote_observed_at = now - chrono::Duration::milliseconds(8_000);
+        assert!(matches!(
+            arm_candidate(within_cadence, now, MagazineFreshnessPolicy::default()),
+            ArmResult::Armed(_)
+        ));
     }
 
     #[test]
     fn stale_quote_returns_to_staged_instead_of_reusing_optimistically() {
         let now = Utc.timestamp_opt(1_750_000_000, 0).unwrap();
         let mut stale = candidate(now);
-        stale.legs[0].quote_observed_at = now - chrono::Duration::milliseconds(5_001);
+        stale.legs[0].quote_observed_at = now - chrono::Duration::milliseconds(15_001);
         let ArmResult::Staged(staged) =
             arm_candidate(stale, now, MagazineFreshnessPolicy::default())
         else {

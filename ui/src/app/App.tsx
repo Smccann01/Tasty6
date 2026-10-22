@@ -44,10 +44,14 @@ export function App() {
     if (!source.url) return
     let active = true
     lastProjectionDigest.current = null
+    const stream = source.streamUrl && typeof EventSource !== 'undefined'
+      ? new EventSource(source.streamUrl)
+      : null
     const load = async () => {
       try {
         const loaded = await loadAuthoritativeProjection(source.url as string, requestedSymbol)
         if (!active) return
+        if (loaded.recordedFallback) stream?.close()
         if (requestedSymbol && loaded.view.symbol !== requestedSymbol) {
           setForecastStatus(`No published forecast for ${requestedSymbol} in this session`)
           setRequestedSymbol(null)
@@ -83,9 +87,6 @@ export function App() {
       }
     }
     void load()
-    const stream = source.streamUrl && typeof EventSource !== 'undefined'
-      ? new EventSource(source.streamUrl)
-      : null
     const onProjection = (event: MessageEvent<string>) => {
       if (!active) return
       const digest = event.lastEventId || null
@@ -295,7 +296,7 @@ function ContractApplication({ view, moverSelected, onMoverSelect, forecastStatu
     )} cockpitOpen={cockpitOpen} onCockpitToggle={() => setCockpitOpen((open) => !open)}>
       <MoverRail movers={view.movers} positions={view.positions} selected={moverSelected} onSelect={onMoverSelect} availability={view.availability.movers} />
       {cockpitOpen ? (
-        <Cockpit control={dockView.controlPlane} positions={dockView.positions} onClose={() => setCockpitOpen(false)} />
+        <Cockpit control={dockView.controlPlane} positions={dockView.positions} symbol={dockView.symbol} onClose={() => setCockpitOpen(false)} />
       ) : (
       <div className="primary-workspace">
         <WaveChartV2
@@ -414,7 +415,7 @@ function ReplayApplication({ view, moverSelected, onMoverSelect, forecastStatus,
     )} cockpitOpen={cockpitOpen} onCockpitToggle={() => setCockpitOpen((open) => !open)}>
       <MoverRail movers={view.movers} positions={view.positions} selected={moverSelected} onSelect={onMoverSelect} availability={view.availability.movers} />
       {cockpitOpen ? (
-        <Cockpit control={dockView.controlPlane} positions={dockView.positions} onClose={() => setCockpitOpen(false)} />
+        <Cockpit control={dockView.controlPlane} positions={dockView.positions} symbol={dockView.symbol} onClose={() => setCockpitOpen(false)} />
       ) : (
       <div className="primary-workspace">
         <WaveChartV2

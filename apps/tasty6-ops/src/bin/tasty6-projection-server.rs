@@ -30,7 +30,7 @@ use tasty6_wave::{
     TRADE_MULTI_LEARNER_SCHEMA_VERSION, TradeLearnerActivation, TradeLearnerArtifactMarker,
     TradeMultiLearnerArtifact, validate_trade_learner_activation,
 };
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::{TcpListener, UnixListener, UnixStream};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -44,15 +44,27 @@ struct Arguments {
     bind: String,
     #[arg(long, default_value_t = 250)]
     interval_ms: u64,
-    /// Optional RAM-first latest-state socket. Files remain a fail-closed startup/failover path.
-    #[arg(long)]
+    /// Optional RAM-first latest-state socket. Files remain a startup/failover path in this
+    /// legacy listener mode.
+    #[arg(long, conflicts_with = "snapshot_connect")]
     snapshot_socket: Option<PathBuf>,
+    /// Connect to the shared in-memory state fan-out instead of owning the producer socket.
+    #[arg(long, conflicts_with = "snapshot_socket")]
+    snapshot_connect: Option<PathBuf>,
     /// Optional SIM-only command inbox shared with `tasty6-session-engine`.
     #[arg(long)]
     operator_inbox: Option<PathBuf>,
     /// Optional bounded learner-artifact directory exposed read-only to the cockpit.
     #[arg(long)]
     learning_root: Option<PathBuf>,
+    /// Optional shadow volatility report exposed read-only to the cockpit. The report never
+    /// changes execution authority.
+    #[arg(long)]
+    volatility_report: Option<PathBuf>,
+    /// Optional health/status artifact for the live shadow-volatility producer. When present,
+    /// an uninitialized producer prevents an older report from being presented as current.
+    #[arg(long)]
+    volatility_status: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -62,8 +74,11 @@ struct AppState {
     performance: Arc<Mutex<PerformanceMonitor>>,
     operator_inbox: Option<Arc<PathBuf>>,
     learning_root: Option<Arc<PathBuf>>,
+    volatility_report: Option<Arc<PathBuf>>,
+    volatility_status: Option<Arc<PathBuf>>,
     snapshot_cache: Arc<RwLock<Option<Arc<ProjectionSnapshot>>>>,
     snapshot_socket_enabled: bool,
+    file_fallback_enabled: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -73,6 +88,25 @@ struct ProjectionQuery {
     market_hours: Option<String>,
     execution_mode: Option<String>,
     broker_environment: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct VolatilityQuery {
+    symbol: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VolatilityPipelineStatus {
+    schema_version: u16,
+    status: String,
+    detail: String,
+    session: String,
+    checked_at: DateTime<Utc>,
+    attempts: u64,
+    published: u64,
+    authority: String,
+    broker_write_capability: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -126,9 +160,17 @@ struct StreamCursor {
     state: AppState,
     query: ProjectionQuery,
     last_digest: Option<String>,
+    has_polled: bool,
+    consecutive_errors: u32,
+}
+
+fn stream_poll_delay(interval: Duration, consecutive_errors: u32) -> Duration {
+    let backoff_shift = consecutive_errors.min(4);
+    interval.saturating_mul(1_u32 << backoff_shift)
 }
 
 #[tokio::main]
+#[allow(clippy::too_many_lines)]
 async fn main() -> Result<()> {
     let arguments = Arguments::parse();
     if !(100..=1_000).contains(&arguments.interval_ms) {
@@ -140,7 +182,8 @@ async fn main() -> Result<()> {
             arguments.projection_root.display()
         )
     })?;
-    if !root.join("replay-view.json").is_file() {
+    let file_fallback_enabled = arguments.snapshot_connect.is_none();
+    if file_fallback_enabled && !root.join("replay-view.json").is_file() {
         bail!("projection root does not contain replay-view.json");
     }
     let operator_inbox = if let Some(path) = arguments.operator_inbox {
@@ -152,7 +195,8 @@ async fn main() -> Result<()> {
     };
     let snapshot_cache = Arc::new(RwLock::new(None));
     let performance_monitor = Arc::new(Mutex::new(PerformanceMonitor::default()));
-    let snapshot_socket_enabled = arguments.snapshot_socket.is_some();
+    let snapshot_socket_enabled =
+        arguments.snapshot_socket.is_some() || arguments.snapshot_connect.is_some();
     let learning_root = arguments
         .learning_root
         .as_deref()
@@ -160,10 +204,19 @@ async fn main() -> Result<()> {
         .transpose()
         .context("learning root is unavailable")?
         .map(Arc::new);
+    let volatility_report = arguments.volatility_report.map(Arc::new);
+    let volatility_status = arguments.volatility_status.map(Arc::new);
     if let Some(path) = arguments.snapshot_socket.as_deref() {
         let listener = bind_snapshot_listener(path).await?;
         tokio::spawn(run_snapshot_listener(
             listener,
+            Arc::clone(&snapshot_cache),
+            Arc::clone(&performance_monitor),
+        ));
+    }
+    if let Some(path) = arguments.snapshot_connect.as_ref() {
+        tokio::spawn(run_snapshot_connector(
+            path.clone(),
             Arc::clone(&snapshot_cache),
             Arc::clone(&performance_monitor),
         ));
@@ -174,15 +227,20 @@ async fn main() -> Result<()> {
         performance: performance_monitor,
         operator_inbox,
         learning_root,
+        volatility_report,
+        volatility_status,
         snapshot_cache,
         snapshot_socket_enabled,
+        file_fallback_enabled,
     };
     let app = Router::new()
         .route("/projection-api/health", get(health))
         .route("/projection-api/view", get(view))
+        .route("/projection-api/heart", get(heart))
         .route("/projection-api/stream", get(projection_stream))
         .route("/projection-api/performance", get(performance))
         .route("/projection-api/learners", get(learners))
+        .route("/projection-api/volatility", get(volatility))
         .route("/operator-api/commands", post(operator_command))
         .with_state(state.clone());
     let listener = TcpListener::bind(&arguments.bind)
@@ -193,9 +251,14 @@ async fn main() -> Result<()> {
     println!("UPDATE_INTERVAL   {}ms", arguments.interval_ms);
     println!(
         "SNAPSHOT_TRANSPORT {}",
-        arguments.snapshot_socket.as_ref().map_or_else(
-            || "FILE_FALLBACK_ONLY".to_owned(),
-            |path| format!("UNIX_SOCKET {}", path.display())
+        arguments.snapshot_connect.as_ref().map_or_else(
+            || {
+                arguments.snapshot_socket.as_ref().map_or_else(
+                    || "FILE_FALLBACK_ONLY".to_owned(),
+                    |path| format!("UNIX_SOCKET_LISTEN {}", path.display()),
+                )
+            },
+            |path| format!("MEMORY_STATE_CONNECT {}", path.display()),
         )
     );
     println!(
@@ -205,6 +268,13 @@ async fn main() -> Result<()> {
         } else {
             "DISABLED"
         }
+    );
+    println!(
+        "VOLATILITY_EVIDENCE {}",
+        state.volatility_report.as_deref().map_or_else(
+            || "DISABLED".to_owned(),
+            |path| format!("READ_ONLY {}", path.display())
+        )
     );
     axum::serve(listener, app)
         .await
@@ -253,34 +323,72 @@ async fn run_snapshot_listener(
                         return;
                     }
                 };
-                let replace = {
-                    let mut current = cache
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let replace = current.as_ref().is_none_or(|active| {
-                        snapshot.generated_at > active.generated_at
-                            || (snapshot.run_id == active.run_id
-                                && snapshot.generation > active.generation)
-                    });
-                    if replace {
-                        *current = Some(Arc::new(snapshot));
-                    }
-                    replace
-                };
-                performance
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .increment(
-                        if replace {
-                            "snapshot_transport_generations_received"
-                        } else {
-                            "snapshot_transport_obsolete_generations_dropped"
-                        },
-                        1,
-                    );
+                cache_snapshot(&cache, &performance, snapshot);
             }
         });
     }
+}
+
+async fn run_snapshot_connector(
+    path: PathBuf,
+    cache: Arc<RwLock<Option<Arc<ProjectionSnapshot>>>>,
+    performance: Arc<Mutex<PerformanceMonitor>>,
+) {
+    loop {
+        let Ok(mut stream) = UnixStream::connect(&path).await else {
+            performance
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .increment("snapshot_memory_store_connect_errors", 1);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        };
+        performance
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .increment("snapshot_memory_store_connections", 1);
+        loop {
+            let Ok(Some(snapshot)) = read_snapshot_frame(&mut stream).await else {
+                performance
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .increment("snapshot_memory_store_disconnects", 1);
+                break;
+            };
+            cache_snapshot(&cache, &performance, snapshot);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+fn cache_snapshot(
+    cache: &RwLock<Option<Arc<ProjectionSnapshot>>>,
+    performance: &Mutex<PerformanceMonitor>,
+    snapshot: ProjectionSnapshot,
+) {
+    let replace = {
+        let mut current = cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let replace = current
+            .as_ref()
+            .is_none_or(|active| snapshot.is_newer_than(active));
+        if replace {
+            *current = Some(Arc::new(snapshot));
+        }
+        replace
+    };
+    performance
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .increment(
+            if replace {
+                "snapshot_transport_generations_received"
+            } else {
+                "snapshot_transport_obsolete_generations_dropped"
+            },
+            1,
+        );
 }
 
 async fn operator_command(
@@ -421,6 +529,8 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
         interval_ms: state.interval.as_millis(),
         transport: if cached.is_some() {
             "UNIX_SOCKET_MEMORY"
+        } else if !state.file_fallback_enabled {
+            "MEMORY_UNAVAILABLE_FAIL_CLOSED"
         } else if state.snapshot_socket_enabled {
             "FILE_FALLBACK_AWAITING_SOCKET"
         } else {
@@ -537,6 +647,201 @@ async fn learners(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
+async fn volatility(
+    State(state): State<AppState>,
+    Query(query): Query<VolatilityQuery>,
+) -> Response {
+    let pipeline_status = match state.volatility_status.as_deref() {
+        Some(path) => match load_volatility_pipeline_status(path).await {
+            Ok(status) => Some(status),
+            Err(error) => return error.into_response(),
+        },
+        None => None,
+    };
+    if let Some(status) = pipeline_status.as_ref()
+        && status.published == 0
+    {
+        return (
+            StatusCode::TOO_EARLY,
+            [
+                ("content-type", "application/json"),
+                ("cache-control", "no-store"),
+            ],
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 1,
+                "authority": "READ_ONLY_VOLATILITY_PIPELINE_NO_EXECUTION_AUTHORITY",
+                "pipelineStatus": status,
+            }))
+            .expect("volatility pipeline status must serialize"),
+        )
+            .into_response();
+    }
+    let Some(path) = state.volatility_report.as_deref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "volatility evidence is disabled",
+        )
+            .into_response();
+    };
+    let Ok(metadata) = tokio::fs::metadata(path).await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "volatility evidence is unavailable",
+        )
+            .into_response();
+    };
+    if !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "volatility evidence is invalid",
+        )
+            .into_response();
+    }
+    let Ok(bytes) = tokio::fs::read(path).await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "volatility evidence is unavailable",
+        )
+            .into_response();
+    };
+    let Ok(mut report) = serde_json::from_slice::<Value>(&bytes) else {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "volatility evidence is invalid",
+        )
+            .into_response();
+    };
+    let observed_at = match validate_volatility_report(&report, &query) {
+        Ok(value) => value,
+        Err(error) => return error.into_response(),
+    };
+    let age_seconds = (Utc::now() - observed_at).num_seconds().max(0);
+    let Some(object) = report.as_object_mut() else {
+        return ProjectionError::Invalid.into_response();
+    };
+    object.insert(
+        "projectionStatus".to_owned(),
+        serde_json::json!({
+            "servedAt": Utc::now(),
+            "ageSeconds": age_seconds,
+            "stale": age_seconds > 120,
+            "authority": "READ_ONLY_VOLATILITY_PROJECTION_NO_EXECUTION_AUTHORITY"
+        }),
+    );
+    if let Some(status) = pipeline_status {
+        object.insert(
+            "pipelineStatus".to_owned(),
+            serde_json::to_value(status).expect("validated volatility status must serialize"),
+        );
+    }
+    (
+        StatusCode::OK,
+        [
+            ("content-type", "application/json"),
+            ("cache-control", "no-store"),
+        ],
+        serde_json::to_vec(&report).expect("validated volatility report must serialize"),
+    )
+        .into_response()
+}
+
+async fn load_volatility_pipeline_status(
+    path: &Path,
+) -> Result<VolatilityPipelineStatus, ProjectionError> {
+    let metadata = tokio::fs::metadata(path)
+        .await
+        .map_err(|_| ProjectionError::Unavailable)?;
+    if !metadata.is_file() || metadata.len() > 64 * 1024 {
+        return Err(ProjectionError::Invalid);
+    }
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|_| ProjectionError::Unavailable)?;
+    let status: VolatilityPipelineStatus =
+        serde_json::from_slice(&bytes).map_err(|_| ProjectionError::Invalid)?;
+    validate_volatility_pipeline_status(&status)?;
+    Ok(status)
+}
+
+fn validate_volatility_pipeline_status(
+    status: &VolatilityPipelineStatus,
+) -> Result<(), ProjectionError> {
+    if status.schema_version != 1
+        || !matches!(status.status.as_str(), "WARMING" | "PUBLISHED")
+        || status.detail.is_empty()
+        || status.session.is_empty()
+        || status.attempts == 0
+        || status.published > status.attempts
+        || status.authority != "REPLAY_SHADOW_SIM_ONLY_NO_BROKER_WRITE_AUTHORITY"
+        || status.broker_write_capability != "NONE"
+    {
+        return Err(ProjectionError::Invalid);
+    }
+    Ok(())
+}
+
+fn validate_volatility_report(
+    report: &Value,
+    query: &VolatilityQuery,
+) -> Result<DateTime<Utc>, ProjectionError> {
+    if report.get("schemaVersion").and_then(Value::as_u64) != Some(1)
+        || report.get("authority").and_then(Value::as_str)
+            != Some("REPLAY_SHADOW_SIM_ONLY_NO_BROKER_WRITE_AUTHORITY")
+    {
+        return Err(ProjectionError::Invalid);
+    }
+    let surface = report
+        .get("surface")
+        .and_then(Value::as_object)
+        .ok_or(ProjectionError::Invalid)?;
+    let underlying = surface
+        .get("underlying_symbol")
+        .and_then(Value::as_str)
+        .ok_or(ProjectionError::Invalid)?;
+    if let Some(requested) = query.symbol.as_deref()
+        && normalize_symbol_query(requested)? != underlying.to_ascii_uppercase()
+    {
+        return Err(ProjectionError::Unavailable);
+    }
+    if !matches!(
+        surface.get("authority").and_then(Value::as_str),
+        Some("HEALTHY_RESEARCH" | "DEGRADED_RESEARCH" | "UNAVAILABLE")
+    ) {
+        return Err(ProjectionError::Invalid);
+    }
+    let volatility = report
+        .get("volatilityState")
+        .and_then(Value::as_object)
+        .ok_or(ProjectionError::Invalid)?;
+    let permission = report
+        .get("variancePermission")
+        .and_then(Value::as_object)
+        .ok_or(ProjectionError::Invalid)?;
+    let vrp_star = volatility
+        .get("vrp_star")
+        .and_then(Value::as_f64)
+        .ok_or(ProjectionError::Invalid)?;
+    if !vrp_star.is_finite()
+        || volatility.get("underlying_symbol").and_then(Value::as_str) != Some(underlying)
+        || permission
+            .get("allow_short_variance")
+            .and_then(Value::as_bool)
+            .is_none()
+        || permission
+            .get("allow_long_variance")
+            .and_then(Value::as_bool)
+            .is_none()
+    {
+        return Err(ProjectionError::Invalid);
+    }
+    surface
+        .get("observed_at")
+        .and_then(Value::as_str)
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .map(|value| value.with_timezone(&Utc))
+        .ok_or(ProjectionError::Invalid)
+}
+
 async fn load_projected_learner_activation(
     path: &Path,
 ) -> Result<Option<TradeLearnerActivation>, ()> {
@@ -550,6 +855,31 @@ async fn load_projected_learner_activation(
     let activation = serde_json::from_slice::<TradeLearnerActivation>(&bytes).map_err(|_| ())?;
     validate_trade_learner_activation(&activation).map_err(|_| ())?;
     Ok(Some(activation))
+}
+
+async fn heart(State(state): State<AppState>) -> Response {
+    let path = state.projection_root.join("heart.json");
+    match tokio::fs::read(&path).await {
+        Ok(bytes) if !bytes.is_empty() && bytes.len() <= 256 * 1024 => (
+            StatusCode::OK,
+            [
+                ("content-type", "application/json"),
+                ("cache-control", "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "heart snapshot is invalid",
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "heart snapshot is unavailable",
+        )
+            .into_response(),
+    }
 }
 
 async fn view(State(state): State<AppState>, Query(query): Query<ProjectionQuery>) -> Response {
@@ -584,14 +914,22 @@ async fn projection_stream(
         state,
         query,
         last_digest: None,
+        has_polled: false,
+        consecutive_errors: 0,
     };
     let output = stream::unfold(cursor, |mut cursor| async move {
-        if cursor.last_digest.is_some() {
-            tokio::time::sleep(cursor.state.interval).await;
+        if cursor.has_polled {
+            tokio::time::sleep(stream_poll_delay(
+                cursor.state.interval,
+                cursor.consecutive_errors,
+            ))
+            .await;
         }
+        cursor.has_polled = true;
         let delivery_started = Instant::now();
         let event = match load_projection(&cursor.state, &cursor.query).await {
             Ok((digest, bytes)) if cursor.last_digest.as_deref() != Some(&digest) => {
+                cursor.consecutive_errors = 0;
                 cursor.last_digest = Some(digest.clone());
                 let mut monitor = cursor
                     .state
@@ -607,6 +945,7 @@ async fn projection_stream(
                     .data(payload.as_ref())
             }
             Ok(_) => {
+                cursor.consecutive_errors = 0;
                 cursor
                     .state
                     .performance
@@ -616,6 +955,7 @@ async fn projection_stream(
                 Event::default().comment("unchanged")
             }
             Err(error) => {
+                cursor.consecutive_errors = cursor.consecutive_errors.saturating_add(1);
                 cursor
                     .state
                     .performance
@@ -644,6 +984,8 @@ async fn load_projection(
     validate_query(query)?;
     let (value, transport) = if let Some(snapshot) = cached_snapshot(state) {
         (projection_from_snapshot(&snapshot, query)?, "memory")
+    } else if !state.file_fallback_enabled {
+        return Err(ProjectionError::Unavailable);
     } else {
         (projection_from_files(state, query).await?, "file")
     };
@@ -680,6 +1022,9 @@ fn cached_snapshot(state: &AppState) -> Option<Arc<ProjectionSnapshot>> {
 async fn authoritative_base_value(state: &AppState) -> Result<Value, ProjectionError> {
     if let Some(snapshot) = cached_snapshot(state) {
         return Ok(snapshot.base.clone());
+    }
+    if !state.file_fallback_enabled {
+        return Err(ProjectionError::Unavailable);
     }
     let bytes = tokio::fs::read(state.projection_root.join("replay-view.json"))
         .await
@@ -1015,6 +1360,15 @@ mod tests {
     use chrono::TimeZone;
 
     #[test]
+    fn stream_errors_back_off_without_delaying_the_initial_poll() {
+        let interval = Duration::from_millis(250);
+        assert_eq!(stream_poll_delay(interval, 0), interval);
+        assert_eq!(stream_poll_delay(interval, 1), Duration::from_millis(500));
+        assert_eq!(stream_poll_delay(interval, 4), Duration::from_secs(4));
+        assert_eq!(stream_poll_delay(interval, 20), Duration::from_secs(4));
+    }
+
+    #[test]
     fn projection_path_rejects_traversal_and_unknown_symbols() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("views")).unwrap();
@@ -1075,6 +1429,65 @@ mod tests {
         assert!(matches!(
             validate_context(&value, &rejected),
             Err(ProjectionError::ContextNotActive)
+        ));
+    }
+
+    #[test]
+    fn volatility_projection_validates_authority_symbol_and_permission() {
+        let report = serde_json::json!({
+            "schemaVersion": 1,
+            "authority": "REPLAY_SHADOW_SIM_ONLY_NO_BROKER_WRITE_AUTHORITY",
+            "surface": {
+                "underlying_symbol": "SPY",
+                "observed_at": "2026-09-29T15:00:00Z",
+                "authority": "HEALTHY_RESEARCH"
+            },
+            "volatilityState": {
+                "underlying_symbol": "SPY",
+                "vrp_star": 0.0125
+            },
+            "variancePermission": {
+                "allow_short_variance": true,
+                "allow_long_variance": false
+            }
+        });
+        let matching = VolatilityQuery {
+            symbol: Some("spy".to_owned()),
+        };
+        assert!(validate_volatility_report(&report, &matching).is_ok());
+        let wrong_symbol = VolatilityQuery {
+            symbol: Some("QQQ".to_owned()),
+        };
+        assert!(matches!(
+            validate_volatility_report(&report, &wrong_symbol),
+            Err(ProjectionError::Unavailable)
+        ));
+        let mut wrong_authority = report;
+        wrong_authority["authority"] = serde_json::json!("LIVE");
+        assert!(matches!(
+            validate_volatility_report(&wrong_authority, &matching),
+            Err(ProjectionError::Invalid)
+        ));
+    }
+
+    #[test]
+    fn volatility_pipeline_status_cannot_claim_broker_write_authority() {
+        let mut status = VolatilityPipelineStatus {
+            schema_version: 1,
+            status: "WARMING".to_owned(),
+            detail: "collecting fixed-contract observations".to_owned(),
+            session: "volatility-shadow-test-SPY".to_owned(),
+            checked_at: Utc::now(),
+            attempts: 3,
+            published: 0,
+            authority: "REPLAY_SHADOW_SIM_ONLY_NO_BROKER_WRITE_AUTHORITY".to_owned(),
+            broker_write_capability: "NONE".to_owned(),
+        };
+        assert!(validate_volatility_pipeline_status(&status).is_ok());
+        status.broker_write_capability = "LIVE".to_owned();
+        assert!(matches!(
+            validate_volatility_pipeline_status(&status),
+            Err(ProjectionError::Invalid)
         ));
     }
 

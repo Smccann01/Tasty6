@@ -243,8 +243,9 @@ fn absorb_session(audit: &mut CanonicalAudit, event: &tasty6_core::EventEnvelope
         .payload
         .get("data")
         .context("session event has no data object")?;
-    let open_at = parse_timestamp(data, "open-at")?;
-    let close_at = parse_timestamp(data, "close-at")?;
+    let window = session_window_value(data).context("session event has no regular window")?;
+    let open_at = parse_timestamp(window, "open-at")?;
+    let close_at = parse_timestamp(window, "close-at")?;
     audit.regular_open.get_or_insert(open_at);
     audit.regular_close.get_or_insert(close_at);
     audit.session_observed_first = Some(
@@ -262,6 +263,15 @@ fn absorb_session(audit: &mut CanonicalAudit, event: &tasty6_core::EventEnvelope
             }),
     );
     Ok(())
+}
+
+fn session_window_value(data: &serde_json::Value) -> Option<&serde_json::Value> {
+    if data.get("open-at").is_some() && data.get("close-at").is_some() {
+        return Some(data);
+    }
+    data.get("next-session")
+        .or_else(|| data.get("previous-session"))
+        .filter(|window| window.get("open-at").is_some() && window.get("close-at").is_some())
 }
 
 fn parse_timestamp(value: &serde_json::Value, field: &str) -> Result<DateTime<Utc>> {

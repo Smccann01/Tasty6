@@ -1,9 +1,12 @@
 # Tasty 6
 
-Tasty 6 is a local-first options research and simulation cockpit. It captures real market data,
-replays it deterministically, produces causal underlying forecasts, evaluates real option contracts
-and defined-risk spreads after modeled costs, and runs eligible ideas through bounded simulated
-execution and position management.
+Tasty 6 is a local-first options research and simulation cockpit. Its normal session consumes a
+bounded real-market stream in RAM, produces causal forecasts and volatility/structure evidence,
+evaluates real option contracts and defined-risk spreads after modeled costs, and runs eligible
+ideas through bounded simulated execution and position management. Each matured lesson updates
+compact learner state immediately; routine market observations are then discarded instead of being
+kept as a recording of the market. Deterministic disk-backed recording and replay remain explicit,
+operator-staged engineering tools rather than the default live path.
 
 The browser is an operator view over authoritative backend projections. It does not calculate
 trades, fabricate missing values, or fall back to demo fixtures. When evidence is stale or absent,
@@ -15,47 +18,66 @@ the application shows that state explicitly.
 
 ## How the application works
 
+The system is organized as a five-layer stack:
+
+| Layer | Current responsibility |
+|---|---|
+| **1. Ingest Engine** | Bounded tastytrade REST/DXLink acquisition, normalization, mover discovery, option-chain hydration, and freshness. The ordinary session bus is tmpfs; raw payload retention is off. |
+| **2. Surface Engine** | Black-76 inversion, parity forwards, deterministic raw-SVI slices, residual/arbitrage checks, expected realized variance, volatility-of-volatility, and `VRP*`. This path is research/shadow authority; SSVI and direct OPRA/ITCH feeds are not yet integrated. |
+| **3. Signal & Portfolio Engine** | TastyCast, Wave, structure/permission evidence, defined-risk construction, portfolio limits, and fast mirror-pair SIM learning. |
+| **4. Execution & Hedge Router** | Atomic simulated multi-leg orders, conservative fills, position management, one-shot protection/reversal, and shadow vanna/charm-aware hedge intents. Hedge intents do not route orders. |
+| **5. Risk, Attribution & Kill Module** | Fly-by-wire profiles and interlocks, exposure/P&L attribution, variance breakers, freshness/backpressure halts, and the isolated live boundary. |
+
 ```text
-tastytrade REST + DXLink
+tastytrade REST + DXLink (read only)
           │
           ▼
- append-only raw and normalized journals
-          │
-          ├──────────────► deterministic replay and post-session learning
-          │
-          ▼
- movers + TastyCast forecasts + optional Wave evidence
+ normalize in RAM → bounded normalized bus in tmpfs ───────┐
+          │                                                │
+          ▼                                                ▼
+ movers + TastyCast/Wave + surface/VRP*/structure     explicit replay tools
           │
           ▼
- warm path: shared ScenarioSet → option/spread evaluation → pre-cleared magazine
+ shared ScenarioSet → option/spread shelves → fly-by-wire/risk gate
           │                                      │
-          │                         immutable ARMED tickets (3 s TTL)
-          │                                      ▼
- market ticks → 250 ms hot features → 1 s entry / protected 500 ms reversal → last-look risk → SIM
-                                                        │
-                                                        ▼
-                                              position manager → research ledger
-          │
-          ▼
- authoritative projections → loopback SSE server → React operator UI
+          │                           paired primary + mirror SIM arms
+          ▼                                      ▼
+ conservative SIM fills → positions → 15/30/60/180 s outcomes
+                                                 │
+                                                 ▼
+                  bounded hierarchy update in RAM → discard raw outcome
+                                                 │
+                                                 ▼
+               compact policy/checkpoint + safety ledger at clean shutdown
+
+authoritative in-memory state → Unix sockets → loopback REST/SSE → React UI
 ```
+
+The high-throughput motion laboratory is deliberately separate from the selective portfolio
+simulator. It can stage up to five exact primary/mirror pairs per warm frame and hold at most 128
+one-lot experimental arms open or pending. Both arms use the same contracts, opposite leg sides,
+and a fixed 180-second exit; checkpoints at 15, 30, 60, and 180 seconds update bounded global,
+structure, context, and symbol cells. Evidence-weighted exploration favors untested or better
+observed profiles, but learned estimates do not become permanent entry blocks. Malformed,
+unpriceable, stale, or one-sided pairs still fail closed.
+
+Normal live operation retains zero raw experiment outcomes. At clean shutdown it writes only the
+bounded research-only aggregate policy, changed calibration checkpoints, small session summaries,
+and nonempty safety-critical journals. The entire transient session tree is then deleted from
+tmpfs. See [`docs/storage-policy.md`](docs/storage-policy.md).
 
 The cockpit includes an authoritative per-symbol **Why no trade?** trace. It shows the independent
 attention, warm-magazine, Wave trigger, fire, execution, and position lanes; exact gate facts and
 freshness; the primary blocker and next condition; and immutable IDs from snapshot through position.
 The trace is a read model only and cannot authorize or modify a trade.
 
-At session close, Tasty 6 compiles every completed SIM trade into a bounded trade episode and runs
-seven deterministic shadow learners: ignition, entry timing, structure, execution, management,
-gate value, and data reliability. Each learner publishes coverage, missing evidence, conservative
-after-cost segment estimates, evidence-day counts, and stable review proposals. Proposals are
-tested with an expanding-window, day-blocked walk-forward challenger; completed trades alone never
-self-promote. A separate `tasty6-learner-policy` review command can activate only qualified
-structure blocks, effective on a later trading date, in SIM. It cannot loosen a gate, alter risk,
-authorize broker writes, or use same-day evidence. Every promotion and rollback is append-audited.
-The cockpit's learner console shows coverage, missing fields, review status, and active rules.
+For an explicitly staged offline campaign, Tasty 6 can still compile completed SIM trades into
+bounded episodes and run seven deterministic shadow learners: ignition, entry timing, structure,
+execution, management, gate value, and data reliability. These reports never self-promote. The
+ordinary session instead learns online from matured forecasts and paired motion outcomes, stores
+only bounded sufficient state, and discards the individual examples.
 
-The continuous session engine follows one growing normalized journal and joins each decision to its
+The continuous session engine follows one growing normalized tmpfs bus and joins each decision to its
 exact market snapshot, forecast, scenario set, option quotes, policy versions, and resulting SIM
 lifecycle. Those identities remain attached through replay, research, and the UI so a displayed
 result can be traced back to the evidence that produced it.
@@ -84,7 +106,7 @@ labeled `STALE`, `DISCONNECTED`, and simulation-paused.
 During the regular session, twenty seconds without actual DXLink market data forces the recorder to
 close and reconnect the socket with bounded backoff. The complete current subscription is restored
 in chunks of at most 200 event topics. Mover discovery and option-chain hydration consume the
-durable normalized journal independently, so slow REST work cannot backpressure the sole market
+transient normalized bus independently, so slow REST work cannot backpressure the sole market
 socket reader. SIM remains paused until the restored feed produces fresh evidence.
 
 ### TastyCast
@@ -139,9 +161,11 @@ entry floor automatically. New ledger rows separately retain fees, entry slippag
 closing spread cost, initial liquidation return, and exit cause; old rows expose missing coverage
 instead of receiving reconstructed values.
 
-The compiled session limit is 12 selected orders. Its selected/filled counts and realized losses
-are atomically persisted against the America/Chicago trading date, so restarting a process cannot
-reset an intraday limit.
+The selective portfolio simulator's compiled session limit is 12 selected orders. Its
+selected/filled counts and realized losses are atomically persisted against the America/Chicago
+trading date, so restarting a process cannot reset an intraday limit. The separate broker-disabled
+motion laboratory uses its own bounded 128-arm capacity and never consumes or expands portfolio
+risk limits.
 
 The retired profitability-probability metric is no longer computed, stored, ranked, calibrated,
 or rendered. Directional breakout SIM trades supply the learner with completed-trade evidence,
@@ -174,10 +198,12 @@ policy, promotion, risk, execution, or broker tools.
 
 ## Current status
 
-The deterministic software path is implemented from capture through replay, forecasting, option
-evaluation, simulated execution, position management, research, qualification tooling, and guarded
-live plumbing. The V4 Forecast Center and Wave Trader are integrated as research views without
-changing the TastyCast control or broker boundary.
+The deterministic software path is implemented from optional capture/replay through forecasting,
+surface/structure research, option evaluation, simulated execution, position management,
+fly-by-wire control, online mirror learning, qualification tooling, and guarded live plumbing. The
+normal scheduled path is RAM-first and broker-disabled. The V4 Forecast Center, volatility stack,
+and Wave Trader remain research/shadow views unless a narrower SIM authority is explicitly stated;
+none changes the TastyCast control or broker boundary.
 
 Empirical promotion remains deliberately separate from implementation. Complete regular-session
 qualification, multi-session Wave A/B evidence, forecast/strategy validation, and live setup
@@ -206,16 +232,17 @@ With an authoritative projection present, start the loopback UI:
 
 Open `http://127.0.0.1:4173`.
 
-Run a bounded production read-only/SIM session for SPY:
+Run the bounded RAM-first production-data/SIM session for SPY:
 
 ```bash
 ./scripts/run-read-only-market-session.sh 28800 SPY
 ```
 
-This starts the recorder, forecast sidecar, continuous session engine, and qualification sidecar.
-It requires the release executables, configured read-only credentials, and at least 20 GiB of free
-space. It does not start ARM or the live gateway and always publishes PROD/SIM with broker write
-`NONE`.
+This starts the recorder, in-memory live-state owner, forecast sidecar, continuous session engine,
+and qualification sidecar. It requires the release executables, configured read-only credentials,
+at least 1 GiB available in `$XDG_RUNTIME_DIR` tmpfs, and the storage preflight. Raw payloads,
+forecast journals, ordinary projections, logs, and research outcomes remain transient. It does not
+start ARM or the live gateway and always publishes PROD/SIM with broker write `NONE`.
 
 Inspect the scheduled session and its two readiness levels:
 
@@ -269,12 +296,16 @@ npm run build
 | Path | Purpose |
 |---|---|
 | [`core`](core) | Identity, authority, permissions, lifecycle, and configuration contracts |
+| [`control`](control) | Broker-independent fly-by-wire supervision, profiles, and interlocks |
 | [`journal`](journal) | Append-only framed evidence, manifests, archives, and storage reports |
 | [`market`](market) | tastytrade/DXLink acquisition, normalization, subscriptions, and credentials |
 | [`movers`](movers) | Session-relative mover ranking and bounded focus rotation |
 | [`prediction`](prediction) | Deterministic baseline predictions and evaluation dispositions |
 | [`tastycast`](tastycast) | Served ensemble, barrier forecasts, V4 research, and campaign evidence |
 | [`wave`](wave) | Wave Trader domain, models, gates, management, learning, and qualification |
+| [`volatility`](volatility) | IV inversion, raw-SVI surfaces, realized variance, VoV, and `VRP*` |
+| [`structure`](structure) | OI-conditioned gamma, vanna, charm, and regime research evidence |
+| [`variance`](variance) | Strategy-local variance permission, expressions, breakers, and qualification |
 | [`options`](options) | Scenario repricing, contracts, spreads, ranking, and shadow qualification |
 | [`simulation`](simulation) | Conservative atomic simulated execution |
 | [`positions`](positions) | Deterministic position lifecycle and risk-first exits |

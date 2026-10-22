@@ -1,0 +1,1033 @@
+{
+  "version": "strategy-playbook-v1",
+  "source": "options-strategy-map.xlsx",
+  "authority": "RESEARCH_PLAYBOOK",
+  "groundRules": [
+    {
+      "rule": "IV rank",
+      "guideline": "Above ~30-50: sell premium (strangles, condors, credit spreads). Below ~30: buy premium (debit spreads, long straddles/strangles, calendars)."
+    },
+    {
+      "rule": "Days to expiration",
+      "guideline": "Premium selling: open ~45 DTE, close or roll at 21 DTE. Buying: give yourself 60+ DTE so decay is slower."
+    },
+    {
+      "rule": "Profit targets",
+      "guideline": "Credit trades: 50% of max profit (25% for straddles and iron flies). Debit trades: 50-100% of what you paid."
+    },
+    {
+      "rule": "Sizing",
+      "guideline": "About 1-5% of account per trade; 25-50% of total buying power in use, more when VIX is high."
+    },
+    {
+      "rule": "Liquidity",
+      "guideline": "Trade underlyings with tight bid/ask spreads and high options volume (SPY, QQQ, IWM, big-cap stocks, liquid futures)."
+    },
+    {
+      "rule": "Earnings",
+      "guideline": "Short premium through earnings is a deliberate IV-crush bet; otherwise close or avoid trades that span earnings."
+    },
+    {
+      "rule": "Diversify",
+      "guideline": "Spread trades across uncorrelated underlyings and expirations rather than stacking one ticker."
+    },
+    {
+      "rule": "Disclaimer",
+      "guideline": "General research and common rules of thumb, not financial advice. Treat every threshold as a starting point to backtest in sim."
+    },
+    {
+      "rule": "Sources",
+      "guideline": "tastylive: https://www.tastylive.com/news-insights/maximizing-profits-the-art-of-the-iron-condor-wingspan ; independent backtest: https://theoptionsbench.com/managing-options-trades-backtest/"
+    }
+  ],
+  "templates": [
+    {
+      "templateId": "IRON_CONDOR_INTRADAY",
+      "sheetName": "Iron condor",
+      "category": "PREMIUM_SELLING",
+      "horizon": "INTRADAY",
+      "simEligible": true,
+      "built": true,
+      "riskClass": "DEFINED",
+      "bias": "NEUTRAL",
+      "engineKinds": [
+        "IRON_CONDOR"
+      ],
+      "trigger": "FIRE_RANGE",
+      "legs": "Long put < short put < spot < short call < long call, same expiry",
+      "maxRisk": "Defined (wing width minus credit)",
+      "useWhen": "Quiet tape / FireRange; IV not crushed; liquid index or name",
+      "entry": "Short strikes ~16-20 delta, collect ~1/3 of wing width, 0-5 DTE",
+      "exit": "Take 50% of max profit; package stop -20% RoR; 0DTE also 1-2x credit",
+      "entrySpec": {
+        "ivRankMin": 30,
+        "shortDelta": [
+          0.16,
+          0.2
+        ],
+        "creditOverWidth": 0.33,
+        "dte": [
+          0,
+          5
+        ]
+      },
+      "exitSpec": {
+        "profitTargetOfMax": 0.5,
+        "stopMultipleOfCredit": 2.0,
+        "packageStopRor": -0.2
+      }
+    },
+    {
+      "templateId": "SHORT_STRANGLE",
+      "sheetName": "Short strangle",
+      "category": "PREMIUM_SELLING",
+      "horizon": "SWING",
+      "simEligible": false,
+      "built": false,
+      "riskClass": "UNDEFINED",
+      "bias": "NEUTRAL",
+      "engineKinds": [],
+      "trigger": null,
+      "legs": "Sell OTM put + sell OTM call, same expiry",
+      "maxRisk": "Undefined",
+      "useWhen": "IV rank above ~30-50, liquid underlying, no earnings before expiry, you expect a range",
+      "entry": "~16 delta each side (about 1 standard deviation), ~45 DTE",
+      "exit": "Take 50% of max profit; close or roll at 21 DTE; roll the untested side closer if one side is tested"
+    },
+    {
+      "templateId": "SHORT_STRADDLE",
+      "sheetName": "Short straddle",
+      "category": "PREMIUM_SELLING",
+      "horizon": "SWING",
+      "simEligible": false,
+      "built": false,
+      "riskClass": "UNDEFINED",
+      "bias": "NEUTRAL",
+      "engineKinds": [],
+      "trigger": null,
+      "legs": "Sell ATM put + sell ATM call",
+      "maxRisk": "Undefined",
+      "useWhen": "Very high IV rank and a strong view the price stays pinned",
+      "entry": "ATM strikes, ~45 DTE, small size (it moves fast)",
+      "exit": "Take ~25% of max profit; close at 21 DTE; convert to a strangle/roll if tested"
+    },
+    {
+      "templateId": "IRON_CONDOR_SWING",
+      "sheetName": "Iron condor",
+      "category": "PREMIUM_SELLING",
+      "horizon": "SWING",
+      "simEligible": true,
+      "built": true,
+      "riskClass": "DEFINED",
+      "bias": "NEUTRAL",
+      "engineKinds": [
+        "IRON_CONDOR"
+      ],
+      "trigger": "FIRE_RANGE",
+      "legs": "Short put spread + short call spread",
+      "maxRisk": "Defined (wing width minus credit)",
+      "useWhen": "Same setup as a strangle but you want capped risk or have a smaller account",
+      "entry": "Short strikes 16-20 delta, wings ~1/10 of stock price, aim to collect ~1/3 of wing width, ~45 DTE",
+      "exit": "Take 50% of max profit; close at 21 DTE; close a side if short strike is breached and not recovering",
+      "entrySpec": {
+        "ivRankMin": 30,
+        "shortDelta": [
+          0.16,
+          0.2
+        ],
+        "creditOverWidth": 0.33,
+        "dte": [
+          30,
+          45
+        ]
+      },
+      "exitSpec": {
+        "profitTargetOfMax": 0.5,
+        "packageStopRor": -0.2
+      }
+    },
+    {
+      "templateId": "IRON_BUTTERFLY_INTRADAY",
+      "sheetName": "Iron butterfly",
+      "category": "PREMIUM_SELLING",
+      "horizon": "INTRADAY",
+      "simEligible": true,
+      "built": true,
+      "riskClass": "DEFINED",
+      "bias": "NEUTRAL",
+      "engineKinds": [
+        "IRON_BUTTERFLY"
+      ],
+      "trigger": "FIRE_RANGE",
+      "legs": "Sell ATM straddle + buy OTM wings",
+      "maxRisk": "Defined",
+      "useWhen": "High IV, price expected to stay very close to current level",
+      "entry": "Short strikes ATM, wings sized so credit is a large share of width, ~30-45 DTE",
+      "exit": "Take 25% of max profit; close at 21 DTE or if price leaves the breakevens",
+      "entrySpec": {
+        "ivRankMin": 30,
+        "dte": [
+          0,
+          5
+        ]
+      },
+      "exitSpec": {
+        "profitTargetOfMax": 0.25,
+        "packageStopRor": -0.2
+      }
+    },
+    {
+      "templateId": "BULL_PUT_CREDIT_INTRADAY",
+      "sheetName": "Short put vertical (bull put spread)",
+      "category": "PREMIUM_SELLING",
+      "horizon": "INTRADAY",
+      "simEligible": true,
+      "built": true,
+      "riskClass": "DEFINED",
+      "bias": "BULLISH",
+      "engineKinds": [
+        "BULL_PUT_CREDIT"
+      ],
+      "trigger": "FIRE_UP",
+      "legs": "Sell higher-strike put, buy lower-strike put",
+      "maxRisk": "Defined",
+      "useWhen": "Moderately bullish, IV elevated, support below the short strike",
+      "entry": "Short put ~30 delta, collect ~1/3 of width, ~30-45 DTE",
+      "exit": "Take 50% of max profit; close at 21 DTE; roll down and out for a credit if tested",
+      "entrySpec": {
+        "ivRankMin": 30,
+        "shortDelta": [
+          0.25,
+          0.35
+        ],
+        "creditOverWidth": 0.33,
+        "dte": [
+          0,
+          5
+        ]
+      },
+      "exitSpec": {
+        "profitTargetOfMax": 0.5,
+        "packageStopRor": -0.2
+      }
+    },
+    {
+      "templateId": "BEAR_CALL_CREDIT_INTRADAY",
+      "sheetName": "Short call vertical (bear call spread)",
+      "category": "PREMIUM_SELLING",
+      "horizon": "INTRADAY",
+      "simEligible": true,
+      "built": true,
+      "riskClass": "DEFINED",
+      "bias": "BEARISH",
+      "engineKinds": [
+        "BEAR_CALL_CREDIT"
+      ],
+      "trigger": "FIRE_DOWN",
+      "legs": "Sell lower-strike call, buy higher-strike call",
+      "maxRisk": "Defined",
+      "useWhen": "Moderately bearish, IV elevated, resistance above the short strike",
+      "entry": "Short call ~30 delta, collect ~1/3 of width, ~30-45 DTE",
+      "exit": "Take 50% of max profit; close at 21 DTE; roll up and out for a credit if tested",
+      "entrySpec": {
+        "ivRankMin": 30,
+        "shortDelta": [
+          0.25,
+          0.35
+        ],
+        "creditOverWidth": 0.33,
+        "dte": [
+          0,
+          5
+        ]
+      },
+      "exitSpec": {
+        "profitTargetOfMax": 0.5,
+        "packageStopRor": -0.2
+      }
+    },
+    {
+      "templateId": "SHORT_NAKED_PUT",
+      "sheetName": "Short naked put",
+      "category": "PREMIUM_SELLING",
+      "horizon": "SWING",
+      "simEligible": false,
+      "built": false,
+      "riskClass": "UNDEFINED",
+      "bias": "BULLISH",
+      "engineKinds": [],
+      "trigger": null,
+      "legs": "Sell OTM put",
+      "maxRisk": "Undefined (down to zero)",
+      "useWhen": "High IV on a stock you'd be happy to own lower",
+      "entry": "~30 delta, ~45 DTE, size so assignment is affordable",
+      "exit": "Take 50% of max profit; close/roll at 21 DTE; roll down and out for a credit if tested"
+    },
+    {
+      "templateId": "SHORT_NAKED_CALL",
+      "sheetName": "Short naked call",
+      "category": "PREMIUM_SELLING",
+      "horizon": "SWING",
+      "simEligible": false,
+      "built": false,
+      "riskClass": "UNDEFINED",
+      "bias": "BEARISH",
+      "engineKinds": [],
+      "trigger": null,
+      "legs": "Sell OTM call",
+      "maxRisk": "Undefined (unlimited)",
+      "useWhen": "High IV, bearish, typically on overextended names; highest-risk single leg",
+      "entry": "~16-30 delta, ~45 DTE, very small size",
+      "exit": "Take 50% of max profit; close at 21 DTE; exit fast on a breakout above strike"
+    },
+    {
+      "templateId": "CASH_SECURED_PUT",
+      "sheetName": "Cash-secured put",
+      "category": "PREMIUM_SELLING",
+      "horizon": "SWING",
+      "simEligible": false,
+      "built": false,
+      "riskClass": "STOCK_OVERLAY",
+      "bias": "BULLISH",
+      "engineKinds": [],
+      "trigger": null,
+      "legs": "Sell OTM put with cash to buy the shares",
+      "maxRisk": "Undefined (like owning stock below strike)",
+      "useWhen": "You want to buy the stock at a lower price and get paid to wait",
+      "entry": "~20-30 delta, 30-45 DTE, at a price you'd actually buy",
+      "exit": "Take 50% of max profit, or accept assignment and move to covered calls (the wheel)"
+    },
+    {
+      "templateId": "COVERED_CALL",
+      "sheetName": "Covered call",
+      "category": "PREMIUM_SELLING",
+      "horizon": "SWING",
+      "simEligible": false,
+      "built": false,
+      "riskClass": "STOCK_OVERLAY",
+      "bias": "BULLISH",
+      "engineKinds": [],
+      "trigger": null,
+      "legs": "Own 100 shares + sell OTM call",
+      "maxRisk": "Stock risk (downside)",
+      "useWhen": "You hold shares and want income; IV not tiny",
+      "entry": "~30 delta call, 30-45 DTE, strike above your cost basis",
+      "exit": "Take 50% of max profit and resell; roll up and out if you want to keep the shares"
+    },
+    {
+      "templateId": "COVERED_STRANGLE",
+      "sheetName": "Covered strangle",
+      "category": "PREMIUM_SELLING",
+      "horizon": "SWING",
+      "simEligible": false,
+      "built": false,
+      "riskClass": "UNDEFINED",
+      "bias": "BULLISH",
+      "engineKinds": [],
+      "trigger": null,
+      "legs": "Own 100 shares + sell OTM call + sell OTM put",
+      "maxRisk": "Undefined (double stock exposure below put)",
+      "useWhen": "Long-term holder who'd add more shares lower; high IV",
+      "entry": "~16-30 delta each side, 30-45 DTE",
+      "exit": "Take 50% of max profit; roll untested side; accept assignment on put if planned"
+    },
+    {
+      "templateId": "THE_WHEEL",
+      "sheetName": "The wheel",
+      "category": "PREMIUM_SELLING",
+      "horizon": "SWING",
+      "simEligible": false,
+      "built": false,
+      "riskClass": "STOCK_OVERLAY",
+      "bias": "BULLISH",
+      "engineKinds": [],
+      "trigger": null,
+      "legs": "Cash-secured puts until assigned, then covered calls until called away",
+      "maxRisk": "Stock risk",
+      "useWhen": "Quality stocks you want to own, steady income approach",
+      "entry": "Put ~30 delta 30-45 DTE; after assignment, call above cost basis",
+      "exit": "Manage each leg at 50%; repeat the cycle"
+    },
+    {
+      "templateId": "JADE_LIZARD",
+      "sheetName": "Jade lizard",
+      "category": "PREMIUM_SELLING",
+      "horizon": "SWING",
+      "simEligible": false,
+      "built": false,
+      "riskClass": "UNDEFINED",
+      "bias": "BULLISH",
+      "engineKinds": [],
+      "trigger": null,
+      "legs": "Short put + short call vertical, total credit > call spread width",
+      "maxRisk": "Undefined on downside, none on upside",
+      "useWhen": "High IV, mildly bullish, you want no upside risk",
+      "entry": "Short put ~30 delta, call spread ~20-30 delta, credit must exceed call-spread width, ~45 DTE",
+      "exit": "Take 50% of max profit; close at 21 DTE; roll the put if tested"
+    },
+    {
+      "templateId": "BIG_LIZARD",
+      "sheetName": "Big lizard",
+      "category": "PREMIUM_SELLING",
+      "horizon": "SWING",
+      "simEligible": false,
+      "built": false,
+      "riskClass": "UNDEFINED",
+      "bias": "BULLISH",
+      "engineKinds": [],
+      "trigger": null,
+      "legs": "Short straddle + long OTM call, credit > call distance",
+      "maxRisk": "Undefined on downside",
+      "useWhen": "Very high IV, neutral-bullish, want no upside risk",
+      "entry": "ATM straddle + call bought so total credit covers the call distance, ~45 DTE",
+      "exit": "Take ~25% of max profit; close at 21 DTE"
+    },
+    {
+      "templateId": "TWISTED_SISTER",
+      "sheetName": "Twisted sister (reverse jade lizard)",
+      "category": "PREMIUM_SELLING",
+      "horizon": "SWING",
+      "simEligible": false,
+      "built": false,
+      "riskClass": "UNDEFINED",
+      "bias": "BEARISH",
+      "engineKinds": [],
+      "trigger": null,
+      "legs": "Short call + short put vertical, credit > put spread width",
+      "maxRisk": "Undefined on upside, none on downside",
+      "useWhen": "High IV with call skew (common in some commodities/meme names), mildly bearish",
+      "entry": "Short call ~30 delta, put spread ~20-30 delta, credit exceeds put-spread width",
+      "exit": "Take 50% of max profit; close at 21 DTE"
+    },
+    {
+      "templateId": "PUT_FRONT_RATIO",
+      "sheetName": "Put front ratio spread",
+      "category": "PREMIUM_SELLING",
+      "horizon": "SWING",
+      "simEligible": false,
+      "built": false,
+      "riskClass": "UNDEFINED",
+      "bias": "BULLISH",
+      "engineKinds": [],
+      "trigger": null,
+      "legs": "Buy 1 put, sell 2 lower-strike puts",
+      "maxRisk": "Undefined below lower strike",
+      "useWhen": "High IV and steep put skew; expect a drift down to the short strike at most",
+      "entry": "Enter for a credit so there is no upside risk, ~45 DTE",
+      "exit": "Take 25-50% of max profit; close if price breaks below the short strike"
+    },
+    {
+      "templateId": "CALL_FRONT_RATIO",
+      "sheetName": "Call front ratio spread",
+      "category": "PREMIUM_SELLING",
+      "horizon": "SWING",
+      "simEligible": false,
+      "built": false,
+      "riskClass": "UNDEFINED",
+      "bias": "BEARISH",
+      "engineKinds": [],
+      "trigger": null,
+      "legs": "Buy 1 call, sell 2 higher-strike calls",
+      "maxRisk": "Undefined above upper strike",
+      "useWhen": "High IV; expect a slow drift up to the short strike at most",
+      "entry": "Enter for a credit so there is no downside risk, ~45 DTE",
+      "exit": "Take 25-50% of max profit; close if price rallies through the short strike"
+    },
+    {
+      "templateId": "BROKEN_WING_BUTTERFLY",
+      "sheetName": "Broken-wing butterfly",
+      "category": "PREMIUM_SELLING",
+      "horizon": "INTRADAY",
+      "simEligible": true,
+      "built": false,
+      "riskClass": "DEFINED",
+      "bias": "NEUTRAL",
+      "engineKinds": [],
+      "trigger": "FIRE_RANGE",
+      "legs": "Butterfly with one wing wider than the other",
+      "maxRisk": "Defined (on the wide side only)",
+      "useWhen": "You want a butterfly with no risk on one side; often entered for a small credit",
+      "entry": "Body near expected price, skip a strike on the wide wing to collect a credit, ~30-45 DTE",
+      "exit": "Take 25-50% of max profit; close if price moves hard toward the wide wing"
+    },
+    {
+      "templateId": "ZERO_DTE_CREDIT_OR_IRON_CONDOR",
+      "sheetName": "0DTE / short-dated credit spread or iron condor",
+      "category": "PREMIUM_SELLING",
+      "horizon": "INTRADAY",
+      "simEligible": true,
+      "built": true,
+      "riskClass": "DEFINED",
+      "bias": "NEUTRAL",
+      "engineKinds": [
+        "BULL_PUT_CREDIT",
+        "BEAR_CALL_CREDIT",
+        "IRON_CONDOR"
+      ],
+      "trigger": "FIRE_RANGE",
+      "legs": "Same-day expiry spreads on SPX/SPY/QQQ",
+      "maxRisk": "Defined",
+      "useWhen": "Intraday range expectation; very liquid index only; strict risk rules",
+      "entry": "Short strikes ~5-15 delta, entered after the open settles",
+      "exit": "Hard stop at 1-2x credit received; take 50% or let expire; never hold undefined risk",
+      "entrySpec": {
+        "ivRankMin": 30,
+        "shortDelta": [
+          0.05,
+          0.15
+        ],
+        "dte": [
+          0,
+          1
+        ]
+      },
+      "exitSpec": {
+        "profitTargetOfMax": 0.5,
+        "stopMultipleOfCredit": 2.0,
+        "packageStopRor": -0.2
+      }
+    },
+    {
+      "templateId": "EARNINGS_IV_CRUSH",
+      "sheetName": "Earnings strangle / iron condor (IV crush)",
+      "category": "PREMIUM_SELLING",
+      "horizon": "SWING",
+      "simEligible": false,
+      "built": true,
+      "riskClass": "DEFINED",
+      "bias": "NEUTRAL",
+      "engineKinds": [
+        "IRON_CONDOR"
+      ],
+      "trigger": null,
+      "legs": "Short premium opened just before earnings",
+      "maxRisk": "Undefined or defined",
+      "useWhen": "IV is inflated ahead of earnings and you expect the move to be smaller than priced",
+      "entry": "Open the day of/before earnings, strikes outside the expected move, small size",
+      "exit": "Close the morning after earnings to capture the IV drop",
+      "note": "Defined only as iron condor; short strangle variant stays out. Event overlay, not a default SIM drill."
+    },
+    {
+      "templateId": "LONG_CALL",
+      "sheetName": "Long call",
+      "category": "DIRECTIONAL",
+      "horizon": "SWING",
+      "simEligible": false,
+      "built": false,
+      "riskClass": "DEFINED",
+      "bias": "BULLISH",
+      "engineKinds": [],
+      "trigger": "FIRE_UP",
+      "legs": "Buy call",
+      "maxRisk": "Defined (premium paid)",
+      "useWhen": "Low IV, strong bullish view with a catalyst or trend breakout",
+      "entry": "~60-70 delta (in the money) for stock-like exposure, 60+ DTE to reduce time decay",
+      "exit": "Take profit at 50-100% gain; cut at ~50% loss; exit before last 21-30 days",
+      "note": "Single-leg long is defined but residual-long is the only long leftover Tasty6 manages today."
+    },
+    {
+      "templateId": "LONG_PUT",
+      "sheetName": "Long put",
+      "category": "DIRECTIONAL",
+      "horizon": "SWING",
+      "simEligible": false,
+      "built": false,
+      "riskClass": "DEFINED",
+      "bias": "BEARISH",
+      "engineKinds": [],
+      "trigger": "FIRE_DOWN",
+      "legs": "Buy put",
+      "maxRisk": "Defined (premium paid)",
+      "useWhen": "Low IV, strong bearish view or hedge",
+      "entry": "~60-70 delta, 60+ DTE",
+      "exit": "Take profit at 50-100% gain; cut at ~50% loss; exit before last 21-30 days"
+    },
+    {
+      "templateId": "BULL_CALL_DEBIT_INTRADAY",
+      "sheetName": "Bull call spread (debit call vertical)",
+      "category": "DIRECTIONAL",
+      "horizon": "INTRADAY",
+      "simEligible": true,
+      "built": true,
+      "riskClass": "DEFINED",
+      "bias": "BULLISH",
+      "engineKinds": [
+        "BULL_CALL_DEBIT"
+      ],
+      "trigger": "FIRE_UP",
+      "legs": "Buy lower-strike call, sell higher-strike call",
+      "maxRisk": "Defined (debit paid)",
+      "useWhen": "Bullish with a price target; low-to-moderate IV",
+      "entry": "Buy at/in the money, sell at your target; pay no more than ~half the width, 30-60 DTE",
+      "exit": "Take 50-75% of max profit; cut at ~50% of debit lost",
+      "entrySpec": {
+        "ivRankMax": 30,
+        "dte": [
+          0,
+          5
+        ]
+      },
+      "exitSpec": {
+        "profitTargetOfMax": 0.5,
+        "packageStopRor": -0.2
+      }
+    },
+    {
+      "templateId": "BEAR_PUT_DEBIT_INTRADAY",
+      "sheetName": "Bear put spread (debit put vertical)",
+      "category": "DIRECTIONAL",
+      "horizon": "INTRADAY",
+      "simEligible": true,
+      "built": true,
+      "riskClass": "DEFINED",
+      "bias": "BEARISH",
+      "engineKinds": [
+        "BEAR_PUT_DEBIT"
+      ],
+      "trigger": "FIRE_DOWN",
+      "legs": "Buy higher-strike put, sell lower-strike put",
+      "maxRisk": "Defined (debit paid)",
+      "useWhen": "Bearish with a price target; low-to-moderate IV",
+      "entry": "Buy at/in the money, sell at your target; pay no more than ~half the width, 30-60 DTE",
+      "exit": "Take 50-75% of max profit; cut at ~50% of debit lost",
+      "entrySpec": {
+        "ivRankMax": 30,
+        "dte": [
+          0,
+          5
+        ]
+      },
+      "exitSpec": {
+        "profitTargetOfMax": 0.5,
+        "packageStopRor": -0.2
+      }
+    },
+    {
+      "templateId": "CALL_BACKSPREAD",
+      "sheetName": "Call backspread (call ratio backspread)",
+      "category": "DIRECTIONAL",
+      "horizon": "INTRADAY",
+      "simEligible": true,
+      "built": false,
+      "riskClass": "DEFINED",
+      "bias": "BULLISH",
+      "engineKinds": [],
+      "trigger": "FIRE_UP",
+      "legs": "Sell 1 call, buy 2 higher-strike calls",
+      "maxRisk": "Defined",
+      "useWhen": "Low IV, expecting an explosive move up (and OK if it drops)",
+      "entry": "Enter for a small credit or even, 45-90 DTE",
+      "exit": "Take profit on a big rally; close before the long strikes decay if nothing happens"
+    },
+    {
+      "templateId": "PUT_BACKSPREAD",
+      "sheetName": "Put backspread (put ratio backspread)",
+      "category": "DIRECTIONAL",
+      "horizon": "INTRADAY",
+      "simEligible": true,
+      "built": false,
+      "riskClass": "DEFINED",
+      "bias": "BEARISH",
+      "engineKinds": [],
+      "trigger": "FIRE_DOWN",
+      "legs": "Sell 1 put, buy 2 lower-strike puts",
+      "maxRisk": "Defined",
+      "useWhen": "Low IV, crash protection or expecting a sharp drop",
+      "entry": "Enter for a small credit or even, 45-90 DTE",
+      "exit": "Take profit on a sharp drop; close well before expiry if price sits at the long strike"
+    },
+    {
+      "templateId": "RISK_REVERSAL",
+      "sheetName": "Risk reversal / synthetic long",
+      "category": "DIRECTIONAL",
+      "horizon": "SWING",
+      "simEligible": false,
+      "built": false,
+      "riskClass": "UNDEFINED",
+      "bias": "BULLISH",
+      "engineKinds": [],
+      "trigger": null,
+      "legs": "Sell OTM put, buy OTM call",
+      "maxRisk": "Undefined on downside",
+      "useWhen": "Strong bullish view; put skew makes the put pay for the call",
+      "entry": "Put and call ~25 delta, roughly zero cost, 45-90 DTE",
+      "exit": "Take profit on the move; close/roll the put if support breaks"
+    },
+    {
+      "templateId": "SYNTHETIC_SHORT",
+      "sheetName": "Synthetic short",
+      "category": "DIRECTIONAL",
+      "horizon": "SWING",
+      "simEligible": false,
+      "built": false,
+      "riskClass": "UNDEFINED",
+      "bias": "BEARISH",
+      "engineKinds": [],
+      "trigger": null,
+      "legs": "Buy put, sell call (same strike)",
+      "maxRisk": "Undefined on upside",
+      "useWhen": "Want stock-like short exposure without borrowing shares",
+      "entry": "ATM strikes, 30-90 DTE",
+      "exit": "Exit on target or hard stop like a short stock position"
+    },
+    {
+      "templateId": "CALL_BUTTERFLY_INTRADAY",
+      "sheetName": "Long call butterfly",
+      "category": "DIRECTIONAL",
+      "horizon": "INTRADAY",
+      "simEligible": true,
+      "built": true,
+      "riskClass": "DEFINED",
+      "bias": "NEUTRAL",
+      "engineKinds": [
+        "CALL_BUTTERFLY"
+      ],
+      "trigger": "FIRE_RANGE",
+      "legs": "Buy 1 lower call, sell 2 middle calls, buy 1 upper call",
+      "maxRisk": "Defined (debit)",
+      "useWhen": "You expect price to land near a specific level by expiry; cheap lottery-style target",
+      "entry": "Center strike at your target, 7-30 DTE, small debit",
+      "exit": "Take 25-50% of max profit; don't hold hoping for max value at expiry",
+      "entrySpec": {
+        "dte": [
+          0,
+          5
+        ]
+      },
+      "exitSpec": {
+        "profitTargetOfMax": 0.5,
+        "packageStopRor": -0.2
+      }
+    },
+    {
+      "templateId": "PUT_BUTTERFLY_INTRADAY",
+      "sheetName": "Long put butterfly",
+      "category": "DIRECTIONAL",
+      "horizon": "INTRADAY",
+      "simEligible": true,
+      "built": true,
+      "riskClass": "DEFINED",
+      "bias": "NEUTRAL",
+      "engineKinds": [
+        "PUT_BUTTERFLY"
+      ],
+      "trigger": "FIRE_RANGE",
+      "legs": "Buy 1 upper put, sell 2 middle puts, buy 1 lower put",
+      "maxRisk": "Defined (debit)",
+      "useWhen": "Same as call butterfly but aiming at a lower target",
+      "entry": "Center strike at your target, 7-30 DTE",
+      "exit": "Take 25-50% of max profit",
+      "entrySpec": {
+        "dte": [
+          0,
+          5
+        ]
+      },
+      "exitSpec": {
+        "profitTargetOfMax": 0.5,
+        "packageStopRor": -0.2
+      }
+    },
+    {
+      "templateId": "LONG_CALL_CONDOR",
+      "sheetName": "Long call condor",
+      "category": "DIRECTIONAL",
+      "horizon": "INTRADAY",
+      "simEligible": true,
+      "built": false,
+      "riskClass": "DEFINED",
+      "bias": "NEUTRAL",
+      "engineKinds": [],
+      "trigger": "FIRE_RANGE",
+      "legs": "Buy/sell/sell/buy calls at four strikes",
+      "maxRisk": "Defined (debit)",
+      "useWhen": "Expect price to finish inside a wider zone than a butterfly covers",
+      "entry": "Short strikes around the target zone, 30-45 DTE",
+      "exit": "Take 25-50% of max profit"
+    },
+    {
+      "templateId": "ZEBRA",
+      "sheetName": "ZEBRA (zero extrinsic back ratio)",
+      "category": "DIRECTIONAL",
+      "horizon": "SWING",
+      "simEligible": true,
+      "built": false,
+      "riskClass": "DEFINED",
+      "bias": "BULLISH",
+      "engineKinds": [],
+      "trigger": "FIRE_UP",
+      "legs": "Buy 2 ITM calls, sell 1 ATM call",
+      "maxRisk": "Defined (debit)",
+      "useWhen": "Want stock-like upside with less downside and no time decay",
+      "entry": "Long calls ~70 delta, short ATM call so extrinsic nets to ~zero, 60+ DTE",
+      "exit": "Manage like a stock position with a stop and target"
+    },
+    {
+      "templateId": "LONG_STRADDLE",
+      "sheetName": "Long straddle",
+      "category": "VOLATILITY_BUYING",
+      "horizon": "INTRADAY",
+      "simEligible": true,
+      "built": false,
+      "riskClass": "DEFINED",
+      "bias": "VOLATILE",
+      "engineKinds": [],
+      "trigger": "FIRE_RANGE",
+      "legs": "Buy ATM call + buy ATM put",
+      "maxRisk": "Defined (premium paid)",
+      "useWhen": "IV is low relative to its history and a big move/catalyst is coming",
+      "entry": "ATM strikes, 30-60 DTE, enter before IV rises (not the day before earnings)",
+      "exit": "Take profit at 25-50% gain on the move or IV spike; cut if time decay eats ~25-30%"
+    },
+    {
+      "templateId": "LONG_STRANGLE",
+      "sheetName": "Long strangle",
+      "category": "VOLATILITY_BUYING",
+      "horizon": "INTRADAY",
+      "simEligible": true,
+      "built": false,
+      "riskClass": "DEFINED",
+      "bias": "VOLATILE",
+      "engineKinds": [],
+      "trigger": "FIRE_RANGE",
+      "legs": "Buy OTM call + buy OTM put",
+      "maxRisk": "Defined (premium paid)",
+      "useWhen": "Cheaper bet on a very large move; low IV",
+      "entry": "~25-30 delta each side, 30-60 DTE",
+      "exit": "Take profit on the move or IV spike; exit before final 2-3 weeks"
+    },
+    {
+      "templateId": "STRIP_STRAP",
+      "sheetName": "Strip / strap",
+      "category": "VOLATILITY_BUYING",
+      "horizon": "INTRADAY",
+      "simEligible": true,
+      "built": false,
+      "riskClass": "DEFINED",
+      "bias": "VOLATILE",
+      "engineKinds": [],
+      "trigger": "FIRE_RANGE",
+      "legs": "Straddle weighted 2:1 toward puts (strip) or calls (strap)",
+      "maxRisk": "Defined",
+      "useWhen": "Expect a big move and think one direction is more likely",
+      "entry": "ATM strikes, 30-60 DTE",
+      "exit": "Take profit on the move; cut on time decay"
+    },
+    {
+      "templateId": "REVERSE_IRON_CONDOR",
+      "sheetName": "Reverse (long) iron condor",
+      "category": "VOLATILITY_BUYING",
+      "horizon": "INTRADAY",
+      "simEligible": true,
+      "built": false,
+      "riskClass": "DEFINED",
+      "bias": "VOLATILE",
+      "engineKinds": [],
+      "trigger": "FIRE_RANGE",
+      "legs": "Buy put spread + buy call spread",
+      "maxRisk": "Defined (debit)",
+      "useWhen": "Cheaper, capped version of a long strangle",
+      "entry": "Long strikes near ATM, 30-45 DTE",
+      "exit": "Take 50% of max profit; close if price stays in the middle as expiry nears"
+    },
+    {
+      "templateId": "REVERSE_IRON_BUTTERFLY",
+      "sheetName": "Reverse (long) iron butterfly",
+      "category": "VOLATILITY_BUYING",
+      "horizon": "INTRADAY",
+      "simEligible": true,
+      "built": false,
+      "riskClass": "DEFINED",
+      "bias": "VOLATILE",
+      "engineKinds": [],
+      "trigger": "FIRE_RANGE",
+      "legs": "Buy ATM straddle + sell OTM wings",
+      "maxRisk": "Defined (debit)",
+      "useWhen": "Expect a move beyond breakevens but want lower cost than a straddle",
+      "entry": "Long ATM, short wings, 30-45 DTE",
+      "exit": "Take 50% of max profit; cut on time decay"
+    },
+    {
+      "templateId": "CALENDAR_DEBIT",
+      "sheetName": "Calendar spread",
+      "category": "TIME_SPREAD",
+      "horizon": "SWING",
+      "simEligible": true,
+      "built": true,
+      "riskClass": "DEFINED",
+      "bias": "NEUTRAL",
+      "engineKinds": [
+        "CALL_CALENDAR_DEBIT",
+        "PUT_CALENDAR_DEBIT"
+      ],
+      "trigger": "FIRE_RANGE",
+      "legs": "Sell near-term option, buy same strike further out",
+      "maxRisk": "Defined (debit)",
+      "useWhen": "Low IV overall, or front-month IV higher than back-month; expect price to stay near strike",
+      "entry": "ATM strike, sell ~30 DTE, buy ~60 DTE",
+      "exit": "Take 10-25% of debit; close before front-month expiry",
+      "entrySpec": {
+        "ivRankMax": 30,
+        "dteNear": 30,
+        "dteFar": 60
+      },
+      "exitSpec": {
+        "profitTargetOfMax": 0.25,
+        "packageStopRor": -0.2
+      }
+    },
+    {
+      "templateId": "DOUBLE_CALENDAR",
+      "sheetName": "Double calendar",
+      "category": "TIME_SPREAD",
+      "horizon": "SWING",
+      "simEligible": true,
+      "built": false,
+      "riskClass": "DEFINED",
+      "bias": "NEUTRAL",
+      "engineKinds": [],
+      "trigger": "FIRE_RANGE",
+      "legs": "Two calendars: one put strike below, one call strike above",
+      "maxRisk": "Defined (debit)",
+      "useWhen": "Low IV, expect a range, want a wider profit zone than one calendar",
+      "entry": "Strikes around 1 standard deviation, sell ~30 DTE, buy ~60 DTE",
+      "exit": "Take 10-25% of debit; close before front-month expiry"
+    },
+    {
+      "templateId": "DIAGONAL_DEBIT",
+      "sheetName": "Diagonal spread",
+      "category": "TIME_SPREAD",
+      "horizon": "SWING",
+      "simEligible": true,
+      "built": false,
+      "riskClass": "DEFINED",
+      "bias": "DIRECTIONAL",
+      "engineKinds": [],
+      "trigger": null,
+      "legs": "Sell near-term OTM option, buy longer-dated option at a different strike",
+      "maxRisk": "Defined (debit)",
+      "useWhen": "Mild directional view, lower IV",
+      "entry": "Long leg deeper, ~60-90 DTE; short leg ~30 DTE",
+      "exit": "Roll the short leg for more credit; take 25-50% of debit total"
+    },
+    {
+      "templateId": "POOR_MANS_COVERED_CALL",
+      "sheetName": "Poor man's covered call",
+      "category": "TIME_SPREAD",
+      "horizon": "SWING",
+      "simEligible": true,
+      "built": false,
+      "riskClass": "DEFINED",
+      "bias": "BULLISH",
+      "engineKinds": [],
+      "trigger": "FIRE_UP",
+      "legs": "Buy deep ITM long-dated call, sell short-term OTM call",
+      "maxRisk": "Defined (debit)",
+      "useWhen": "Want covered-call income without buying 100 shares",
+      "entry": "Long call ~70-80 delta, 90+ DTE; short call ~30 delta, 30-45 DTE; debit < width",
+      "exit": "Roll the short call at 50%; exit whole trade if the long call loses ~50%"
+    },
+    {
+      "templateId": "DOUBLE_DIAGONAL",
+      "sheetName": "Double diagonal",
+      "category": "TIME_SPREAD",
+      "horizon": "SWING",
+      "simEligible": true,
+      "built": false,
+      "riskClass": "DEFINED",
+      "bias": "NEUTRAL",
+      "engineKinds": [],
+      "trigger": "FIRE_RANGE",
+      "legs": "Put diagonal + call diagonal",
+      "maxRisk": "Defined (debit)",
+      "useWhen": "Low IV, range-bound view, want to sell front-month premium repeatedly",
+      "entry": "Short strikes ~16-30 delta front month, longs further out",
+      "exit": "Take 10-25% of debit; roll short legs"
+    },
+    {
+      "templateId": "MARRIED_PUT",
+      "sheetName": "Protective (married) put",
+      "category": "HEDGE",
+      "horizon": "SWING",
+      "simEligible": false,
+      "built": false,
+      "riskClass": "STOCK_OVERLAY",
+      "bias": "BULLISH",
+      "engineKinds": [],
+      "trigger": null,
+      "legs": "Own shares + buy put",
+      "maxRisk": "Defined",
+      "useWhen": "Hold stock and want insurance against a drop",
+      "entry": "OTM put ~20-30 delta, 60-120 DTE",
+      "exit": "Roll before expiry; take profit on the put after a drop"
+    },
+    {
+      "templateId": "COLLAR",
+      "sheetName": "Collar",
+      "category": "HEDGE",
+      "horizon": "SWING",
+      "simEligible": false,
+      "built": false,
+      "riskClass": "STOCK_OVERLAY",
+      "bias": "BULLISH",
+      "engineKinds": [],
+      "trigger": null,
+      "legs": "Own shares + buy OTM put + sell OTM call",
+      "maxRisk": "Defined",
+      "useWhen": "Lock in gains on a position cheaply",
+      "entry": "Call pays for most of the put, 60-120 DTE",
+      "exit": "Roll the whole collar as it nears expiry"
+    },
+    {
+      "templateId": "SEAGULL",
+      "sheetName": "Seagull",
+      "category": "HEDGE",
+      "horizon": "SWING",
+      "simEligible": false,
+      "built": false,
+      "riskClass": "UNDEFINED",
+      "bias": "BULLISH",
+      "engineKinds": [],
+      "trigger": null,
+      "legs": "Bull call spread financed by selling a put (or the bearish mirror)",
+      "maxRisk": "Undefined below the put",
+      "useWhen": "Bullish with a target and willing to buy lower",
+      "entry": "Structure for near-zero cost, 45-90 DTE",
+      "exit": "Take profit near the short call; manage the put like a naked put"
+    },
+    {
+      "templateId": "BOX_SPREAD",
+      "sheetName": "Box spread",
+      "category": "ARBITRAGE",
+      "horizon": "SWING",
+      "simEligible": false,
+      "built": false,
+      "riskClass": "ARBITRAGE",
+      "bias": "NONE",
+      "engineKinds": [],
+      "trigger": null,
+      "legs": "Bull call spread + bear put spread, same strikes",
+      "maxRisk": "Very low if European-style (SPX)",
+      "useWhen": "Borrowing/lending at near risk-free rates; not a trading edge",
+      "entry": "Only on European-style index options to avoid early assignment",
+      "exit": "Hold to expiry"
+    },
+    {
+      "templateId": "CONVERSION_REVERSAL",
+      "sheetName": "Conversion / reversal",
+      "category": "ARBITRAGE",
+      "horizon": "SWING",
+      "simEligible": false,
+      "built": false,
+      "riskClass": "ARBITRAGE",
+      "bias": "NONE",
+      "engineKinds": [],
+      "trigger": null,
+      "legs": "Stock + synthetic opposite position",
+      "maxRisk": "Very low",
+      "useWhen": "Market-maker pricing arbitrage; rarely available to retail",
+      "entry": "Only when prices are mispriced after costs",
+      "exit": "Hold to expiry"
+    }
+  ]
+}

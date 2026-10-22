@@ -57,6 +57,11 @@ pub fn select_bounded_chain(
 }
 
 /// Selects a deterministic bounded chain while enforcing a session-aware minimum DTE.
+///
+/// When a reference price is available, the bounded trading roster first reserves equal room for
+/// out-of-the-money calls and puts. This keeps a protective wing beyond a roughly 30-delta short
+/// strike available to the credit/range engines instead of spending the entire bound on the
+/// closest ATM call/put pairs. Any unused capacity falls back to the nearest contracts.
 #[must_use]
 pub fn select_bounded_chain_with_minimum_dte(
     chain: &[EquityOption],
@@ -85,8 +90,117 @@ pub fn select_bounded_chain_with_minimum_dte(
         .cloned()
         .collect::<Vec<_>>();
     candidates.sort_by(|left, right| compare_contracts(left, right, reference_price));
-    candidates.truncate(maximum);
-    candidates
+    let Some(reference_price) = reference_price.filter(|price| price.is_finite()) else {
+        candidates.truncate(maximum);
+        return candidates;
+    };
+
+    let side_capacity = maximum / 2;
+    let mut calls = candidates
+        .iter()
+        .filter(|item| {
+            item.option_type == "C"
+                && item
+                    .strike_price
+                    .parse::<f64>()
+                    .is_ok_and(|strike| strike > reference_price)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut puts = candidates
+        .iter()
+        .filter(|item| {
+            item.option_type == "P"
+                && item
+                    .strike_price
+                    .parse::<f64>()
+                    .is_ok_and(|strike| strike < reference_price)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    calls.sort_by(|left, right| compare_contracts(left, right, Some(reference_price)));
+    puts.sort_by(|left, right| compare_contracts(left, right, Some(reference_price)));
+
+    let mut selected = calls
+        .into_iter()
+        .take(side_capacity)
+        .chain(puts.into_iter().take(side_capacity))
+        .collect::<Vec<_>>();
+    let mut selected_symbols = selected
+        .iter()
+        .map(|item| item.streamer_symbol.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    for candidate in candidates {
+        if selected.len() >= maximum {
+            break;
+        }
+        if selected_symbols.insert(candidate.streamer_symbol.clone()) {
+            selected.push(candidate);
+        }
+    }
+    selected
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SurfaceRosterPolicy {
+    pub minimum_days_to_expiration: i32,
+    pub maximum_days_to_expiration: i32,
+    pub maximum_expirations: usize,
+    pub maximum_contracts_per_expiration: usize,
+}
+
+impl Default for SurfaceRosterPolicy {
+    fn default() -> Self {
+        Self {
+            minimum_days_to_expiration: 1,
+            maximum_days_to_expiration: 60,
+            maximum_expirations: 4,
+            maximum_contracts_per_expiration: 20,
+        }
+    }
+}
+
+/// Selects a deterministic, bounded multi-expiry roster for volatility-surface research.
+///
+/// This does not change the existing nearest-expiry trading roster. A dedicated research process
+/// may use the returned symbols subject to its independently configured feed capacity.
+#[must_use]
+pub fn select_surface_roster(
+    chain: &[EquityOption],
+    reference_price: Option<f64>,
+    policy: &SurfaceRosterPolicy,
+) -> Vec<EquityOption> {
+    if policy.maximum_expirations == 0
+        || policy.maximum_contracts_per_expiration == 0
+        || policy.minimum_days_to_expiration < 0
+        || policy.maximum_days_to_expiration < policy.minimum_days_to_expiration
+    {
+        return Vec::new();
+    }
+    let expirations = chain
+        .iter()
+        .filter(|item| {
+            eligible(item)
+                && item.days_to_expiration >= policy.minimum_days_to_expiration
+                && item.days_to_expiration <= policy.maximum_days_to_expiration
+        })
+        .map(|item| item.expiration_date)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .take(policy.maximum_expirations)
+        .collect::<Vec<_>>();
+    let mut selected = Vec::new();
+    for expiration in expirations {
+        let mut slice = chain
+            .iter()
+            .filter(|item| eligible(item) && item.expiration_date == expiration)
+            .cloned()
+            .collect::<Vec<_>>();
+        slice.sort_by(|left, right| compare_contracts(left, right, reference_price));
+        slice.truncate(policy.maximum_contracts_per_expiration);
+        selected.extend(slice);
+    }
+    selected
 }
 
 fn eligible(item: &EquityOption) -> bool {
@@ -175,5 +289,55 @@ mod tests {
         let selected =
             select_bounded_chain_with_minimum_dte(&[expiring, later.clone()], Some(650.0), 4, 1);
         assert_eq!(selected, vec![later]);
+    }
+
+    #[test]
+    fn bounded_trading_roster_reserves_otm_short_strikes_and_wings() {
+        let mut chain = Vec::new();
+        for strike in 646..=654 {
+            chain.push(option("2026-09-17", &strike.to_string(), "C"));
+            chain.push(option("2026-09-17", &strike.to_string(), "P"));
+        }
+
+        let selected = select_bounded_chain(&chain, Some(650.0), 6);
+        let calls = selected
+            .iter()
+            .filter(|item| item.option_type == "C")
+            .map(|item| item.strike_price.as_str())
+            .collect::<Vec<_>>();
+        let puts = selected
+            .iter()
+            .filter(|item| item.option_type == "P")
+            .map(|item| item.strike_price.as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(calls, vec!["651", "652", "653"]);
+        assert_eq!(puts, vec!["649", "648", "647"]);
+    }
+
+    #[test]
+    fn surface_roster_retains_multiple_expiries_deterministically() {
+        let chain = vec![
+            option("2026-09-17", "640", "C"),
+            option("2026-09-17", "650", "C"),
+            option("2026-09-17", "650", "P"),
+            option("2026-09-18", "640", "C"),
+            option("2026-09-18", "650", "C"),
+            option("2026-09-18", "650", "P"),
+            option("2026-09-19", "650", "C"),
+        ];
+        let selected = select_surface_roster(
+            &chain,
+            Some(650.0),
+            &SurfaceRosterPolicy {
+                minimum_days_to_expiration: 1,
+                maximum_days_to_expiration: 60,
+                maximum_expirations: 2,
+                maximum_contracts_per_expiration: 2,
+            },
+        );
+        assert_eq!(selected.len(), 4);
+        assert_eq!(selected[0].expiration_date.to_string(), "2026-09-17");
+        assert_eq!(selected[2].expiration_date.to_string(), "2026-09-18");
     }
 }
